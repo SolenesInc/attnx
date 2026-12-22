@@ -10,8 +10,13 @@ repository = "https://github.com/SolenesInc/attnx"
 publish = false
 
 [workspace.dependencies]
+attnx-agent = { path = "crates/attnx-agent" }
 attnx-kernel = { path = "crates/attnx-kernel" }
+attnx-models = { path = "crates/attnx-models" }
+attnx-sqlite = { path = "crates/attnx-sqlite" }
 attnx-storage-tests = { path = "crates/attnx-storage-tests" }
+attnx-telemetry = { path = "crates/attnx-telemetry" }
+attnx-tools = { path = "crates/attnx-tools" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 indexmap = { version = "2", features = ["serde"] }
 rusqlite = { version = "0.44", features = ["bundled"] }

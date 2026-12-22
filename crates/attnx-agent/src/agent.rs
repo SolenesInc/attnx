@@ -1,0 +1,268 @@
+use std::rc::Rc;
+
+use attnx_kernel::{
+    Clock, ContinueProgress, ConversationId, EntryId, EntryRecord, InputProgress, NewSubmission,
+    ROOT_CONVERSATION, Runner, Session, SessionError, Storage, SubmissionId, SubmissionProgress,
+    SubmissionRecord, Tasks, Tx, Watch,
+};
+use attnx_models::Part;
+use attnx_telemetry::Event;
+
+use crate::context;
+use crate::documents::{Inbox, Live, Mode, Queued, Settings, Totals};
+use crate::generation::Generation;
+use crate::host::Host;
+use crate::runs::{self, Boundary};
+use crate::tool::ToolTask;
+
+/// The conversations of one session, and what works on them. A clone is the same agent.
+#[derive(Clone)]
+pub struct Agent {
+    session: Session,
+    runner: Runner,
+    host: Rc<Host>,
+}
+
+/// One conversation of an agent.
+#[derive(Clone)]
+pub struct Conversation {
+    agent: Agent,
+    id: ConversationId,
+}
+
+/// A message for the model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Input {
+    pub content: Vec<Part>,
+    pub mode: Mode,
+    /// Two inputs with one request ID are the same input, so it is safe to send one again.
+    pub request_id: Option<String>,
+}
+
+impl Input {
+    pub fn text(text: impl Into<String>) -> Self {
+        Input {
+            content: vec![Part::text(text)],
+            ..Input::default()
+        }
+    }
+
+    pub fn steer(self) -> Self {
+        let mode = Mode::Steer;
+        Input { mode, ..self }
+    }
+
+    pub fn request_id(self, id: impl Into<String>) -> Self {
+        let request_id = Some(id.into());
+        Input { request_id, ..self }
+    }
+}
+
+impl Agent {
+    /// Opens the session in the storage, or starts a new one in it. Nothing runs until the
+    /// `runner` is driven. It then goes on with what the last process left.
+    pub async fn open(
+        storage: impl Storage + 'static,
+        clock: impl Clock + 'static,
+        host: Host,
+    ) -> Result<Self, SessionError> {
+        let session = Session::open(storage, clock).await?;
+        let host = Rc::new(host);
+        let telemetry = host.telemetry.clone();
+        session.on_storage_call(move |call| telemetry.emit(|| call.into()));
+        let tasks = Tasks::default()
+            .with(Generation(host.clone()))
+            .with(ToolTask(host.clone()));
+        Ok(Agent {
+            runner: Runner::new(session.clone(), tasks),
+            session,
+            host,
+        })
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn runner(&self) -> &Runner {
+        &self.runner
+    }
+
+    /// The conversation that every session has.
+    pub fn root(&self) -> Conversation {
+        self.conversation(ROOT_CONVERSATION)
+    }
+
+    pub fn conversation(&self, id: ConversationId) -> Conversation {
+        let agent = self.clone();
+        Conversation { agent, id }
+    }
+}
+
+impl Conversation {
+    pub fn id(&self) -> ConversationId {
+        self.id
+    }
+
+    pub async fn settings(&self) -> Result<Settings, SessionError> {
+        let settings = self.session().snapshot(self.id).await?;
+        Ok(settings.unwrap_or_default())
+    }
+
+    /// Changes how the conversation works, from the next model call on.
+    pub async fn configure(&self, change: impl FnOnce(&mut Settings)) -> Result<(), SessionError> {
+        self.session()
+            .commit(async |tx| {
+                let now = tx.now();
+                let settings = tx.doc(self.id, Settings::default).await?;
+                if settings.cache_key.is_empty() {
+                    settings.cache_key = format!("attnx-{now}-{}", self.id);
+                }
+                change(settings);
+                Ok(())
+            })
+            .await
+    }
+
+    /// Takes the input in. The model gets it now, or when `Input::mode` says while a run goes on.
+    pub async fn submit(&self, input: Input) -> Result<SubmissionId, SessionError> {
+        let Input {
+            content,
+            mode,
+            request_id,
+        } = input;
+        let mut started = false;
+        let id = self.session().commit(async |tx| {
+            if let Some(request) = &request_id
+                && let Some(earlier) = tx.submission_by_request(self.id, request).await?
+            {
+                return Ok(earlier.id);
+            }
+            let submission = NewSubmission {
+                conversation: self.id,
+                request_id,
+                notify: None,
+                progress: SubmissionProgress::Input(InputProgress::Queued),
+            };
+            let id = tx.create_submission(submission).await?;
+            let inbox = tx.doc(self.id, Inbox::default).await?;
+            inbox.items.push(Queued { id, mode, content });
+            if !self.busy(tx).await? {
+                started = runs::start_next(tx, self.id).await?;
+            }
+            Ok::<_, SessionError>(id)
+        });
+        let id = id.await?;
+        self.report_start(started);
+        Ok(id)
+    }
+
+    /// Starts a run without a new message, for example after one that failed. The messages whose
+    /// turn it is join it.
+    pub async fn go_on(&self) -> Result<SubmissionId, SessionError> {
+        let id = self.session().commit(async |tx| {
+            if self.busy(tx).await? {
+                let busy = format!("conversation {} works already", self.id);
+                return Err(SessionError::Rejected(busy));
+            }
+            let submission = NewSubmission {
+                conversation: self.id,
+                request_id: None,
+                notify: None,
+                progress: SubmissionProgress::Continue(ContinueProgress::Placed),
+            };
+            let id = tx.create_submission(submission).await?;
+            let mut inputs = runs::place(tx, self.id, Boundary::AfterRun).await?;
+            inputs.push(id);
+            runs::start(tx, self.id, inputs).await?;
+            Ok(id)
+        });
+        let id = id.await?;
+        self.report_start(true);
+        Ok(id)
+    }
+
+    /// Takes back a message that still waits, and returns it. None when it waits no more.
+    pub async fn withdraw(&self, id: SubmissionId) -> Result<Option<Queued>, SessionError> {
+        let withdrawn = self.session().commit(async |tx| {
+            let withdrawn = self.withdraw_from(tx, "withdrawn", |item| item.id == id);
+            withdrawn.await
+        });
+        Ok(withdrawn.await?.pop())
+    }
+
+    /// Stops the run and everything below it, and returns the messages that waited, which no run
+    /// takes any more. The run has ended once `wait_until_idle` returns.
+    pub async fn abort(&self) -> Result<Vec<Queued>, SessionError> {
+        self.session()
+            .commit(async |tx| {
+                tx.abort_conversation(self.id, false);
+                self.withdraw_from(tx, "aborted", |_| true).await
+            })
+            .await
+    }
+
+    pub async fn wait_until_idle(&self) -> Result<(), SessionError> {
+        self.session().wait_until_idle(Some(self.id)).await
+    }
+
+    /// Waits until the submission is answered, or it is certain that it never will be.
+    pub async fn wait_for(&self, id: SubmissionId) -> Result<SubmissionRecord, SessionError> {
+        self.session().wait_for_submission(id).await
+    }
+
+    /// The entries after `after`, oldest first.
+    pub async fn entries(&self, after: Option<EntryId>) -> Result<Vec<EntryRecord>, SessionError> {
+        context::entries(self.session(), self.id, after).await
+    }
+
+    /// Shows what happens now, whenever it changes.
+    pub fn watch(&self) -> Watch<Live> {
+        self.session().watch(self.id)
+    }
+
+    /// Shows the messages that wait, whenever they change.
+    pub fn watch_inbox(&self) -> Watch<Inbox> {
+        self.session().watch(self.id)
+    }
+
+    pub async fn usage(&self) -> Result<Totals, SessionError> {
+        let totals = self.session().snapshot(self.id).await?;
+        Ok(totals.unwrap_or_default())
+    }
+
+    fn session(&self) -> &Session {
+        &self.agent.session
+    }
+
+    async fn busy(&self, tx: &mut Tx<'_>) -> Result<bool, SessionError> {
+        let live = tx.existing_doc::<Live>(self.id).await?;
+        Ok(live.is_some_and(|live| live.run.is_some()))
+    }
+
+    async fn withdraw_from(
+        &self,
+        tx: &mut Tx<'_>,
+        reason: &str,
+        which: impl Fn(&Queued) -> bool,
+    ) -> Result<Vec<Queued>, SessionError> {
+        let Some(inbox) = tx.existing_doc::<Inbox>(self.id).await? else {
+            return Ok(Vec::new());
+        };
+        let withdrawn = inbox.items.extract_if(.., |item| which(item));
+        let withdrawn: Vec<Queued> = withdrawn.collect();
+        for item in &withdrawn {
+            let settlement = runs::unanswered(reason, None);
+            tx.settle_submission(item.id, settlement).await?;
+        }
+        Ok(withdrawn)
+    }
+
+    fn report_start(&self, started: bool) {
+        if started {
+            let conversation = self.id;
+            let event = || Event::RunStarted { conversation };
+            self.agent.host.telemetry.emit(event);
+        }
+    }
+}

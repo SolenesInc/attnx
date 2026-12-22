@@ -1,0 +1,22 @@
+[package]
+name = "attnx-agent"
+description = "An agent whose every step is stored: model calls, tool calls, and messages that wait"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+attnx-kernel.workspace = true
+attnx-models.workspace = true
+attnx-telemetry.workspace = true
+futures.workspace = true
+indexmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+attnx-sqlite.workspace = true
+futures = { workspace = true, features = ["executor"] }
+tempfile.workspace = true

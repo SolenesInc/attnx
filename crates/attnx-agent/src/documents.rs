@@ -1,0 +1,253 @@
+//! What an agent keeps beside the entries of a conversation.
+
+use std::fmt;
+use std::str::FromStr;
+
+use attnx_kernel::delta::Op;
+use attnx_kernel::{
+    ConversationId, Document, EntryId, History, LatestFork, Place, RewindableFork, SubmissionId,
+    TaskId,
+};
+use attnx_models::{AssistantMessage, Part, Usage};
+use attnx_telemetry::RunEnd;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::tail::Tail;
+
+/// After how many stored changes a document is stored whole again. The live document changes once a
+/// second while work runs, so it never replays more than about a minute of changes.
+const CHANGES: usize = 60;
+
+/// How a conversation works. A fork starts with the settings that its parent had at that entry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
+    /// How hard the model thinks, in the words of its provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Where the tools work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Names the conversation to the provider's cache. Forks share it, because they start with the
+    /// same messages.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) cache_key: String,
+}
+
+/// Written `provider/model`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRef {
+    pub provider: String,
+    pub model: String,
+}
+
+impl fmt::Display for ModelRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.provider, self.model)
+    }
+}
+
+impl FromStr for ModelRef {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text.split_once('/') {
+            Some((provider, model)) if !provider.is_empty() && !model.is_empty() => Ok(ModelRef {
+                provider: provider.into(),
+                model: model.into(),
+            }),
+            _ => Err(format!("{text:?} is not of the form provider/model")),
+        }
+    }
+}
+
+impl Document for Settings {
+    const KIND: &'static str = "agent";
+    const VERSION: u32 = 1;
+    type Of = ConversationId;
+
+    fn place(of: ConversationId) -> Place {
+        Place::conversation(of, History::Rewindable(RewindableFork::AsOf))
+    }
+
+    fn checkpoint(&self, _: &[Op], _: usize) -> bool {
+        true
+    }
+}
+
+/// The messages that wait for their turn, oldest first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Inbox {
+    pub items: Vec<Queued>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Queued {
+    pub id: SubmissionId,
+    pub mode: Mode,
+    pub content: Vec<Part>,
+}
+
+/// When a message that comes during a run joins the conversation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    /// Once the tools that run now are done, so the model takes it into account.
+    Steer,
+    /// Once the model has answered. Each such message gets an answer of its own.
+    #[default]
+    FollowUp,
+}
+
+impl Document for Inbox {
+    const KIND: &'static str = "inbox";
+    const VERSION: u32 = 1;
+    type Of = ConversationId;
+
+    fn place(of: ConversationId) -> Place {
+        Place::conversation(of, History::Latest(LatestFork::Initial))
+    }
+
+    fn checkpoint(&self, _: &[Op], changes_since_whole: usize) -> bool {
+        self.items.is_empty() || changes_since_whole >= CHANGES
+    }
+}
+
+/// What happens in a conversation right now. It is empty while nobody works.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Live {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<LiveRun>,
+    /// The model call that goes on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<Attempt>,
+    /// The tool calls of the last answer, in its order, until the model is asked again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Slot>,
+    /// Why the last run has no answer. It goes when the next run starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<RunFailure>,
+}
+
+/// From a message to the model's answer, with every tool call in between.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveRun {
+    /// The task that carries the run on now.
+    pub task: TaskId,
+    /// The submissions that the answer settles.
+    pub inputs: Vec<SubmissionId>,
+    /// How many times the model called tools.
+    pub rounds: u32,
+    pub started_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attempt {
+    /// Counts from 1.
+    pub number: u32,
+    /// What the model has said so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<AssistantMessage>,
+    /// The attempt failed, and the next one is on its way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<Retry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Retry {
+    /// When the next attempt was put off.
+    pub from: u64,
+    pub at: u64,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Slot {
+    pub call: String,
+    pub name: String,
+    pub task: TaskId,
+    pub status: SlotStatus,
+    /// The end of what the tool has put out so far. The entry has the rest once the call is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Tail>,
+    /// The result, once the call is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<EntryId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlotStatus {
+    Pending,
+    Running,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunFailure {
+    pub reason: RunEnd,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl Live {
+    pub(crate) fn slot(&mut self, task: TaskId) -> Option<&mut Slot> {
+        self.tools.iter_mut().find(|slot| slot.task == task)
+    }
+}
+
+impl Document for Live {
+    const KIND: &'static str = "live";
+    const VERSION: u32 = 1;
+    type Of = ConversationId;
+
+    fn place(of: ConversationId) -> Place {
+        Place::conversation(of, History::Latest(LatestFork::Initial))
+    }
+
+    fn checkpoint(&self, _: &[Op], changes_since_whole: usize) -> bool {
+        let running = |slot: &Slot| slot.status == SlotStatus::Running;
+        let quiet = self.attempt.is_none() && !self.tools.iter().any(running);
+        quiet || changes_since_whole >= CHANGES
+    }
+}
+
+/// The tokens that a conversation used, by model. A fork starts at zero.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Totals {
+    pub models: IndexMap<String, Usage>,
+}
+
+impl Document for Totals {
+    const KIND: &'static str = "usage";
+    const VERSION: u32 = 1;
+    type Of = ConversationId;
+
+    fn place(of: ConversationId) -> Place {
+        Place::conversation(of, History::Latest(LatestFork::Initial))
+    }
+
+    fn checkpoint(&self, _: &[Op], _: usize) -> bool {
+        true
+    }
+}
+
+/// The data of a tool result's entry.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ResultData {
+    pub end: attnx_telemetry::ToolCallEnd,
+}
+
+impl ResultData {
+    pub fn json(self) -> Value {
+        serde_json::to_value(self).expect("a name is plain JSON")
+    }
+}

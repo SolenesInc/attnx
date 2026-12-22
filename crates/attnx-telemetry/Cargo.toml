@@ -1,0 +1,13 @@
+[package]
+name = "attnx-telemetry"
+description = "What an agent reports about its work to the host, without any text of a conversation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+attnx-kernel.workspace = true
+attnx-models.workspace = true
+serde.workspace = true

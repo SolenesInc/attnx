@@ -1,0 +1,3 @@
+{"type":"transcript_start","provider":"openai","scenario":"too many requests, written after the API reference","metadata":{}}
+{"type":"expect_outbound","frame":{"model":"gpt-6-luna"}}
+{"type":"emit_inbound","frame":{"http":{"status":429,"body":{"error":{"message":"Rate limit reached.","type":"requests","param":null,"code":"rate_limit_exceeded"}}}}}

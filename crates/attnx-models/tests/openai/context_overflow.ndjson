@@ -1,0 +1,7 @@
+{"type":"transcript_start","provider":"openai","scenario":"a request past the context window, recorded from gpt-6-luna on 2026-11-11","metadata":{}}
+{"type":"expect_outbound","frame":{"model":"gpt-6-luna","input":"<any>"}}
+{"type":"emit_inbound","frame":{"type":"response.created","sequence_number":0,"response":{"id":"<resp:1>","status":"in_progress","model":"gpt-6-luna","error":null}}}
+{"type":"emit_inbound","frame":{"type":"response.in_progress","sequence_number":1,"response":{"id":"<resp:1>","status":"in_progress","model":"gpt-6-luna","error":null}}}
+{"type":"emit_inbound","frame":{"type":"response.metadata","sequence_number":2,"response_id":"<resp:1>","metadata":{"openai_chatgpt_moderation_metadata":{"prompt":{},"generation":{},"tool_call":{},"tool_response":{}}}}}
+{"type":"emit_inbound","frame":{"type":"error","sequence_number":3,"error":{"message":"Your input exceeds the context window of this model. Please adjust your input and try again.","type":"invalid_request_error","param":"input","code":"context_length_exceeded"}}}
+{"type":"emit_inbound","frame":{"type":"response.failed","sequence_number":4,"response":{"id":"<resp:1>","status":"failed","model":"gpt-6-luna","error":{"type":"invalid_request_error","param":"input","code":"context_length_exceeded","message":"Your input exceeds the context window of this model. Please adjust your input and try again."}}}}

@@ -1,0 +1,14 @@
+{"type":"transcript_start","provider":"openai","scenario":"an answer that ends while the model reasons, written after the API reference","metadata":{}}
+{"type":"expect_outbound","frame":{"model":"gpt-6-luna","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"prove it"}]}]}}
+{"type":"emit_inbound","frame":{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"First."}],"encrypted_content":"c2VjcmV0"}}}
+{"type":"emit_inbound","frame":{"type":"response.output_item.added","output_index":1,"item":{"type":"reasoning","id":"rs_2","summary":[]}}}
+{"type":"emit_inbound","frame":{"type":"response.reasoning_summary_text.delta","output_index":1,"summary_index":0,"delta":"Then"}}
+{"type":"emit_inbound","frame":{"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}}
+{"type":"expect_outbound","frame":{"model":"gpt-6-luna","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"prove it"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"go on"}]}]}}
+{"type":"emit_inbound","frame":{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_3","summary":[],"encrypted_content":"c2VjcmV0"}}}
+{"type":"emit_inbound","frame":{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}}
+{"type":"emit_inbound","frame":{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"Because"}}
+{"type":"emit_inbound","frame":{"type":"response.incomplete","response":{"id":"resp_2","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}}
+{"type":"expect_outbound","frame":{"model":"gpt-6-luna","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"prove it"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"go on"}]},{"type":"reasoning","id":"rs_3","encrypted_content":"c2VjcmV0"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Because"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"go on"}]}]}}
+{"type":"emit_inbound","frame":{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_2","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Done.","annotations":[]}]}}}
+{"type":"emit_inbound","frame":{"type":"response.completed","response":{"id":"resp_3","status":"completed"}}}
