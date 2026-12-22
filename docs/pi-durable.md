@@ -24,7 +24,8 @@ Nothing in attnx needs these yet:
 | The `t` and `m` changes, which cut a string's start and reorder a list | A comparison of two values is slow or large without them |
 | Definitions that change while a session is open (`§5.1`) | A host loads extensions while it runs. Until then it opens the session again |
 | Extensions and the hooks of a run: `onYield`, `afterTools`, `afterRun` (`§8`) | A host wants to change what a run does, not only to give it tools and instructions |
-| Compaction, `reset`, handoff, and edits of the context | A conversation outgrows a model's context. Until then the run ends with the provider's error |
+| `reset`, handoff, and edits of the context | A host wants to change what the model sees other than by a summary |
+| Compaction in the background, its hook, and settings for when it starts and how much it keeps | Someone minds the wait for a summary, or a model needs other numbers |
 | Writes, which are entries that wait for the end of a run, and entries that only people see | A host has something to add that is not a message |
 | Tools that end later than their call, and rounds that run one call after the other | A host has such a tool |
 | In code mode: a tool search, namespaces, results with a structure, images and long output in files, a store between programs, and model calls from a program | A model needs one of them for a task that it does today |
@@ -92,6 +93,16 @@ The agent:
 | `edit` in a file that is not UTF-8 | Replaces what it cannot read | Refuses |
 | A pipe or a device as a file | Is opened, which can wait for ever | Is refused |
 | Images for the model | Up to 2,000 px and 4.5 MiB, or what the model's entry in the catalog says | Up to 2,000 px and 4.5 MB for every model. A GIF becomes a still PNG, because OpenAI takes no other. A BMP is a file like any other |
+
+Compaction (`§8.7`):
+
+| What | pi-durable | attnx |
+| --- | --- | --- |
+| When a conversation is too long | At the model's window less 16,384 tokens | At a number that the provider gives for each model it lists. For OpenAI it is 272,000 of 1,050,000, because a request with more costs twice as much. For any other model, when the provider refuses the request |
+| A compaction that someone asks for | Goes on beside the run. Its summary joins as a write once the run has ended | Waits for its turn as a message does, and is a run of its own. So nothing joins the conversation while a summary is written |
+| What asks for the summary | A request that is fixed at the first attempt, with a limit on the length of the answer | Each attempt takes the model that the conversation has then. Without a limit |
+| A compaction that failed | Shows in the live document until another one works | Leaves an entry, as a run that ended does |
+| The length of a text that no provider has counted | A token for 3.5 characters | A token for 3.5 bytes |
 
 Code mode (`§7.6`):
 

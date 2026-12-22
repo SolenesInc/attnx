@@ -67,6 +67,10 @@ pub enum RunEnd {
     Interrupted,
     /// The conversation does not end in something that a model answers.
     NothingToAnswer,
+    /// A summary took the place of the older part of the conversation, as someone had asked.
+    Compacted,
+    /// Someone asked for that, and the conversation is too short for it.
+    NothingToCompact,
     /// attnx failed.
     Faulted,
 }

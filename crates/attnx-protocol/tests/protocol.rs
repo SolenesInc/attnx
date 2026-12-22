@@ -53,7 +53,9 @@ impl Client {
                     if self.ended.contains(&id) {
                         assert_eq!(self.items[at].1, before, "{id} had ended");
                     }
-                    if let Item::Call { end: Some(_), .. } = self.items[at].1 {
+                    if let Item::Call { end: Some(_), .. } | Item::Compaction { end: Some(_), .. } =
+                        self.items[at].1
+                    {
                         self.ended.insert(id);
                     }
                 }
@@ -135,7 +137,7 @@ fn text_of(item: &mut Item) -> &mut String {
         | Item::Text { text }
         | Item::Thinking { text }
         | Item::Call { text, .. } => text,
-        Item::End(_) => panic!("an end has no text"),
+        Item::Compaction { .. } | Item::End(_) => panic!("{item:?} has no text"),
     }
 }
 
@@ -155,6 +157,15 @@ fn line(item: &Item) -> String {
         } => {
             let now = end.map_or(json!(status), |end| json!(end));
             format!("{tool} {} {text}", now.as_str().unwrap())
+        }
+        Item::Compaction { reason, end } => {
+            let now = match end {
+                None => "goes on",
+                Some(CompactionEnd::Compacted { .. }) => "is done",
+                Some(CompactionEnd::Failed { why }) => why,
+                Some(CompactionEnd::Aborted) => "was stopped",
+            };
+            format!("{reason:?} summary {now}")
         }
         Item::End(report) => format!(
             "{} after {}",
@@ -381,6 +392,11 @@ impl<'de> serde::Deserialize<'de> for IndexSteps {
 
 fn nap(id: &str, steps: &[u64]) -> Turn {
     Turn::call(id, "nap", json!({"steps": steps}))
+}
+
+/// More than a summary leaves as it is, and less than half of what is too much for the model.
+fn long() -> Turn {
+    Turn::say(&"Six. ".repeat(16_000))
 }
 
 #[test]
@@ -763,6 +779,52 @@ fn a_session_that_was_lost_is_not_taken_for_the_old_one() {
     assert_eq!(heard, [json!({"type": "lost", "after": after}), refused]);
 }
 
+#[test]
+fn a_client_can_have_a_conversation_compacted() {
+    let lab = Lab::new([long(), long(), Turn::say("The fi").and_hang()]);
+    lab.ask("r1", "one");
+    lab.ask("r2", "two");
+    let before = lab.shown();
+    let compact = |lab: &Lab, request: &str| {
+        lab.send(json!({"type": "compact", "request": request, "instructions": "the numbers"}));
+    };
+    compact(&lab, "c1");
+    assert_eq!(lab.shown()[..before.len()], before);
+    let now = "Manual summary goes on";
+    assert_eq!(lab.shown()[before.len()..], [now]);
+    lab.heard();
+    let turns = [
+        Turn::say("The first."),
+        Turn::say("Three."),
+        long(),
+        long(),
+        Turn::say("All."),
+        Turn::say("Six."),
+    ];
+    let lab = lab.crash(turns);
+    compact(&lab, "c1");
+    let done = json!({"type": "submission", "request": "c1", "status": "done"});
+    let heard = lab.heard().pop().unwrap();
+    for member in ["type", "request", "status"] {
+        assert_eq!(heard[member], done[member]);
+    }
+    let end = ["Manual summary is done", "compacted after 0"];
+    assert_eq!(lab.shown()[before.len()..], end);
+
+    for request in ["r3", "r4", "r5", "r6"] {
+        lab.ask(request, "go");
+    }
+    let shown = lab.shown();
+    let end = [
+        "r6 asks go",
+        "Threshold summary is done",
+        "model says Six.",
+        "answered after 0",
+    ];
+    assert_eq!(shown[shown.len() - 4..], end);
+    lab.done();
+}
+
 /// Whatever happens, a client that comes back after each crash sees what a new client sees.
 #[test]
 fn a_client_never_differs_from_a_new_one() {
@@ -778,7 +840,7 @@ fn a_client_never_differs_from_a_new_one() {
         let script = |pick: &mut dyn FnMut(u64) -> u64| {
             let turns = (0..12).map(|turn| {
                 let id = format!("call{}", pick(2));
-                match pick(9) {
+                match pick(11) {
                     0 => Turn::think("No.").and_say("One.").and_hang(),
                     1 => Turn::think("Hm.")
                         .and_say("Two")
@@ -792,6 +854,7 @@ fn a_client_never_differs_from_a_new_one() {
                     4 => nap(&id, &[]).and_call("other", "nap", json!({"steps": [700]})),
                     5 => Turn::say("Four").and_fail(CallError::lasting("no")),
                     6 => each(&id, &[&[800], &[], &[50, 2500]]),
+                    7 | 8 => long(),
                     _ => Turn::think("So.").and_say(&format!("Five, {turn}.")),
                 }
             });
@@ -832,6 +895,10 @@ fn a_client_never_differs_from_a_new_one() {
                     client.after = client.positions.get(at).copied();
                     drop(client);
                     lab = lab.crash(script(&mut pick));
+                }
+                14 => {
+                    let request = format!("c{}", pick(step + 1));
+                    lab.send(json!({"type": "compact", "request": request}));
                 }
                 _ => lab.pass(pick(3000)),
             }

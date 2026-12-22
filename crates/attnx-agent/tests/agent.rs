@@ -22,6 +22,13 @@ fn runs(lab: &Lab) -> Vec<String> {
     runs.collect()
 }
 
+fn follow_up(text: &str) -> Ask {
+    Ask::Answer {
+        mode: Mode::FollowUp,
+        content: vec![Part::text(text)],
+    }
+}
+
 #[test]
 fn a_message_gets_an_answer() {
     let lab = Lab::new([Turn::say("Hello.")]);
@@ -117,7 +124,7 @@ fn a_message_that_waits_can_be_taken_back() {
     let first = lab.say("go");
     let second = lab.say("no, wait");
     let withdrawn = lab.machine.run(lab.chat().withdraw(second)).unwrap();
-    assert_eq!(withdrawn.unwrap().content, [Part::text("no, wait")]);
+    assert_eq!(withdrawn.unwrap().ask, follow_up("no, wait"));
     assert_eq!(lab.machine.run(lab.chat().withdraw(first)), Ok(None));
     lab.pass(100);
     assert_eq!(lab.why(second).0, "withdrawn");
@@ -161,21 +168,10 @@ fn an_answer_whose_calls_cannot_be_told_apart_is_made_again() {
 
 #[test]
 fn a_run_fails_when_no_retry_can_help() {
-    let after = |retry_after| {
-        let message = "no".into();
-        Turn::default().and_fail(CallError {
-            message,
-            retry_after,
-        })
-    };
-    let hopeless = Lab::new([after(None)]);
-    let too_long = Lab::new([after(Some(60_001))]);
-    let too_often = Lab::new([
-        after(Some(5000)),
-        after(Some(0)),
-        after(Some(0)),
-        after(Some(0)),
-    ]);
+    let after = |remedy| Turn::default().and_fail(CallError::new("no", remedy));
+    let hopeless = Lab::new([after(Remedy::None)]);
+    let too_long = Lab::new([after(Remedy::Wait(60_001))]);
+    let too_often = Lab::new([5000, 0, 0, 0].map(|wait| after(Remedy::Wait(wait))));
     let ids = [&hopeless, &too_long, &too_often].map(|lab| lab.say("hi"));
     for wait in [5000, 4000, 8000] {
         too_often.pass(wait);
@@ -380,7 +376,7 @@ fn an_abort_stops_the_model_and_gives_back_what_waited() {
     let first = lab.say("hi");
     let second = lab.say("and then?");
     let withdrawn = lab.machine.run(lab.chat().abort()).unwrap();
-    assert_eq!(withdrawn[0].content, [Part::text("and then?")]);
+    assert_eq!(withdrawn[0].ask, follow_up("and then?"));
     lab.machine.work();
     assert_eq!(lab.why(first).0, "aborted");
     assert_eq!(lab.why(second).0, "aborted");
@@ -687,4 +683,332 @@ fn telemetry_tells_what_a_new_process_took_over() {
     lab.events();
     let lab = lab.crash([]);
     assert_eq!(lab.events()[0], resumed(Resumed::ToolCall));
+}
+
+/// A text of 30,000 tokens. More than one and a half of them is too much for the scripted model.
+fn long(letter: char) -> String {
+    letter.to_string().repeat(105_000)
+}
+
+/// A conversation of 60,000 tokens.
+fn long_chat(turns: impl IntoIterator<Item = Turn>) -> Lab {
+    let first = [Turn::say(&long('a')), Turn::say(&long('b'))];
+    let lab = Lab::new(first.into_iter().chain(turns));
+    lab.say("one");
+    lab.say("two");
+    lab.events();
+    lab
+}
+
+/// The messages of the last request, with a long text as its first letter.
+fn seen(lab: &Lab) -> Vec<String> {
+    let shorten = |line: String| {
+        "ab".chars()
+            .fold(line, |line, of| line.replace(&long(of), &of.to_string()))
+    };
+    lab.seen().into_iter().map(shorten).collect()
+}
+
+fn summary(text: &str) -> String {
+    format!(
+        "user The conversation history before this point was compacted into the following \
+         summary:\n\n<summary>\n{text}\n</summary>"
+    )
+}
+
+fn compact(lab: &Lab, instructions: Option<&str>) -> SubmissionId {
+    let wanted = Compact {
+        instructions: instructions.map(Into::into),
+        request_id: Some("c-1".into()),
+    };
+    let id = lab.machine.run(lab.chat().compact(wanted)).unwrap();
+    lab.machine.work();
+    id
+}
+
+/// How the compactions ended.
+fn compactions(lab: &Lab) -> Vec<CompactionReport> {
+    let entries = lab.entries().into_iter();
+    let reports = entries.filter_map(|entry| match Note::of(&entry)? {
+        Note::Compaction { report, .. } => Some(report),
+        _ => None,
+    });
+    reports.collect()
+}
+
+#[test]
+fn a_conversation_that_grows_too_long_goes_on_with_a_summary() {
+    let lab = long_chat([
+        Turn::say("The first."),
+        Turn::say("Three."),
+        Turn::say(&long('a')),
+        Turn::say("Both."),
+        Turn::say("Five."),
+    ]);
+    let before = lab.transcript();
+    let third = lab.say("three");
+    assert_eq!(lab.answer(third), "model Three.");
+    assert_eq!(
+        seen(&lab),
+        [&summary("The first."), "model b", "user three", SYSTEM]
+    );
+    assert_eq!(lab.transcript()[..before.len()], before);
+    let [CompactionReport { reason, end }] = &compactions(&lab)[..] else {
+        panic!("one compaction");
+    };
+    assert_eq!(*reason, CompactionReason::Threshold);
+    let CompactionEnd::Compacted { before, after } = end else {
+        panic!("{end:?}");
+    };
+    assert!((60_000..61_000).contains(before), "{before}");
+    assert!((30_000..31_000).contains(after), "{after}");
+
+    lab.say("four");
+    lab.say("five");
+    let expected = [&summary("Both."), "model a", "user five", SYSTEM];
+    assert_eq!(seen(&lab), expected);
+    let requests = lab.model.requests();
+    let of_summary = line(&requests[requests.len() - 2].messages[1]);
+    assert!(of_summary.contains("[User]: The conversation history before"));
+    assert!(of_summary.contains("The first."));
+    assert!(of_summary.contains("[Assistant]: Three."));
+}
+
+#[test]
+fn a_conversation_is_as_long_as_the_provider_says() {
+    let counted = |cache_read| Usage {
+        input: 10_000,
+        output: 1,
+        cache_read,
+        ..Usage::default()
+    };
+    let lab = Lab::new([
+        Turn::say(&long('a')),
+        Turn::say("Two.").using(counted(40_000)),
+        Turn::say("The first."),
+        Turn::say("Three."),
+        Turn::say("Four."),
+    ]);
+    lab.say("one");
+    lab.say("two");
+    lab.say("three");
+    let seen = seen(&lab);
+    assert_eq!(seen[0], summary("The first."));
+    let kept = ["model a", "user two", "model Two.", "user three", SYSTEM];
+    assert_eq!(seen[1..], kept);
+    // What the provider counted before the summary does not count any more.
+    lab.say("four");
+    assert_eq!(compactions(&lab).len(), 1);
+
+    let short = [Turn::say(&long('b')).using(counted(0)), Turn::say("Three.")];
+    let lab = Lab::new([Turn::say(&long('a'))].into_iter().chain(short));
+    lab.say("one");
+    lab.say("two");
+    lab.say("three");
+    assert_eq!(compactions(&lab), []);
+}
+
+#[test]
+fn a_summary_never_parts_a_result_from_its_call() {
+    // The result alone is as long as what stays.
+    let text = "b".repeat(72_000);
+    let lab = Lab::new([
+        call("a", &text),
+        call("b", &text),
+        Turn::say("The first."),
+        Turn::say("Done."),
+    ]);
+    let id = lab.say("go");
+    assert_eq!(lab.answer(id), "model Done.");
+    let seen = lab.seen();
+    let kept = [
+        "model echo#b".into(),
+        format!("tool#b {text}"),
+        SYSTEM.into(),
+    ];
+    assert_eq!(seen[0], summary("The first."));
+    assert!(seen[1..] == kept);
+}
+
+#[test]
+fn someone_can_ask_for_a_summary() {
+    let lab = long_chat([Turn::say("The first."), Turn::say("Three.")]);
+    let id = compact(&lab, Some("the numbers"));
+    let asked = lab.model.requests()[2].clone();
+    assert_eq!(asked.cache_key, None);
+    assert!(line(&asked.messages[1]).ends_with("\n\nAdditional focus: the numbers"));
+    assert_eq!(runs(&lab), ["started", "compacted"]);
+    let lab = lab.crash([Turn::say("Three.")]);
+    assert_eq!(compact(&lab, None), id);
+    assert_eq!(lab.answer(id), summary("The first."));
+    lab.say("three");
+    assert_eq!(
+        seen(&lab),
+        [&summary("The first."), "model b", "user three", SYSTEM]
+    );
+}
+
+#[test]
+fn a_model_gets_its_whole_setup_again_after_a_summary() {
+    let answers = ["Two.", "The first.", "Three."];
+    let first = [Turn::say(&long('a'))];
+    let lab = Lab::new(first.into_iter().chain(answers.map(Turn::say)));
+    lab.say("one");
+    lab.configure(|settings| settings.instructions = Some("Be kind.".into()));
+    lab.say("two");
+    compact(&lab, None);
+    lab.say("three");
+    let expected = [
+        &summary("The first."),
+        "model a",
+        "user two",
+        "model Two.",
+        "user three",
+        "system style=Be brief. instructions=Be kind. +echo +nap +look",
+    ];
+    assert_eq!(seen(&lab), expected);
+}
+
+#[test]
+fn a_summary_waits_its_turn_and_messages_wait_for_it() {
+    let lab = Lab::new([
+        nap("a", &"a".repeat(40_000), 100),
+        Turn::say("One."),
+        Turn::say("The first."),
+        Turn::say("Two."),
+    ]);
+    lab.say("one");
+    let wanted = compact(&lab, None);
+    let second = lab.say("two");
+    assert_eq!(lab.live().compaction, None);
+    lab.pass(100);
+    assert_eq!(lab.answer(wanted), summary("The first."));
+    assert_eq!(lab.answer(second), "model Two.");
+    assert_eq!(
+        runs(&lab),
+        [
+            "started",
+            "answered",
+            "started",
+            "compacted",
+            "started",
+            "answered"
+        ]
+    );
+}
+
+#[test]
+fn a_conversation_that_the_provider_finds_too_long_is_compacted_once() {
+    let refused = || Turn::default().and_fail(CallError::new("too long", Remedy::Shorten));
+    let first = || Turn::say(&long('a'));
+    let lab = Lab::new([
+        first(),
+        refused(),
+        Turn::say("The first."),
+        Turn::say("Two."),
+        refused(),
+    ]);
+    lab.say("one");
+    let second = lab.say("two");
+    assert_eq!(lab.answer(second), "model Two.");
+    let [CompactionReport { reason, .. }] = &compactions(&lab)[..] else {
+        panic!("one compaction");
+    };
+    assert_eq!(*reason, CompactionReason::Overflow);
+    let too_short = lab.say("three");
+    assert_eq!(lab.why(too_short).1.unwrap(), "too long");
+
+    let lab = Lab::new([first(), refused(), Turn::say("The first."), refused()]);
+    lab.say("one");
+    let second = lab.say("two");
+    assert_eq!(lab.why(second).1.unwrap(), "too long");
+    assert_eq!(compactions(&lab).len(), 1);
+}
+
+#[test]
+fn a_conversation_without_a_summary_stays_as_it_is() {
+    let busy = || Turn::default().and_fail(CallError::passing("busy"));
+    let broke = || Turn::default().and_fail(CallError::lasting("no money"));
+    let lab = long_chat([
+        busy(),
+        broke(),
+        Turn::say("Three."),
+        Turn::say("").cut_short(),
+    ]);
+    let id = compact(&lab, None);
+    assert_eq!(lab.live().attempt.unwrap().retry.unwrap().error, "busy");
+    lab.pass(2000);
+    assert_eq!(lab.why(id), ("modelError".into(), Some("no money".into())));
+    let why = "no money".into();
+    let end = CompactionEnd::Failed { why };
+    let reason = CompactionReason::Manual;
+    assert_eq!(compactions(&lab), [CompactionReport { reason, end }]);
+
+    lab.configure(|settings| settings.model = Some("scripted/two".parse().unwrap()));
+    lab.say("three");
+    let expected = [
+        "user one",
+        SYSTEM,
+        "model a",
+        "user two",
+        "model b",
+        "user three",
+    ];
+    assert_eq!(seen(&lab), expected);
+
+    lab.configure(|settings| settings.model = Some("scripted/one".parse().unwrap()));
+    let fourth = lab.say("four");
+    let why = "The conversation is too long, and it has no summary. The summary was cut short.";
+    assert_eq!(lab.why(fourth), ("modelError".into(), Some(why.into())));
+}
+
+#[test]
+fn a_short_conversation_is_not_compacted_and_the_next_message_is_answered() {
+    let lab = Lab::new([nap("a", "one", 100), Turn::say("One."), Turn::say("Two.")]);
+    lab.say("one");
+    let wanted = compact(&lab, None);
+    let second = lab.say("two");
+    lab.pass(100);
+    let why = "The conversation is too short to be compacted.";
+    assert_eq!(
+        lab.why(wanted),
+        ("nothingToCompact".into(), Some(why.into()))
+    );
+    assert_eq!(lab.answer(second), "model Two.");
+}
+
+#[test]
+fn a_summary_that_was_cut_off_is_written_again_or_given_up() {
+    let hangs = || Turn::say("The fi").and_hang();
+    let lab = long_chat([hangs()]);
+    let third = lab.say("three");
+    let lab = lab.crash([hangs()]);
+    assert_eq!(
+        lab.live().compaction.unwrap().reason,
+        CompactionReason::Threshold
+    );
+    let lab = lab.crash([Turn::say("The first."), Turn::say("Three.")]);
+    lab.machine.work();
+    assert_eq!(lab.answer(third), "model Three.");
+    assert_eq!(
+        seen(&lab),
+        [&summary("The first."), "model b", "user three", SYSTEM]
+    );
+
+    let busy = Turn::default().and_fail(CallError::passing("busy"));
+    let lab = long_chat([busy, hangs(), Turn::say("The first."), Turn::say("Four.")]);
+    let third = lab.say("three");
+    let retry = || lab.live().attempt.unwrap().retry;
+    assert_eq!(retry().unwrap().error, "busy");
+    lab.pass(2000);
+    assert_eq!(retry(), None);
+    lab.machine.run(lab.chat().abort()).unwrap();
+    lab.machine.work();
+    assert_eq!(lab.why(third).0, "aborted");
+    let end = CompactionEnd::Aborted;
+    let reason = CompactionReason::Threshold;
+    assert_eq!(compactions(&lab), [CompactionReport { reason, end }]);
+    assert_eq!(lab.live().compaction, None);
+    let fourth = lab.say("four");
+    assert_eq!(lab.answer(fourth), "model Four.");
 }

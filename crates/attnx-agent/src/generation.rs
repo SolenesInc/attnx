@@ -3,18 +3,21 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use attnx_kernel::{
-    ConversationId, JoinPolicy, Run, SessionError, Step, Task, TaskError, TaskId, TaskOwner,
-    TaskRecord, Tx,
+    ConversationId, JoinPolicy, Run, SessionError, Step, Task, TaskError, TaskId, TaskOutcome,
+    TaskOwner, TaskRecord, Tx,
 };
-use attnx_models::{Answer, AssistantMessage, CallError, Message, Request, Setup, StopReason};
-use attnx_telemetry::{Event, ModelCallEnd, Resumed, RunEnd};
+use attnx_models::{
+    Answer, AssistantMessage, CallError, Message, Remedy, Request, Setup, StopReason,
+};
+use attnx_telemetry::{Event, Resumed, RunEnd};
 use serde::{Deserialize, Serialize};
 
-use crate::context;
-use crate::documents::{Attempt, Live, ModelRef, Retry, RunReport, Settings, Slot};
-use crate::host::Host;
+use crate::compaction::{Compaction, CompactionInput};
+use crate::context::{self, Context};
+use crate::documents::{Attempt, CompactionReason, Live, ModelRef, Retry, Settings, Slot};
+use crate::host::{Host, ModelCall};
 use crate::progress::show_while;
-use crate::runs::{self, Boundary, Outcome};
+use crate::runs::{self, Outcome};
 use crate::tool::{ToolInput, ToolTask};
 
 /// How often a failed answer is tried again, and how long the first wait is. Each wait doubles.
@@ -35,15 +38,26 @@ pub(crate) struct GenerationInput {}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "camelCase")]
 pub(crate) enum At {
-    Prepare {
-        attempt: u32,
+    Prepare(Try),
+    /// The conversation gives way to a summary before the model is asked.
+    Compact {
+        task: TaskId,
+        #[serde(flatten)]
+        next: Try,
     },
     /// The model answers. A task that starts here was cut off.
-    Request {
-        attempt: u32,
-    },
+    Request(Try),
     /// The model waits for its tools.
     Tools,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct Try {
+    /// Counts from 1.
+    attempt: u32,
+    /// The conversation was compacted for this answer. Doing so again would not help.
+    #[serde(default)]
+    compacted: bool,
 }
 
 type Ran = Result<(), TaskError>;
@@ -56,13 +70,17 @@ impl Task for Generation {
     type Output = ();
 
     fn start(_: &GenerationInput) -> At {
-        At::Prepare { attempt: 1 }
+        At::Prepare(Try {
+            attempt: 1,
+            compacted: false,
+        })
     }
 
     async fn run(&self, run: &Run<Self>, at: At) -> Ran {
         match at {
-            At::Prepare { attempt } => self.ask(run, attempt).await,
-            At::Request { attempt } => self.resume(run, attempt).await,
+            At::Prepare(this) => self.ask(run, this).await,
+            At::Compact { task, next } => self.compacted(run, task, next).await,
+            At::Request(this) => self.resume(run, this).await,
             At::Tools => self.go_on(run).await,
         }
     }
@@ -82,7 +100,7 @@ impl Task for Generation {
             })
         })
         .await?;
-        self.report(conversation, ended, started);
+        self.0.report_run(conversation, ended, started);
         Ok(())
     }
 
@@ -96,25 +114,23 @@ impl Task for Generation {
         runs::keep_partial(tx, conversation).await?;
         let outcome = Outcome::Failed(RunEnd::Faulted, Some(error.message.clone()));
         let ended = runs::end(tx, conversation, outcome).await?;
-        self.report(conversation, ended, false);
+        self.0.report_run(conversation, ended, false);
         Ok(())
     }
 }
 
 impl Generation {
-    async fn ask(&self, run: &Run<Self>, attempt: u32) -> Ran {
+    async fn ask(&self, run: &Run<Self>, this: Try) -> Ran {
+        let Try { attempt, compacted } = this;
         let (session, conversation) = (run.session(), run.conversation());
         let settings = session.snapshot::<Settings>(conversation).await?;
         let settings = settings.unwrap_or_default();
-        let Some(ModelRef { provider, model }) = &settings.model else {
-            let why = "The conversation has no model.";
-            return self.fail(run, RunEnd::NoModel, why.into(), None).await;
+        let (service, ModelRef { provider, model }) = match self.0.model(&settings) {
+            Ok(found) => found,
+            Err(why) => return self.fail(run, RunEnd::NoModel, why, None).await,
         };
-        let Some(service) = self.0.provider_named(provider) else {
-            let why = format!("There is no provider {provider} for the model {model}.");
-            return self.fail(run, RunEnd::NoModel, why, None).await;
-        };
-        let mut messages = context::messages(session, conversation).await?;
+        let context = Context::of(session, conversation).await?;
+        let mut messages = context.messages();
         let said = |message: &&Message| !matches!(message, Message::System(_));
         let last = messages.iter().rfind(said);
         if !matches!(last, Some(Message::User(_) | Message::ToolResult(_))) {
@@ -126,16 +142,23 @@ impl Generation {
         let began = session.now();
         let change = Setup::of(&messages).change_to(&self.0.setup(&settings), began);
         let change = change.map(Message::System);
+        let can_shrink = || !compacted && context.cut().is_some();
+        let models = service.models().into_iter();
+        let most = models
+            .filter(|known| known.id == *model)
+            .map(|known| known.compact_at);
+        let tokens = context.tokens() + context::tokens(&change);
+        if most.min().is_some_and(|most| tokens > most) && can_shrink() {
+            return self
+                .compact(run, this, CompactionReason::Threshold, None)
+                .await;
+        }
         run.commit(async |tx| {
             if let Some(change) = &change {
                 runs::append(tx, conversation, "system", change, None).await?;
             }
-            tx.doc(conversation, Live::default).await?.attempt = Some(Attempt {
-                number: attempt,
-                message: None,
-                retry: None,
-            });
-            Ok::<_, SessionError>(Step::Go(At::Request { attempt }))
+            tx.doc(conversation, Live::default).await?.attempt = Some(Attempt::number(attempt));
+            Ok::<_, SessionError>(Step::Go(At::Request(this)))
         })
         .await?;
         messages.extend(change);
@@ -146,7 +169,7 @@ impl Generation {
             model: model.clone(),
             effort: settings.effort.clone(),
             messages,
-            cache_key: settings.cache_key.clone(),
+            cache_key: Some(settings.cache_key.clone()),
         };
         let changed = async || {
             answer.changed().await;
@@ -163,36 +186,81 @@ impl Generation {
         if !message.content.is_empty() {
             first_piece.get_or_init(|| now);
         }
-        let retry_after = match called.and_then(|()| check_ids(&message)) {
-            Ok(()) => None,
+        let remedy = match called.and_then(|()| check_ids(&message)) {
+            Ok(()) => Remedy::None,
             Err(error) => {
                 message.stop_reason = StopReason::Error;
                 message.error_message = Some(error.message);
-                error.retry_after
+                error.remedy
             }
         };
-        self.0.telemetry.emit(|| Event::ModelCalled {
-            conversation,
-            provider: provider.clone(),
-            model: model.clone(),
+        let call = ModelCall {
             attempt,
-            end: match message.stop_reason {
-                StopReason::Error => ModelCallEnd::Failed,
-                _ => ModelCallEnd::Answered,
-            },
-            milliseconds: now.saturating_sub(began),
-            first_piece_milliseconds: first_piece.get().map(|at| at.saturating_sub(began)),
-            usage: message.usage,
-        });
+            answer: &message,
+            first_piece: first_piece.get().copied(),
+            now,
+        };
+        self.0.report_call(conversation, call);
         match message.stop_reason {
-            StopReason::Error => self.failed(run, attempt, message, retry_after).await,
+            StopReason::Error if remedy == Remedy::Shorten && can_shrink() => {
+                self.compact(run, this, CompactionReason::Overflow, Some(message))
+                    .await
+            }
+            StopReason::Error => self.failed(run, this, message, remedy).await,
             StopReason::ToolUse => self.call_tools(run, message).await,
             _ => self.answered(run, message).await,
         }
     }
 
+    /// Has a summary written, and then goes on.
+    async fn compact(
+        &self,
+        run: &Run<Self>,
+        this: Try,
+        reason: CompactionReason,
+        message: Option<AssistantMessage>,
+    ) -> Ran {
+        let conversation = run.conversation();
+        run.commit(async |tx| {
+            keep(tx, conversation, message).await?;
+            let input = CompactionInput {
+                reason,
+                instructions: None,
+            };
+            let owner = TaskOwner::Task(run.id());
+            let task = tx.create_task::<Compaction>(owner, input).await?;
+            runs::show_compaction(tx, conversation, task, reason).await?;
+            let next = Try {
+                compacted: true,
+                ..this
+            };
+            Ok::<_, SessionError>(Step::Wait {
+                then: At::Compact { task, next },
+                on: vec![task],
+                policy: JoinPolicy::AllSettled,
+            })
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn compacted(&self, run: &Run<Self>, task: TaskId, next: Try) -> Ran {
+        let why = match run.session().wait_for_task(task).await? {
+            TaskOutcome::Completed { .. } => {
+                run.commit(async |_| Ok::<_, SessionError>(Step::Go(At::Prepare(next))))
+                    .await?;
+                return Ok(());
+            }
+            TaskOutcome::Failed { error, .. } | TaskOutcome::Faulted { error } => error.message,
+            TaskOutcome::Orphaned { reason } => reason,
+            TaskOutcome::Aborted { .. } => "It was stopped.".into(),
+        };
+        let why = format!("The conversation is too long, and it has no summary. {why}");
+        self.fail(run, RunEnd::ModelError, why, None).await
+    }
+
     /// Asks again after the last process ended while the model answered.
-    async fn resume(&self, run: &Run<Self>, attempt: u32) -> Ran {
+    async fn resume(&self, run: &Run<Self>, this: Try) -> Ran {
         let conversation = run.conversation();
         self.0.telemetry.emit(|| Event::Resumed {
             conversation,
@@ -203,30 +271,28 @@ impl Generation {
             // It was closed in order, so nothing speaks against asking again at once.
             run.commit(async |tx| {
                 runs::keep_partial(tx, conversation).await?;
-                Ok::<_, SessionError>(Step::Go(At::Prepare { attempt }))
+                Ok::<_, SessionError>(Step::Go(At::Prepare(this)))
             })
             .await?;
             return Ok(());
         }
-        if attempt > RETRIES {
-            return self.fail(run, RunEnd::Interrupted, why.into(), None).await;
+        match wait(this.attempt, Remedy::Wait(0)) {
+            Some(wait) => self.retry(run, this, wait, why.into(), None).await,
+            None => self.fail(run, RunEnd::Interrupted, why.into(), None).await,
         }
-        self.retry(run, attempt, 0, why.into(), None).await
     }
 
     async fn failed(
         &self,
         run: &Run<Self>,
-        attempt: u32,
+        this: Try,
         message: AssistantMessage,
-        retry_after: Option<u64>,
+        remedy: Remedy,
     ) -> Ran {
         let why = message.error_message.clone().unwrap_or_default();
-        match retry_after {
-            Some(wait) if attempt <= RETRIES && wait <= LONGEST_WAIT => {
-                self.retry(run, attempt, wait, why, Some(message)).await
-            }
-            _ => self.fail(run, RunEnd::ModelError, why, Some(message)).await,
+        match wait(this.attempt, remedy) {
+            Some(wait) => self.retry(run, this, wait, why, Some(message)).await,
+            None => self.fail(run, RunEnd::ModelError, why, Some(message)).await,
         }
     }
 
@@ -234,26 +300,25 @@ impl Generation {
     async fn retry(
         &self,
         run: &Run<Self>,
-        attempt: u32,
-        at_least: u64,
+        this: Try,
+        wait: u64,
         error: String,
         message: Option<AssistantMessage>,
     ) -> Ran {
         let conversation = run.conversation();
-        let wait = (FIRST_WAIT << (attempt - 1)).max(at_least);
         run.commit(async |tx| {
             keep(tx, conversation, message).await?;
             let from = tx.now();
             let at = from + wait;
             tx.doc(conversation, Live::default).await?.attempt = Some(Attempt {
-                number: attempt,
-                message: None,
                 retry: Some(Retry { from, at, error }),
+                ..Attempt::number(this.attempt)
             });
             Ok::<_, SessionError>(Step::Sleep {
-                then: At::Prepare {
-                    attempt: attempt + 1,
-                },
+                then: At::Prepare(Try {
+                    attempt: this.attempt + 1,
+                    ..this
+                }),
                 until: Some(at),
                 signals: Vec::new(),
             })
@@ -282,7 +347,7 @@ impl Generation {
             })
         })
         .await?;
-        self.report(conversation, ended, false);
+        self.0.report_run(conversation, ended, false);
         Ok(())
     }
 
@@ -325,7 +390,7 @@ impl Generation {
     async fn go_on(&self, run: &Run<Self>) -> Ran {
         let conversation = run.conversation();
         run.commit(async |tx| {
-            let placed = runs::place(tx, conversation, Boundary::AfterTools).await?;
+            let placed = runs::place_steers(tx, conversation).await?;
             let owner = TaskOwner::Conversation(conversation);
             let next = tx
                 .create_task::<Generation>(owner, GenerationInput {})
@@ -352,23 +417,18 @@ impl Generation {
             Ok::<_, SessionError>(Step::Done(()))
         })
         .await?;
-        self.report(conversation, ended, started);
+        self.0.report_run(conversation, ended, started);
         Ok(())
     }
+}
 
-    fn report(&self, conversation: ConversationId, ended: Option<RunReport>, started: bool) {
-        let telemetry = &self.0.telemetry;
-        if let Some(ended) = ended {
-            telemetry.emit(|| Event::RunEnded {
-                conversation,
-                end: ended.end,
-                rounds: ended.rounds,
-                milliseconds: ended.milliseconds,
-            });
+/// How long to wait before a failed call is made again. None when it is not.
+pub(crate) fn wait(attempt: u32, remedy: Remedy) -> Option<u64> {
+    match remedy {
+        Remedy::Wait(least) if attempt <= RETRIES && least <= LONGEST_WAIT => {
+            Some((FIRST_WAIT << (attempt - 1)).max(least))
         }
-        if started {
-            telemetry.emit(|| Event::RunStarted { conversation });
-        }
+        _ => None,
     }
 }
 

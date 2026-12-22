@@ -12,13 +12,13 @@ use serde_json::{Map, Value, json};
 
 use crate::events::Events;
 use crate::provider::{
-    Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Request,
+    Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Remedy, Request,
 };
 use crate::setup::Setup;
 
+const TOO_LONG: &str = "context_length_exceeded";
 /// Codes of errors that the same request would meet again.
-const LASTING: [&str; 6] = [
-    "context_length_exceeded",
+const LASTING: [&str; 5] = [
     "insufficient_quota",
     "usage_limit_reached",
     "usage_not_included",
@@ -38,6 +38,9 @@ const ALWAYS_THINKS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const CAN_SKIP_THINKING: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 /// The same for each of them.
 const CONTEXT_WINDOW: u64 = 1_050_000;
+/// A request with more input costs twice as much, and its answer one and a half times. It is the
+/// same for each of them, on the same pages.
+const COMPACT_AT: u64 = 272_000;
 
 #[derive(Clone)]
 pub struct OpenAi {
@@ -103,6 +106,7 @@ impl Provider for OpenAi {
             id: (*id).into(),
             name: (*name).into(),
             context_window: CONTEXT_WINDOW,
+            compact_at: COMPACT_AT,
             efforts: efforts.iter().copied().map(Into::into).collect(),
         });
         models.collect()
@@ -139,10 +143,17 @@ fn body(request: &Request) -> Value {
         "parallel_tool_calls": true,
         "reasoning": {"summary": "auto"},
         "include": ["reasoning.encrypted_content"],
-        "prompt_cache_key": request.cache_key,
         "store": false,
         "stream": true,
     });
+    let is_known = MODELS.iter().any(|(id, ..)| *id == request.model);
+    match &request.cache_key {
+        Some(key) => body["prompt_cache_key"] = json!(key),
+        // OpenAI asks a quarter more for input that it keeps. Models before GPT-5.6 do not, and
+        // know no such option.
+        None if is_known => body["prompt_cache_options"] = json!({"mode": "explicit"}),
+        None => {}
+    }
     if let Some(effort) = &request.effort {
         body["reasoning"]["effort"] = json!(effort);
     }
@@ -206,10 +217,18 @@ struct Reported {
 }
 
 impl Reported {
-    fn lasting(&self) -> bool {
+    /// What helps, when `otherwise` helps against an error that attnx does not know.
+    fn remedy(&self, otherwise: Remedy) -> Remedy {
         let names = [&self.code, &self.kind];
-        let mut names = names.into_iter().flatten();
-        names.any(|name| LASTING.contains(&name.as_str()))
+        let is = |known: &[&str]| {
+            let mut names = names.into_iter().flatten();
+            names.any(|name| known.contains(&name.as_str()))
+        };
+        match () {
+            () if is(&[TOO_LONG]) => Remedy::Shorten,
+            () if is(&LASTING) => Remedy::None,
+            () => otherwise,
+        }
     }
 
     fn describe(&self, otherwise: &str) -> String {
@@ -223,10 +242,7 @@ impl Reported {
     /// The error of a stream that had begun.
     fn in_stream(&self) -> CallError {
         let message = self.describe("the answer failed");
-        match self.lasting() {
-            true => CallError::lasting(message),
-            false => CallError::passing(message),
-        }
+        CallError::new(message, self.remedy(Remedy::Wait(0)))
     }
 }
 
@@ -242,11 +258,12 @@ async fn refused(mut response: HttpResponse) -> CallError {
     let status = response.status;
     let reported =
         serde_json::from_slice(&body).map_or_else(|_| Reported::default(), |body: Body| body.error);
-    let can_pass = matches!(status, 408 | 409 | 429 | 500..) && !reported.lasting();
-    CallError {
-        message: reported.describe(&format!("the request was refused with status {status}")),
-        retry_after: can_pass.then(|| retry_after(&response.headers)),
-    }
+    let otherwise = match status {
+        408 | 409 | 429 | 500.. => Remedy::Wait(retry_after(&response.headers)),
+        _ => Remedy::None,
+    };
+    let message = reported.describe(&format!("the request was refused with status {status}"));
+    CallError::new(message, reported.remedy(otherwise))
 }
 
 /// The milliseconds that the headers ask to wait.

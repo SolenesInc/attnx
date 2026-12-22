@@ -3,7 +3,8 @@ use std::future::pending;
 use std::pin::pin;
 
 use attnx_agent::{
-    Conversation, Live, NestedCall, Note, Retry as Retrying, RunReport, Slot, SlotStatus,
+    CompactionReport, Conversation, Live, LiveCompaction, NestedCall, Note, Retry as Retrying,
+    RunReport, Slot, SlotStatus,
 };
 use attnx_kernel::{EntryId, EntryRecord, SessionError, TaskId, Watch};
 use attnx_models::{AssistantMessage, Block, Message as Said, Part, StopReason, ToolCall};
@@ -152,6 +153,10 @@ impl View {
                 self.slot(run.task, slot, lines);
             }
         }
+        if let Some(LiveCompaction { task, reason }) = live.compaction {
+            let end = None;
+            self.show(task.to_string(), Item::Compaction { reason, end }, lines);
+        }
         self.is_first_look = false;
         let retry = live.attempt.as_ref().and_then(|now| now.retry.clone());
         let retry = retry.map(|Retrying { at, error, .. }| Retry { at, error });
@@ -187,6 +192,12 @@ impl View {
         let note = Note::of(&entry);
         if let (Some(Note::Nested { generation, .. }), Some(nested)) = (&note, nested) {
             self.nested(*generation, nested, lines);
+        }
+        if let Some(Note::Compaction { task, report }) = note {
+            let CompactionReport { reason, end } = report;
+            let end = Some(end);
+            self.show(task.to_string(), Item::Compaction { reason, end }, lines);
+            return Ok(());
         }
         if let Some(Note::RunEnd { generation, report }) = note {
             if self.is_first_look {

@@ -1,4 +1,6 @@
-use attnx_agent::{Decision, Mode, ModelRef, Offer, RunReport, SlotStatus};
+use attnx_agent::{
+    CompactionEnd, CompactionReason, Decision, Mode, ModelRef, Offer, RunReport, SlotStatus,
+};
 use attnx_kernel::{EntryId, InputProgress, TaskId};
 use attnx_models::Part;
 use attnx_telemetry::{Event, ToolCallEnd};
@@ -33,6 +35,13 @@ pub enum Command {
         content: Vec<Part>,
         #[serde(default)]
         mode: Mode,
+    },
+    /// Has a summary written that takes the place of the older part of the conversation, once the run
+    /// and the messages before it are done. It has a request ID as a message has.
+    Compact {
+        request: String,
+        /// What the summary should pay attention to.
+        instructions: Option<String>,
     },
     /// Takes back a message that still waits.
     Withdraw { request: String },
@@ -166,6 +175,14 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<Value>,
     },
+    /// The model sees a summary in the place of the older part of the conversation. That part stays
+    /// for people.
+    Compaction {
+        reason: CompactionReason,
+        /// None while the model writes the summary.
+        #[serde(flatten)]
+        end: Option<CompactionEnd>,
+    },
     /// The run is over.
     End(RunReport),
 }
@@ -177,7 +194,7 @@ impl Item {
             | Item::Text { text }
             | Item::Thinking { text }
             | Item::Call { text, .. } => Some(text),
-            Item::End(_) => None,
+            Item::Compaction { .. } | Item::End(_) => None,
         }
     }
 }

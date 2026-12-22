@@ -50,6 +50,8 @@ pub struct Model {
     pub name: String,
     /// The most tokens that a request and its answer have together.
     pub context_window: u64,
+    /// A conversation that takes up more tokens is compacted before the model is asked again.
+    pub compact_at: u64,
     /// How hard the model can think, from the least to the most, in the provider's own words.
     pub efforts: Vec<String>,
 }
@@ -61,8 +63,8 @@ pub struct Request {
     pub effort: Option<String>,
     pub messages: Vec<Message>,
     /// Is the same for all requests of a conversation, so that the provider can find the work that
-    /// it did for the ones before.
-    pub cache_key: String,
+    /// it did for the ones before. None when no other request starts as this one does.
+    pub cache_key: Option<String>,
 }
 
 /// Why a call has no whole answer.
@@ -70,25 +72,34 @@ pub struct Request {
 #[error("{message}")]
 pub struct CallError {
     pub message: String,
-    /// The milliseconds to wait at least before the same call can succeed. None when it cannot.
-    pub retry_after: Option<u64>,
+    pub remedy: Remedy,
+}
+
+/// What can make a call succeed that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remedy {
+    /// The same call would fail again.
+    None,
+    /// To make the same call again, after at least so many milliseconds.
+    Wait(u64),
+    /// To send less. The conversation is longer than the model can read.
+    Shorten,
 }
 
 impl CallError {
     /// The same call would fail again.
     pub fn lasting(message: impl Into<String>) -> Self {
-        CallError {
-            message: message.into(),
-            retry_after: None,
-        }
+        CallError::new(message, Remedy::None)
     }
 
     /// The same call can succeed later.
     pub fn passing(message: impl Into<String>) -> Self {
-        CallError {
-            message: message.into(),
-            retry_after: Some(0),
-        }
+        CallError::new(message, Remedy::Wait(0))
+    }
+
+    pub fn new(message: impl Into<String>, remedy: Remedy) -> Self {
+        let message = message.into();
+        CallError { message, remedy }
     }
 }
 

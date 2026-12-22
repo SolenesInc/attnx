@@ -5,10 +5,17 @@ use std::collections::HashMap;
 use attnx_kernel::{
     ConversationId, EntryId, EntryQuery, EntryRecord, ScanOrder, Session, SessionError,
 };
-use attnx_models::{Message, Part, StopReason, ToolResultMessage};
+use attnx_models::{Block, Message, Part, StopReason, ToolResultMessage};
+use serde_json::json;
 
 /// How many entries one read takes from storage.
 const PAGE: usize = 256;
+
+/// About how many tokens a summary leaves as they are, at the end of the conversation. pi-durable
+/// has the same default.
+const KEPT: u64 = 20_000;
+/// What an image counts for, in bytes of text. pi-ai takes the same.
+const IMAGE: usize = 4800;
 
 /// The entries after `after`, oldest first.
 pub(crate) async fn entries(
@@ -16,9 +23,22 @@ pub(crate) async fn entries(
     conversation: ConversationId,
     after: Option<EntryId>,
 ) -> Result<Vec<EntryRecord>, SessionError> {
+    scan(
+        session,
+        conversation,
+        after.map(|EntryId(id)| EntryId(id + 1)),
+    )
+    .await
+}
+
+async fn scan(
+    session: &Session,
+    conversation: ConversationId,
+    oldest: Option<EntryId>,
+) -> Result<Vec<EntryRecord>, SessionError> {
     let query = EntryQuery {
         conversation,
-        oldest: after.map(|EntryId(id)| EntryId(id + 1)),
+        oldest,
         newest: None,
         order: Some(ScanOrder::Ascending),
     };
@@ -35,33 +55,151 @@ pub(crate) async fn entries(
     }
 }
 
-pub(crate) async fn messages(
-    session: &Session,
-    conversation: ConversationId,
-) -> Result<Vec<Message>, SessionError> {
-    let mut messages = Vec::new();
-    for entry in entries(session, conversation, None).await? {
-        for message in entry.model.into_iter().flatten() {
-            let message = serde_json::from_value(message);
-            let unreadable = |error| format!("entry {} holds no message: {error}", entry.id);
-            messages.push(message.map_err(|error| SessionError::Rejected(unreadable(error)))?);
-        }
-    }
-    Ok(arrange(messages))
+/// The part of a conversation that a model sees: all of it, or the newest summary and what that
+/// leaves as it is.
+pub(crate) struct Context {
+    summary: Option<EntryId>,
+    /// The summary comes first.
+    seen: Vec<Seen>,
 }
 
-/// Leaves out answers that failed, and gives each tool call its result right after the answer
-/// that made it, as providers ask for.
-fn arrange(messages: Vec<Message>) -> Vec<Message> {
-    let mut arranged = Vec::with_capacity(messages.len());
+/// An entry that the model sees something of.
+struct Seen {
+    id: EntryId,
+    messages: Vec<Message>,
+}
+
+/// Where a summary can take the place of what came before.
+pub(crate) struct Cut {
+    pub before: Vec<Message>,
+    /// The first entry that stays.
+    pub kept: EntryId,
+    /// About how many tokens stay.
+    pub kept_tokens: u64,
+}
+
+impl Context {
+    pub async fn of(session: &Session, conversation: ConversationId) -> Result<Self, SessionError> {
+        let summary = session.read(move |records| records.latest_head_marker(conversation, None));
+        let summary = summary.await?;
+        let from = summary.as_ref().and_then(|summary| summary.head);
+        let entries = scan(session, conversation, from).await?.into_iter();
+        let entries = entries.filter(|entry| entry.head.is_none());
+        let newest = summary.as_ref().map_or(EntryId(0), |summary| summary.id);
+        let mut context = Context {
+            summary: summary.as_ref().map(|summary| summary.id),
+            seen: Vec::new(),
+        };
+        for entry in summary.into_iter().chain(entries) {
+            let mut messages = Vec::new();
+            for message in entry.model.into_iter().flatten() {
+                let unreadable = |error| format!("entry {} holds no message: {error}", entry.id);
+                let message = serde_json::from_value(message)
+                    .map_err(|error| SessionError::Rejected(unreadable(error)))?;
+                // What is left of an older setup would take the place of a part of the whole one, which
+                // follows a summary.
+                let is_old = matches!(message, Message::System(_)) && entry.id < newest;
+                if !is_old && !has_failed(&message) {
+                    messages.push(message);
+                }
+            }
+            if !messages.is_empty() {
+                let id = entry.id;
+                context.seen.push(Seen { id, messages });
+            }
+        }
+        Ok(context)
+    }
+
+    pub fn messages(&self) -> Vec<Message> {
+        arrange(messages(&self.seen))
+    }
+
+    /// About how many tokens the model reads. Its last answer says how many there were until then.
+    pub fn tokens(&self) -> u64 {
+        let counted = self.seen.iter().enumerate().rev().find_map(|(at, seen)| {
+            // An answer from before the summary counts what the summary has replaced.
+            let is_after = self.summary.is_none_or(|summary| seen.id > summary);
+            match seen.messages.last() {
+                Some(Message::Assistant(answer)) if is_after && answer.usage.total() > 0 => {
+                    Some((at + 1, answer.usage.total()))
+                }
+                _ => None,
+            }
+        });
+        let (from, counted) = counted.unwrap_or_default();
+        counted + tokens(messages(&self.seen[from..]))
+    }
+
+    /// None when a summary would replace nothing.
+    pub fn cut(&self) -> Option<Cut> {
+        let first = usize::from(self.summary.is_some());
+        let mut kept = 0;
+        let from = (first..self.seen.len()).rev().find(|at| {
+            kept += tokens(&self.seen[*at].messages);
+            kept >= KEPT
+        })?;
+        // A result stays with its call.
+        let starts = |at: &usize| {
+            let first = self.seen[*at].messages.first();
+            matches!(first, Some(Message::User(_) | Message::Assistant(_)))
+        };
+        let after = (from..self.seen.len()).find(starts);
+        let cut = after.or_else(|| (first..from).rev().find(starts))?;
+        (cut > first).then(|| Cut {
+            before: arrange(messages(&self.seen[..cut])),
+            kept: self.seen[cut].id,
+            kept_tokens: tokens(messages(&self.seen[cut..])),
+        })
+    }
+}
+
+fn messages(seen: &[Seen]) -> impl Iterator<Item = &Message> {
+    seen.iter().flat_map(|seen| &seen.messages)
+}
+
+/// The model does not see an answer that failed.
+fn has_failed(message: &Message) -> bool {
+    let whole = [StopReason::Stop, StopReason::Length, StopReason::ToolUse];
+    matches!(message, Message::Assistant(answer) if !whole.contains(&answer.stop_reason))
+}
+
+/// About how many tokens the messages have. pi-ai counts a token for 3.5 characters too.
+pub(crate) fn tokens<'a>(messages: impl IntoIterator<Item = &'a Message>) -> u64 {
+    let bytes: usize = messages.into_iter().map(bytes).sum();
+    (bytes as u64 * 2).div_ceil(7)
+}
+
+fn bytes(message: &Message) -> usize {
+    let parts = |parts: &[Part]| {
+        let bytes = parts.iter().map(|part| match part {
+            Part::Text { text } => text.len(),
+            Part::Image { .. } => IMAGE,
+        });
+        bytes.sum()
+    };
+    match message {
+        Message::System(change) => json!(change).to_string().len(),
+        Message::User(user) => parts(&user.content),
+        Message::ToolResult(result) => parts(&result.content),
+        Message::Assistant(answer) => {
+            let blocks = answer.content.iter().map(|block| match block {
+                Block::Text { text, .. } => text.len(),
+                Block::Thinking { thinking, .. } => thinking.len(),
+                Block::ToolCall(call) => call.name.len() + json!(call.arguments).to_string().len(),
+            });
+            blocks.sum()
+        }
+    }
+}
+
+/// Gives each tool call its result right after the answer that made it, as providers ask for.
+fn arrange<'a>(messages: impl Iterator<Item = &'a Message>) -> Vec<Message> {
+    let mut arranged = Vec::new();
     let mut open: HashMap<String, usize> = HashMap::new();
-    for message in messages {
+    for message in messages.cloned() {
         match message {
             Message::Assistant(answer) => {
-                let whole = [StopReason::Stop, StopReason::Length, StopReason::ToolUse];
-                if !whole.contains(&answer.stop_reason) {
-                    continue;
-                }
                 let first = arranged.len() + 1;
                 let calls = answer.tool_calls().enumerate();
                 open = calls

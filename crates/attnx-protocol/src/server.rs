@@ -1,6 +1,6 @@
 use std::pin::pin;
 
-use attnx_agent::{Agent, Conversation, Input, Settings};
+use attnx_agent::{Agent, Compact, Conversation, Input, Settings};
 use attnx_kernel::{Delivery, SessionError, SubmissionProgress};
 use futures::future::{Either, select};
 use futures::{Stream, StreamExt};
@@ -114,6 +114,18 @@ async fn obey(
                 request_id,
             };
             chat.submit(input).await?;
+            progress(chat, request).await
+        }
+        Command::Compact {
+            request,
+            instructions,
+        } => {
+            let request_id = Some(request.clone());
+            let wanted = Compact {
+                instructions,
+                request_id,
+            };
+            chat.compact(wanted).await?;
             progress(chat, request).await
         }
         Command::Withdraw { request } => {

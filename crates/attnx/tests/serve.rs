@@ -130,6 +130,7 @@ fn a_program_can_offer_the_models() {
         "id": "gpt-6-luna",
         "name": "GPT-6 Luna",
         "contextWindow": 1_050_000,
+        "compactAt": 272_000,
         "efforts": ["none", "low", "medium", "high", "xhigh", "max"],
     });
     assert_eq!(luna, Some(&expected));

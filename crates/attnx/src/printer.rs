@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::io::{Write, stderr, stdout};
 
-use attnx_agent::{Conversation, Live, Note, Retry};
+use attnx_agent::{CompactionEnd, Conversation, Live, Note, Retry};
 use attnx_kernel::EntryId;
 use attnx_models::{AssistantMessage, Message, Part, ToolCall};
 use serde_json::Value;
@@ -49,6 +49,11 @@ impl Printer {
                 if let Some(found) = nested.found.filter(|found| found.output.is_error) {
                     failed(&nested.call.name, &found.output.into_parts())?;
                 }
+            }
+            if let Some(Note::Compaction { report, .. }) = Note::of(&entry)
+                && let CompactionEnd::Compacted { before, after } = report.end
+            {
+                writeln!(stderr(), "~ compacted from {before} to {after} tokens")?;
             }
             for message in entry.model.unwrap_or_default() {
                 match serde_json::from_value(message)? {

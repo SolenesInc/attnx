@@ -63,7 +63,7 @@ is one line of JSON. The program sends:
 and gets, among others:
 
 ```json
-{"type": "opened", "protocol": 1, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"]}]}
+{"type": "opened", "protocol": 1, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "compactAt": 272000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"]}]}
 {"type": "item", "id": "5", "item": {"kind": "user", "request": "1", "text": "How many files are here?", "images": 0}}
 {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "asking", "text": "", "images": 0}}
 {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "done", "end": "done", "text": "3\n", "images": 0, "details": {"exitCode": 0}}}
@@ -78,6 +78,11 @@ crash, the program starts attnx again, opens the session after the last position
 sends again each message that it is not sure of, because one `request` counts once. When the session
 does not hold that position, attnx says `lost` and ends, and the program starts it again and opens the
 session from its beginning.
+
+When a conversation takes up more than the `compactAt` tokens of its model, a summary takes the place of
+its older part before the model is asked again. The program can ask for that earlier with `compact`, which
+has a `request` as a message has. The list then has an item of the kind `compaction`, and keeps all that
+came before it.
 [wire.rs](crates/attnx-protocol/src/wire.rs) has every command and message.
 
 ## What works today

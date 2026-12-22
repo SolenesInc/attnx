@@ -1,11 +1,12 @@
 use std::rc::Rc;
 
-use attnx_models::{Model, Provider, Setup, ToolSpec};
-use attnx_telemetry::Telemetry;
+use attnx_kernel::ConversationId;
+use attnx_models::{AssistantMessage, Model, Provider, Setup, StopReason, ToolSpec};
+use attnx_telemetry::{Event, ModelCallEnd, Telemetry};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-use crate::documents::Settings;
+use crate::documents::{ModelRef, RunReport, Settings};
 use crate::tool::Tool;
 
 /// What a host gives its agent.
@@ -23,6 +24,14 @@ pub struct Offer {
     pub provider: String,
     #[serde(flatten)]
     pub model: Model,
+}
+
+/// A call of a model that is over.
+pub(crate) struct ModelCall<'a> {
+    pub attempt: u32,
+    pub answer: &'a AssistantMessage,
+    pub first_piece: Option<u64>,
+    pub now: u64,
 }
 
 /// A named part of what the model is told. It is written for each model call, and the model hears
@@ -92,10 +101,62 @@ impl Host {
         }
     }
 
-    pub(crate) fn provider_named(&self, name: &str) -> Option<&Rc<dyn Provider>> {
-        self.providers
-            .iter()
-            .find(|provider| provider.name() == name)
+    /// The model that the conversation works with, and who offers it, or why there is none.
+    pub(crate) fn model<'a>(
+        &self,
+        settings: &'a Settings,
+    ) -> Result<(&Rc<dyn Provider>, &'a ModelRef), String> {
+        let named = settings.model.as_ref();
+        let named = named.ok_or("The conversation has no model.")?;
+        let ModelRef { provider, model } = named;
+        let mut providers = self.providers.iter();
+        let service = providers.find(|service| service.name() == provider);
+        let none = || format!("There is no provider {provider} for the model {model}.");
+        Ok((service.ok_or_else(none)?, named))
+    }
+
+    /// Tells that a run has ended, and that the next one has started.
+    pub(crate) fn report_run(
+        &self,
+        conversation: ConversationId,
+        ended: Option<RunReport>,
+        started: bool,
+    ) {
+        if let Some(ended) = ended {
+            self.telemetry.emit(|| Event::RunEnded {
+                conversation,
+                end: ended.end,
+                rounds: ended.rounds,
+                milliseconds: ended.milliseconds,
+            });
+        }
+        if started {
+            self.telemetry.emit(|| Event::RunStarted { conversation });
+        }
+    }
+
+    /// Tells how a call of a model went.
+    pub(crate) fn report_call(&self, conversation: ConversationId, call: ModelCall) {
+        let ModelCall {
+            attempt,
+            answer,
+            first_piece,
+            now,
+        } = call;
+        let began = answer.timestamp;
+        self.telemetry.emit(|| Event::ModelCalled {
+            conversation,
+            provider: answer.provider.clone(),
+            model: answer.model.clone(),
+            attempt,
+            end: match answer.stop_reason {
+                StopReason::Error => ModelCallEnd::Failed,
+                _ => ModelCallEnd::Answered,
+            },
+            milliseconds: now.saturating_sub(began),
+            first_piece_milliseconds: first_piece.map(|at| at.saturating_sub(began)),
+            usage: answer.usage,
+        });
     }
 
     pub(crate) fn tool_named(&self, name: &str) -> Option<&Rc<dyn Tool>> {

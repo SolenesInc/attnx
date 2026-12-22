@@ -8,11 +8,12 @@ use attnx_kernel::{
 use attnx_models::Part;
 use attnx_telemetry::Event;
 
+use crate::compaction::Compaction;
 use crate::context;
-use crate::documents::{Decision, Inbox, Live, Mode, ModelRef, Queued, Settings, Totals};
+use crate::documents::{Ask, Decision, Inbox, Live, Mode, ModelRef, Queued, Settings, Totals};
 use crate::generation::Generation;
 use crate::host::{Host, Offer};
-use crate::runs::{self, Boundary};
+use crate::runs;
 use crate::tool::{NestedCall, ToolTask};
 
 /// The conversations of one session, and what works on them. A clone is the same agent.
@@ -58,6 +59,15 @@ impl Input {
     }
 }
 
+/// A wish for a summary in the place of the older part of a conversation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Compact {
+    /// What the summary should pay attention to.
+    pub instructions: Option<String>,
+    /// As that of an `Input`.
+    pub request_id: Option<String>,
+}
+
 impl Agent {
     /// Opens the session in the storage, or starts a new one in it. Nothing runs until the
     /// `runner` is driven. It then goes on with what the last process left.
@@ -72,6 +82,7 @@ impl Agent {
         session.on_storage_call(move |call| telemetry.emit(|| call.into()));
         let tasks = Tasks::default()
             .with(Generation(host.clone()))
+            .with(Compaction(host.clone()))
             .with(ToolTask(host.clone()));
         Ok(Agent {
             runner: Runner::new(session.clone(), tasks),
@@ -143,6 +154,25 @@ impl Conversation {
             mode,
             request_id,
         } = input;
+        self.take(request_id, Ask::Answer { mode, content }).await
+    }
+
+    /// Has a summary written, now or once the run and the messages before it are done. The model
+    /// then sees the summary and the last part of the conversation. A conversation that grows too
+    /// long is compacted without this.
+    pub async fn compact(&self, wanted: Compact) -> Result<SubmissionId, SessionError> {
+        let Compact {
+            instructions,
+            request_id,
+        } = wanted;
+        self.take(request_id, Ask::Compact { instructions }).await
+    }
+
+    async fn take(
+        &self,
+        request_id: Option<String>,
+        ask: Ask,
+    ) -> Result<SubmissionId, SessionError> {
         let mut started = false;
         let id = self.session().commit(async |tx| {
             if let Some(request) = &request_id
@@ -161,8 +191,7 @@ impl Conversation {
             inbox.items.push(Queued {
                 id,
                 request_id,
-                mode,
-                content,
+                ask,
             });
             if !self.busy(tx).await? {
                 started = runs::start_next(tx, self.id).await?;
@@ -189,7 +218,7 @@ impl Conversation {
                 progress: SubmissionProgress::Continue(ContinueProgress::Placed),
             };
             let id = tx.create_submission(submission).await?;
-            let mut inputs = runs::place(tx, self.id, Boundary::AfterRun).await?;
+            let mut inputs = runs::place_messages(tx, self.id).await?;
             inputs.push(id);
             runs::start(tx, self.id, inputs).await?;
             Ok(id)

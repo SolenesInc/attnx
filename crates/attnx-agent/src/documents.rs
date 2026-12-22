@@ -96,8 +96,22 @@ pub struct Queued {
     pub id: SubmissionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
-    pub mode: Mode,
-    pub content: Vec<Part>,
+    #[serde(flatten)]
+    pub ask: Ask,
+}
+
+/// What a person or a program asks of a conversation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Ask {
+    /// To answer a message.
+    Answer { mode: Mode, content: Vec<Part> },
+    /// To put a summary in the place of the older part of the conversation. It waits as a message
+    /// that follows up does.
+    Compact {
+        /// What the summary should pay attention to.
+        instructions: Option<String>,
+    },
 }
 
 /// When a message that comes during a run joins the conversation.
@@ -134,6 +148,9 @@ pub struct Live {
     /// The model call that goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<Attempt>,
+    /// The run waits for a summary, and `attempt` is the call of the model that writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<LiveCompaction>,
     /// The tool calls of the last answer, in its order, until the model is asked again. After them the
     /// calls that these made themselves, each until it ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -161,6 +178,24 @@ pub struct LiveRun {
     pub context: Usage,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveCompaction {
+    pub task: TaskId,
+    pub reason: CompactionReason,
+}
+
+/// Why a summary takes the place of the older part of a conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CompactionReason {
+    /// Someone asked for it.
+    Manual,
+    /// The conversation takes up more than `Model::compact_at`.
+    Threshold,
+    /// The model's provider said that the conversation is too long.
+    Overflow,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Attempt {
@@ -172,6 +207,20 @@ pub struct Attempt {
     /// The attempt failed, and the next one is on its way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<Retry>,
+}
+
+impl Attempt {
+    pub(crate) fn first() -> Self {
+        Attempt::number(1)
+    }
+
+    pub(crate) fn number(number: u32) -> Self {
+        Attempt {
+            number,
+            message: None,
+            retry: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -318,12 +367,41 @@ pub enum Note {
     /// A call ended that another call made. The model does not see it. `Conversation::nested` says
     /// what it was and what it found.
     Nested { generation: TaskId, task: TaskId },
+    /// A compaction ended. When it did what it should, the entry holds the summary, and the model
+    /// sees none of the entries before the one that `head` names.
+    Compaction {
+        task: TaskId,
+        #[serde(flatten)]
+        report: CompactionReport,
+    },
     RunEnd {
         /// The last one of the run.
         generation: TaskId,
         #[serde(flatten)]
         report: RunReport,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionReport {
+    pub reason: CompactionReason,
+    #[serde(flatten)]
+    pub end: CompactionEnd,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "end", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum CompactionEnd {
+    /// About how many tokens the conversation took up before and after it.
+    Compacted {
+        before: u64,
+        after: u64,
+    },
+    Failed {
+        why: String,
+    },
+    Aborted,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -338,7 +416,7 @@ pub struct RunReport {
     /// The tokens of all model calls.
     pub usage: Usage,
     /// The tokens of the last model call, which are what the conversation takes up in the model's
-    /// context.
+    /// context. After a compaction it is an estimate, with all of them as `input`.
     pub context: Usage,
 }
 

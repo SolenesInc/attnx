@@ -112,6 +112,7 @@ struct Chat {
     provider: OpenAi,
     model: &'static str,
     effort: Option<&'static str>,
+    cache_key: Option<&'static str>,
     messages: Vec<Message>,
 }
 
@@ -122,6 +123,7 @@ impl Chat {
             provider: OpenAi::new(http, "sk-test"),
             model,
             effort: None,
+            cache_key: Some("chat"),
             messages: Vec::new(),
         }
     }
@@ -150,7 +152,7 @@ impl Chat {
             model: self.model.into(),
             effort: self.effort.map(Into::into),
             messages: self.messages.clone(),
-            cache_key: "chat".into(),
+            cache_key: self.cache_key.map(Into::into),
         };
         let ended = block_on(self.provider.answer(request, &answer));
         (answer.into_inner(), ended)
@@ -239,43 +241,55 @@ fn reasoning_goes_back_only_when_it_led_to_something() {
 }
 
 #[test]
+fn a_request_that_no_other_one_continues_costs_no_place_in_the_cache() {
+    let mut chat = Chat::with("not_cached", "gpt-6-luna");
+    chat.cache_key = None;
+    chat.say("sum this up");
+    assert_eq!(chat.answer().text(), "Done.");
+}
+
+#[test]
 fn a_cut_stream_leaves_what_came_and_can_be_tried_again() {
     let mut chat = Chat::with("stream_cut", "gpt-5.5");
     chat.say("hello");
     let (message, ended) = chat.call();
     assert_eq!(message.text(), "Hel");
     assert_eq!(message.stop_reason, StopReason::Pending);
-    assert_eq!(ended.unwrap_err().retry_after, Some(0));
+    assert_eq!(ended.unwrap_err().remedy, Remedy::Wait(0));
 }
 
 #[test]
 fn only_an_error_that_can_pass_is_tried_again() {
     let error = error_of("response_failed", "gpt-5.5");
     assert_eq!(error.message, "OpenAI: The model crashed. (server_error)");
-    assert_eq!(error.retry_after, Some(0));
-    let limited = CallError {
-        message: "OpenAI: Rate limit reached. (rate_limit_exceeded)".into(),
-        retry_after: Some(1500),
-    };
-    assert_eq!(error_of("rate_limit", "gpt-6-luna"), limited);
-    for (recording, model, message) in [
+    assert_eq!(error.remedy, Remedy::Wait(0));
+    for (recording, model, message, remedy) in [
+        (
+            "rate_limit",
+            "gpt-6-luna",
+            "OpenAI: Rate limit reached. (rate_limit_exceeded)",
+            Remedy::Wait(1500),
+        ),
         (
             "usage_limit",
             "gpt-5.5",
             "OpenAI: The usage limit has been reached (usage_limit_reached)",
+            Remedy::None,
         ),
         (
             "empty_400",
             "gpt-5.5",
             "OpenAI: the request was refused with status 400",
+            Remedy::None,
         ),
         (
             "context_overflow",
             "gpt-6-luna",
             "OpenAI: Your input exceeds the context window of this model. Please adjust your \
              input and try again. (context_length_exceeded)",
+            Remedy::Shorten,
         ),
     ] {
-        assert_eq!(error_of(recording, model), CallError::lasting(message));
+        assert_eq!(error_of(recording, model), CallError::new(message, remedy));
     }
 }

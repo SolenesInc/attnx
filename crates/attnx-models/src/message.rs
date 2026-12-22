@@ -197,6 +197,13 @@ impl AssistantMessage {
     }
 }
 
+impl Usage {
+    /// What the request and the answer take up in the model's context.
+    pub fn total(&self) -> u64 {
+        self.input + self.output + self.cache_read + self.cache_write
+    }
+}
+
 impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, more: Usage) {
         self.input += more.input;
