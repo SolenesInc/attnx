@@ -1,0 +1,25 @@
+# attnx
+
+A durable coding agent as a Rust library. Read [README.md](README.md) first, and
+[docs/pi-durable.md](docs/pi-durable.md) before you change how a session behaves.
+
+## Rules
+
+- The core does no I/O. `attnx-kernel` reaches the world only through traits that the host
+  implements, and it builds for `wasm32-unknown-unknown`. Never call the system clock, threads,
+  files or the network from it.
+- Sessions run on one thread. Use `Rc` and local futures, not `Arc` and `Send`.
+- A caller hears that a commit is stored only after it is durable.
+- A Durable Object has no savepoints and no SQL transaction statements. Check a batch before you
+  write any of it.
+- Every storage passes the cases in `attnx-storage-tests`. A new promise of storage starts as a case
+  there.
+- When attnx should differ from pi-durable, write the difference and its reason in
+  `docs/pi-durable.md` in the same landing.
+- Test through the public API. Use a unit test only for logic with many cases, as a table.
+
+## Landing
+
+This repository lands changes straight on `main` with [land](https://github.com/SolenesInc/land).
+Never open a pull request, and never push to `main` directly. Run `land guide` before you land.
+`scripts/gate.sh` is the gate, and CI runs it again on Linux and macOS.

@@ -1,0 +1,2 @@
+gate = "scripts/gate.sh"
+feed = "https://land-feed.caketroll.cloud"
