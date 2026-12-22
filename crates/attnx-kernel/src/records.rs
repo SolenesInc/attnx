@@ -373,7 +373,7 @@ pub enum TaskOutcome {
     Orphaned {
         reason: String,
     },
-    /// The task broke its contract, for example with a panic or an unexpected error.
+    /// The task broke its contract, for example with an error that it did not handle.
     Faulted {
         error: TaskError,
     },

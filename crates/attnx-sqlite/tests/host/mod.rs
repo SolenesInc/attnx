@@ -1,5 +1,7 @@
 //! A host whose disk and clock a test controls.
 
+#![allow(dead_code)]
+
 use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
 use std::rc::Rc;
@@ -16,7 +18,7 @@ use tempfile::TempDir;
 pub struct Host {
     folder: TempDir,
     disk: Rc<Disk>,
-    now: Rc<Cell<u64>>,
+    time: Rc<Time>,
     pool: RefCell<LocalPool>,
 }
 
@@ -33,7 +35,13 @@ struct Disk {
 
 struct SlowFile(File, Rc<Disk>);
 
-struct TestClock(Rc<Cell<u64>>);
+#[derive(Default)]
+struct Time {
+    now: Cell<u64>,
+    sleepers: RefCell<Vec<Waker>>,
+}
+
+struct TestClock(Rc<Time>);
 
 /// A call that the host works on beside the test.
 pub struct Running<T>(Option<RemoteHandle<T>>);
@@ -57,7 +65,7 @@ impl Host {
         Host {
             folder: tempfile::tempdir().unwrap(),
             disk: Rc::default(),
-            now: Rc::new(Cell::new(1_000)),
+            time: Rc::default(),
             pool: RefCell::default(),
         }
     }
@@ -70,12 +78,25 @@ impl Host {
     pub fn try_open(&self) -> Result<Session, SessionError> {
         let file = File::open(self.folder.path().join("session.db")).unwrap();
         let storage = SqliteStorage::open(SlowFile(file, self.disk.clone())).unwrap();
-        self.run(Session::open(storage, TestClock(self.now.clone())))
+        self.run(Session::open(storage, TestClock(self.time.clone())))
+    }
+
+    /// Everything that runs is gone, as after a kill. What the disk holds stays.
+    pub fn crash(&self) {
+        self.pool.take();
+        self.disk.waiting.take();
+        self.time.sleepers.take();
     }
 
     /// Works on the call until it answers.
     pub fn run<T>(&self, call: impl Future<Output = T>) -> T {
         self.pool.borrow_mut().run_until(call)
+    }
+
+    /// Starts work that nobody asks for an answer.
+    pub fn spawn(&self, work: impl Future<Output = ()> + 'static) {
+        self.pool.borrow().spawner().spawn_local(work).unwrap();
+        self.work();
     }
 
     /// Starts the call and works on everything until all of it waits for the disk.
@@ -91,7 +112,9 @@ impl Host {
     }
 
     pub fn pass(&self, milliseconds: u64) {
-        self.now.set(self.now.get() + milliseconds);
+        self.time.now.set(self.time.now.get() + milliseconds);
+        self.time.sleepers.take().into_iter().for_each(Waker::wake);
+        self.work();
     }
 
     /// From now on the disk keeps every sync waiting.
@@ -168,6 +191,18 @@ impl Sql for SlowFile {
 
 impl Clock for TestClock {
     fn now(&self) -> u64 {
-        self.0.get()
+        self.0.now.get()
+    }
+
+    fn sleep_until(&self, time: u64) -> LocalBoxFuture<'static, ()> {
+        let clock = self.0.clone();
+        poll_fn(move |context| {
+            if clock.now.get() >= time {
+                return Poll::Ready(());
+            }
+            clock.sleepers.borrow_mut().push(context.waker().clone());
+            Poll::Pending
+        })
+        .boxed_local()
     }
 }

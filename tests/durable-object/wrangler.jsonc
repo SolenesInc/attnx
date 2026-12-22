@@ -3,6 +3,6 @@
   "main": "build/index.js",
   "no_bundle": true,
   "compatibility_date": "2026-11-01",
-  "durable_objects": { "bindings": [{ "name": "SESSIONS", "class_name": "Session" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Session"] }]
+  "durable_objects": { "bindings": [{ "name": "SESSIONS", "class_name": "SessionObject" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["SessionObject"] }]
 }

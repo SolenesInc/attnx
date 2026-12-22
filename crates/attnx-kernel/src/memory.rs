@@ -107,9 +107,9 @@ impl Storage for MemoryStorage {
         .boxed_local()
     }
 
-    fn close(&self) -> Call<'_, ()> {
+    fn close(&self) -> Result<(), StorageError> {
         self.0.borrow_mut().take();
-        ready(Ok(())).boxed_local()
+        Ok(())
     }
 }
 

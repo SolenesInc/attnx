@@ -114,7 +114,7 @@ pub trait Storage: Records {
 
     /// Frees what the storage holds, such as a file, which is complete afterwards. No commit is on
     /// the way. A read may be, and can fail.
-    fn close(&self) -> Call<'_, ()>;
+    fn close(&self) -> Result<(), StorageError>;
 }
 
 #[derive(Clone, Debug, PartialEq)]

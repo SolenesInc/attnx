@@ -1,3 +1,6 @@
+mod tasks;
+
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use indexmap::IndexMap;
@@ -6,14 +9,17 @@ use serde_json::Value;
 use crate::batch::{Base, Batch, Content, Write, claim};
 use crate::delta;
 use crate::document::{self, Document, Draft};
-use crate::ids::{ConversationId, DocumentId, EntryId, ROOT_CONVERSATION, RawId, SubmissionId};
+use crate::ids::{
+    ConversationId, DocumentId, EntryId, ROOT_CONVERSATION, RawId, SubmissionId, TaskId,
+};
 use crate::records::{
-    ContextEdit, ConversationRecord, DocumentAddress, EntryRecord, ForkPoint, History, LatestFork,
-    Lifetime, NewDocument, Point, RewindableFork, Scope, Settlement, SubmissionNotify,
-    SubmissionProgress, SubmissionRecord, SubmissionStatus,
+    ContextEdit, ConversationOwner, ConversationRecord, DocumentAddress, EntryRecord, ForkPoint,
+    History, LatestFork, Lifetime, NewDocument, Point, RewindableFork, Scope, Settlement,
+    SubmissionNotify, SubmissionProgress, SubmissionRecord, SubmissionStatus,
 };
 use crate::session::{Inner, Life, SessionError};
 use crate::storage::{Call, DocumentQuery, Records};
+pub(crate) use tasks::Staged;
 
 /// A page of a scan that the session makes for itself. pi-durable reads as many.
 const PAGE: usize = 256;
@@ -27,6 +33,11 @@ pub struct Tx<'s> {
     fork_sources: Vec<DocumentId>,
     /// Conversations that this commit forks.
     forked: Vec<ConversationId>,
+    tasks: BTreeMap<TaskId, Staged>,
+    /// The tasks that own what this commit creates.
+    owners: Vec<TaskId>,
+    /// The task that makes this commit.
+    by: Option<TaskId>,
 }
 
 enum Open {
@@ -82,6 +93,9 @@ impl<'s> Tx<'s> {
             retired: Vec::new(),
             fork_sources: Vec::new(),
             forked: Vec::new(),
+            tasks: BTreeMap::new(),
+            owners: Vec::new(),
+            by: None,
         }
     }
 
@@ -160,7 +174,7 @@ impl<'s> Tx<'s> {
         &self,
         read: impl for<'a> FnOnce(&'a dyn Records) -> Call<'a, T>,
     ) -> Result<T, SessionError> {
-        if !self.writes.is_empty() {
+        if !self.writes.is_empty() || !self.tasks.is_empty() {
             return Err(rejected("a commit makes its scans before its first write"));
         }
         self.read_earlier(read).await
@@ -174,14 +188,35 @@ impl<'s> Tx<'s> {
         self.session.read(read).await
     }
 
-    pub async fn create_conversation(&mut self) -> Result<ConversationId, SessionError> {
+    /// Starts an empty conversation. An owner ends after all work in it, and an abort of the owner
+    /// aborts that work.
+    pub async fn create_conversation(
+        &mut self,
+        owner: Option<TaskId>,
+    ) -> Result<ConversationId, SessionError> {
+        let owner = self.conversation_owner(owner).await?;
         let id = self.session.mint().await?;
         self.writes.push(Write::Conversation(ConversationRecord {
             id,
             parent: None,
-            owner: None,
+            owner,
         }));
         Ok(id)
+    }
+
+    async fn conversation_owner(
+        &mut self,
+        owner: Option<TaskId>,
+    ) -> Result<Option<ConversationOwner>, SessionError> {
+        let Some(task_id) = owner else {
+            return Ok(None);
+        };
+        let conversation_id = self.owner_conversation(task_id).await?;
+        self.owners.push(task_id);
+        Ok(Some(ConversationOwner {
+            conversation_id,
+            task_id,
+        }))
     }
 
     /// Starts a conversation that shows what `parent` shows up to `at`, an entry of an earlier
@@ -190,6 +225,7 @@ impl<'s> Tx<'s> {
         &mut self,
         parent: ConversationId,
         at: EntryId,
+        owner: Option<TaskId>,
     ) -> Result<ConversationId, SessionError> {
         let entry = self
             .read_earlier(|records| records.visible_entry(parent, at))
@@ -200,13 +236,14 @@ impl<'s> Tx<'s> {
             .await?;
         self.copy_documents(parent, Point::Current, id).await?;
         self.forked.push(parent);
+        let owner = self.conversation_owner(owner).await?;
         self.writes.push(Write::Conversation(ConversationRecord {
             id,
             parent: Some(ForkPoint {
                 conversation_id: parent,
                 at,
             }),
-            owner: None,
+            owner,
         }));
         Ok(id)
     }
@@ -285,7 +322,7 @@ impl<'s> Tx<'s> {
                 Head::At(entry) => entry,
             }),
             edits: entry.edits,
-            by_task_id: None,
+            by_task_id: self.by,
         }));
         Ok(id)
     }
@@ -305,13 +342,14 @@ impl<'s> Tx<'s> {
             )));
         }
         let id = self.session.mint().await?;
-        self.writes.push(Write::Submission(SubmissionRecord {
+        let record = SubmissionRecord {
             id,
             conversation_id: conversation,
             request_id: submission.request_id,
             notify: submission.notify,
             progress: submission.progress,
-        }));
+        };
+        self.write_submission(record).await?;
         Ok(id)
     }
 
@@ -323,7 +361,7 @@ impl<'s> Tx<'s> {
     ) -> Result<(), SessionError> {
         let record = self.required_submission(id).await?;
         let progress = record.progress.placed(entry);
-        self.move_submission(record, progress)
+        self.move_submission(record, progress).await
     }
 
     /// A submission settles once. Later settlements change nothing.
@@ -337,7 +375,7 @@ impl<'s> Tx<'s> {
             SubmissionStatus::Done | SubmissionStatus::Unanswered => Ok(()),
             SubmissionStatus::Queued | SubmissionStatus::Placed => {
                 let progress = record.progress.settled(settlement);
-                self.move_submission(record, progress)
+                self.move_submission(record, progress).await
             }
         }
     }
@@ -351,7 +389,7 @@ impl<'s> Tx<'s> {
             .ok_or_else(|| rejected(format!("submission {id} does not exist")))
     }
 
-    fn move_submission(
+    async fn move_submission(
         &mut self,
         record: SubmissionRecord,
         progress: Option<SubmissionProgress>,
@@ -360,7 +398,15 @@ impl<'s> Tx<'s> {
             let status = format!("{:?}", record.status()).to_lowercase();
             rejected(format!("submission {} is {status}", record.id))
         })?;
-        self.replace(Write::Submission(SubmissionRecord { progress, ..record }));
+        self.write_submission(SubmissionRecord { progress, ..record })
+            .await
+    }
+
+    async fn write_submission(&mut self, record: SubmissionRecord) -> Result<(), SessionError> {
+        if let SubmissionStatus::Done | SubmissionStatus::Unanswered = record.status() {
+            self.notify(&record).await?;
+        }
+        self.replace(Write::Submission(record));
         Ok(())
     }
 
@@ -377,7 +423,10 @@ impl<'s> Tx<'s> {
             match place.lifetime {
                 Lifetime::Session => {}
                 Lifetime::Conversation(id, _) => self.require_conversation(id).await?,
-                Lifetime::Task(_) => return Err(rejected("a session runs no tasks yet")),
+                Lifetime::Task(id) => {
+                    let ended = || rejected(format!("task {id} has ended or does not exist"));
+                    self.live(id).ok_or_else(ended)?;
+                }
             }
             let document = NewDocument {
                 id: self.session.mint().await?,
@@ -484,6 +533,9 @@ impl<'s> Tx<'s> {
     /// Checks the commit as a whole and puts it on the way to storage.
     pub(crate) fn finish(mut self) -> Result<(), SessionError> {
         self.session.check()?;
+        self.check_owners()?;
+        self.follow_through();
+        self.retire_documents_of_ended_tasks();
         let mut lives = Vec::new();
         for (address, open) in std::mem::take(&mut self.documents) {
             match open {
@@ -522,7 +574,10 @@ impl<'s> Tx<'s> {
             self.require_no_fork_source(id)?;
             self.writes.push(Write::RetireDocument(id));
         }
-        self.session.admit(self.writes, lives);
+        let tasks = self.tasks.values();
+        self.writes
+            .extend(tasks.map(|staged| Write::Task(Box::new((*staged.record).clone()))));
+        self.session.admit(self.writes, lives, self.tasks);
         Ok(())
     }
 

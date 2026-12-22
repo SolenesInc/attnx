@@ -539,9 +539,9 @@ impl<D: Sql> Storage for SqliteStorage<D> {
         })
     }
 
-    fn close(&self) -> Call<'_, ()> {
+    fn close(&self) -> Result<(), StorageError> {
         self.tables.borrow_mut().take();
-        ready(Ok(())).boxed_local()
+        Ok(())
     }
 }
 

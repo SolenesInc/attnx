@@ -14,9 +14,13 @@ A session with one line of atomic commits over conversations, entries, submissio
 documents. A conversation can fork at any entry. Commits that gather while storage is busy are
 stored in one call.
 
+Tasks that a crash cannot stop. A task goes on from the last step it committed. It can own other
+tasks and wait for them, sleep, and take signals from outside. An abort ends the work below it first
+and lets each task clean up.
+
 | Crate | What it holds |
 | --- | --- |
-| `attnx-kernel` | The session, its records, the storage contract, storage in memory, and storage in any SQLite that a host has |
+| `attnx-kernel` | The session, its tasks and their scheduler, its records, the storage contract, storage in memory, and storage in any SQLite that a host has |
 | `attnx-sqlite` | The SQLite file for native hosts |
 | `attnx-storage-tests` | The cases that every storage passes, which also run inside a Durable Object |
 

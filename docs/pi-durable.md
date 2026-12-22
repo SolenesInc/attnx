@@ -12,7 +12,7 @@ Rust makes these rules unnecessary:
 | Storage detaches every value that it stores or returns | A caller gives a value away or gets its own copy, so it cannot change a stored one |
 | JSON keys such as `__proto__` need care, and changes refuse them | A JSON object is a map without a prototype |
 | A draft of a document stops working when its commit ends (`§3.4`) | A draft borrows the commit, so it cannot outlive it |
-| Values must be strict JSON, checked at each assignment | A document is a Rust type that serializes to JSON. The commit refuses a value that the type could not read again, such as one with a NaN |
+| Values must be strict JSON, checked at each assignment | A document, and what a task or a signal holds, is a Rust type that serializes to JSON. The commit refuses a value that the type could not read again, such as one with a NaN |
 
 Nothing in attnx needs these yet:
 
@@ -20,7 +20,9 @@ Nothing in attnx needs these yet:
 | --- | --- |
 | `snapshotAsOf()`, a document as it was at an entry. A fork still copies documents as of its entry | A caller wants to read one |
 | `observeCommits()` | A replica or an audit needs every commit |
+| `ownedTasks()`, `outcomes()` and `abortOwned()` for a task that runs | A task needs to find or stop its own work by other means than its checkpoint |
 | The `t` and `m` changes, which cut a string's start and reorder a list | A comparison of two values is slow or large without them |
+| Definitions that change while a session is open (`§5.1`) | A host loads extensions while it runs. Until then it opens the session again |
 | Deferred commits (`§4.1`) | Documents can be watched, because nobody sees a deferred change before that |
 
 ## Stored differently
@@ -28,6 +30,7 @@ Nothing in attnx needs these yet:
 | What | pi-durable | attnx |
 | --- | --- | --- |
 | Names of record kinds and tasks | Start with `pi.` | Have no prefix |
+| A signal that a task holds | A memo named `pi.signal.<name>/<key>` | A memo named `signal.<name>/<key>` |
 | SQLite schema | One set of tables for node:sqlite and other drivers, with the next ID as text | Its own tables, with every ID as an integer |
 
 A session of one cannot be opened by the other.
@@ -44,5 +47,13 @@ A session of one cannot be opened by the other.
 | Two submissions of a conversation with one request ID | The session facade finds the first before it writes | The commit refuses the second |
 | A read of a document through a definition of another type | Drops the cached value and reads it from storage | Converts the stored value for each read |
 | Changes to a document | Recorded as the callback assigns them | The difference between the value before and after the callback, so an assignment that changes nothing stores nothing |
+| What follows from a change to a task: marks on the work below an aborted or failed one, on the rest of a wait that fails fast, and the end of an owner after its last work | Written by later commits, which the next process repeats after a crash | Written by the commit that makes the change |
+| Aborting a task that runs | Its handler gets a signal, and the abort waits until it returns | Its phase is dropped where it waits. Then the abort handler runs |
+| A phase that throws or panics | Faults the task | An error faults the task. A panic is a crash, which counts towards the limit of five restarts |
+| Timers for sleeping tasks | The harness arms them, or asks the host through `onWake` | `Runner::drive` returns the time of the next one, and `Runner::serve` waits for it on the host's clock |
+| A host that stops in the middle of its tasks but lives on | Closes the harness | Can drop `Runner::drive`. That cuts the running tasks off as a crash does, and the next drive takes them over. Closing the session stops them in order |
+| How often in a row a task may be cut off | A setting, five unless the host says otherwise | Five |
+| A definition that cannot read what its own version stored, because its author changed a type and not the version | Runs, and the task ends as faulted when it fails | The task waits for a definition that can read it |
+| A signal with an empty key | Answers `invalid` | Is a key like any other |
 | When a document leaves memory after ten idle minutes | A timer, or the next commit | The next commit |
 | When a commit to a SQLite file survives a power cut | Later, at the next checkpoint | Before its caller hears that it is stored |

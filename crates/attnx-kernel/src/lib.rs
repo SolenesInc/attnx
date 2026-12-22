@@ -5,10 +5,14 @@ mod ids;
 mod line;
 mod memory;
 mod records;
+mod runner;
 mod session;
+mod signal;
 mod sqlite;
 mod storage;
+mod task;
 mod transaction;
+mod work;
 
 pub use batch::{Base, Batch, Content, RecordKind, Refusal, Write};
 pub use document::{Document, Place};
@@ -18,7 +22,10 @@ pub use ids::{
 };
 pub use memory::MemoryStorage;
 pub use records::*;
+pub use runner::{Blocked, Next, Runner};
 pub use session::{Clock, Session, SessionError};
+pub use signal::{Delivery, Signal, Signalled, SubmissionSettled};
 pub use sqlite::{Sql, SqlValue, SqliteStorage};
 pub use storage::*;
+pub use task::{Run, Step, Task, TaskOwner, Tasks};
 pub use transaction::{Head, NewEntry, NewSubmission, Tx};

@@ -82,7 +82,7 @@ fn a_closed_file_can_be_copied_whole() {
         let root = serde_json::from_value(json!({"id": ROOT_CONVERSATION})).unwrap();
         let batch = vec![Write::Conversation(root)];
         storage.commit(&[batch]).await.unwrap();
-        storage.close().await.unwrap();
+        storage.close().unwrap();
         std::fs::copy(&path, &copy).unwrap();
         let copied = attnx_sqlite::open(&copy).unwrap();
         let root = copied.conversation(ROOT_CONVERSATION).await.unwrap();

@@ -1,111 +1,187 @@
 use attnx_kernel::{
-    ConversationId, EntryId, EntryQuery, ROOT_CONVERSATION, Records, ScanOrder, SqliteStorage,
-    Storage, Write,
+    EntryId, EntryQuery, NewEntry, ROOT_CONVERSATION, Run, Runner, ScanOrder, Session,
+    SessionError, Signal, SqliteStorage, Step, Task, TaskError, TaskId, TaskOutcome, TaskOwner,
+    TaskQuery, Tasks,
 };
 use attnx_storage_tests::{CASES, check_sql};
+use futures::lock::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use worker::{
     DurableObject, Env, Error, Request, Response, Result, State, durable_object, event,
     wasm_bindgen,
 };
 
+mod clock;
 mod sql;
 
-/// Batches in one commit call of `/grow`.
-const GROUP: usize = 8;
-
 #[durable_object]
-pub struct Session {
-    storage: SqliteStorage<sql::ObjectSql>,
+pub struct SessionObject {
     sql: sql::ObjectSql,
+    session: Mutex<Option<Session>>,
 }
 
-impl DurableObject for Session {
+impl DurableObject for SessionObject {
     fn new(state: State, _env: Env) -> Self {
         console_error_panic_hook::set_once();
-        let sql = sql::ObjectSql::of(state);
-        let storage = SqliteStorage::open(sql.clone()).expect("the storage opens");
-        Session { storage, sql }
+        SessionObject {
+            sql: sql::ObjectSql::of(state),
+            session: Mutex::default(),
+        }
     }
 
     async fn fetch(&self, request: Request) -> Result<Response> {
         match request.path().as_str() {
-            "/run" => {
+            "/case" => {
                 let name = object_name(&request)?;
                 let case = CASES.iter().find(|case| case.name == name);
-                case.ok_or("no such case")?.run(&self.storage).await;
+                let storage = SqliteStorage::open(self.sql.clone()).map_err(failed)?;
+                case.ok_or("no such case")?.run(&storage).await;
                 Response::ok("passed")
             }
             "/sql" => {
                 check_sql(&self.sql);
                 Response::ok("passed")
             }
-            "/grow" => Response::from_json(&self.grow().await.map_err(failed)?),
-            "/entries" => Response::from_json(&self.entries().await.map_err(failed)?),
+            "/say" => answer(self.say().await),
+            "/said" => answer(self.said().await),
+            "/walk" => answer(self.walk().await),
+            "/stop" => answer(self.stop().await),
             _ => Response::error("no such path", 404),
         }
     }
 }
 
-impl Session {
-    /// Stores one entry in each batch of a group and answers with the entries it stored.
-    async fn grow(&self) -> Result<Vec<EntryId>, String> {
-        let text = |error: attnx_kernel::StorageError| error.to_string();
-        if self
-            .storage
-            .conversation(ROOT_CONVERSATION)
-            .await
-            .map_err(text)?
-            .is_none()
-        {
-            let root = serde_json::from_value(json!({"id": ROOT_CONVERSATION}));
-            let root = root.map_err(|error| error.to_string())?;
-            let stored = self
-                .storage
-                .commit(&[vec![Write::Conversation(root)]])
-                .await;
-            stored.map_err(|error| error.to_string())?;
+impl SessionObject {
+    async fn session(&self) -> std::result::Result<Session, SessionError> {
+        let mut open = self.session.lock().await;
+        if let Some(session) = &*open {
+            return Ok(session.clone());
         }
-        let mut ids = Vec::new();
-        let mut batches = Vec::new();
-        for _ in 0..GROUP {
-            let id = EntryId::from(self.storage.mint_id().await.map_err(text)?);
-            ids.push(id);
-            batches.push(vec![entry(id, ROOT_CONVERSATION)?]);
-        }
-        let stored = self
-            .storage
-            .commit(&batches)
-            .await
-            .map_err(|error| error.to_string())?;
-        match stored.refused {
-            Some(refusal) => Err(refusal.to_string()),
-            None => Ok(ids),
-        }
+        let storage = SqliteStorage::open(self.sql.clone());
+        let storage = storage.map_err(|error| SessionError::Failed(error.to_string()))?;
+        let session = Session::open(storage, clock::ObjectClock).await?;
+        Ok(open.insert(session).clone())
     }
 
-    async fn entries(&self) -> Result<Vec<EntryId>, String> {
+    /// Stores an entry, and answers once it is stored.
+    async fn say(&self) -> std::result::Result<EntryId, SessionError> {
+        let session = self.session().await?;
+        let said = async |tx: &mut attnx_kernel::Tx<'_>| {
+            tx.append_entry(ROOT_CONVERSATION, entry("said", Value::Null))
+                .await
+        };
+        session.commit(said).await
+    }
+
+    /// Every entry in order, as its ID and what it holds.
+    async fn said(&self) -> std::result::Result<Vec<(EntryId, Value)>, SessionError> {
         let query = EntryQuery {
             conversation: ROOT_CONVERSATION,
             oldest: None,
             newest: None,
             order: Some(ScanOrder::Ascending),
         };
-        let page = self.storage.scan_entries(query, usize::MAX, None).await;
-        let entries = page.map_err(|error| error.to_string())?.items;
-        Ok(entries.into_iter().map(|entry| entry.id).collect())
+        let session = self.session().await?;
+        let page = session
+            .read(|records| records.scan_entries(query, usize::MAX, None))
+            .await?;
+        let entries = page.items.into_iter();
+        Ok(entries
+            .map(|entry| (entry.id, entry.data.unwrap_or_default()))
+            .collect())
+    }
+
+    /// Runs the walk of this session, which it starts when there is none, and answers how it ended.
+    async fn walk(&self) -> std::result::Result<TaskOutcome, SessionError> {
+        let session = self.session().await?;
+        let runner = Runner::new(session.clone(), Tasks::default().with(Walk));
+        let walk = match self.current_walk(&session).await? {
+            Some(walk) => walk,
+            None => {
+                let owner = TaskOwner::Conversation(ROOT_CONVERSATION);
+                let create =
+                    async |tx: &mut attnx_kernel::Tx<'_>| tx.create_task::<Walk>(owner, ()).await;
+                session.commit(create).await?
+            }
+        };
+        runner.drive().await?;
+        session.wait_for_task(walk).await
+    }
+
+    async fn stop(&self) -> std::result::Result<(), SessionError> {
+        let session = self.session().await?;
+        let walk = self.current_walk(&session).await?;
+        let walk = walk.ok_or_else(|| SessionError::Rejected("nothing walks".into()))?;
+        let stop = async |tx: &mut attnx_kernel::Tx<'_>| tx.signal(walk, "stop", &Stop).await;
+        session.commit(stop).await?;
+        Ok(())
+    }
+
+    async fn current_walk(
+        &self,
+        session: &Session,
+    ) -> std::result::Result<Option<TaskId>, SessionError> {
+        let tasks = session.read(|records| records.scan_tasks(TaskQuery::default(), 1, None));
+        Ok(tasks.await?.items.first().map(|task| task.id))
     }
 }
 
-fn entry(id: EntryId, conversation: ConversationId) -> Result<Write, String> {
-    let record: Value = json!({"id": id, "conversationId": conversation, "kind": "message"});
-    serde_json::from_value(record)
-        .map(Write::Entry)
-        .map_err(|error| error.to_string())
+/// Stores one numbered entry in each phase until it is told to stop.
+struct Walk;
+
+impl Task for Walk {
+    const KIND: &'static str = "walk";
+    const VERSION: u32 = 1;
+    type Input = ();
+    type Checkpoint = u32;
+    type Output = u32;
+
+    fn start(_: &()) -> u32 {
+        0
+    }
+
+    async fn run(&self, run: &Run<Self>, step: u32) -> std::result::Result<(), TaskError> {
+        let stops = run.signal::<Stop>("stop").await?.is_some();
+        run.commit(async |tx| {
+            if stops {
+                return Ok(Step::Done(step));
+            }
+            tx.append_entry(ROOT_CONVERSATION, entry("step", json!(step)))
+                .await?;
+            Ok::<_, SessionError>(Step::Go(step + 1))
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn abort(&self, _: &Run<Self>, _: u32) -> std::result::Result<(), TaskError> {
+        Ok(())
+    }
 }
 
-fn failed(error: String) -> Error {
-    Error::RustError(error)
+#[derive(Serialize, Deserialize)]
+struct Stop;
+
+impl Signal for Stop {
+    const NAME: &'static str = "stop";
+    const VERSION: u32 = 1;
+}
+
+fn entry(kind: &str, data: Value) -> NewEntry {
+    NewEntry {
+        kind: kind.into(),
+        data: Some(data),
+        ..NewEntry::default()
+    }
+}
+
+fn answer(result: std::result::Result<impl Serialize, SessionError>) -> Result<Response> {
+    Response::from_json(&result.map_err(failed)?)
+}
+
+fn failed(error: impl std::fmt::Display) -> Error {
+    Error::RustError(error.to_string())
 }
 
 fn object_name(request: &Request) -> Result<String> {

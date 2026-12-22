@@ -1,5 +1,6 @@
-// Runs the storage cases in a local Durable Object, then kills the process while it commits and
-// checks that the next process has every entry that a caller was told is stored.
+// Runs the storage cases in a local Durable Object. Then kills the process while callers store
+// entries and a task walks on, and checks that the next process has every entry that a caller was
+// told is stored, and that the task goes on from its last step.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -64,10 +65,17 @@ async function serve() {
 await serve();
 await server.get("/sql", "sql");
 const cases = JSON.parse(await server.get("/cases"));
-for (const name of cases) await server.get("/run", name);
+for (const name of cases) await server.get("/case", name);
 console.log(`${cases.length} storage cases passed in a Durable Object`);
 
 const told = new Set();
+const session = "killed";
+const stored = async () => {
+  const said = JSON.parse(await server.get("/said", session));
+  const steps = said.map(([, step]) => step).filter((step) => step !== null);
+  return { ids: said.map(([id]) => id), steps };
+};
+let walked = 0;
 for (let kill = 1; kill <= KILLS; kill++) {
   const { get } = server;
   const enough = told.size + 100 * kill;
@@ -75,19 +83,27 @@ for (let kill = 1; kill <= KILLS; kill++) {
   const reached = new Promise((resolve) => (reach = resolve));
   const caller = async () => {
     for (;;) {
-      for (const id of JSON.parse(await get("/grow", "grown"))) told.add(id);
+      told.add(JSON.parse(await get("/say", session)));
       if (told.size >= enough) reach();
     }
   };
-  const callers = [caller(), caller(), caller()];
-  await Promise.race([reached, ...callers]);
+  const running = [get("/walk", session), caller(), caller(), caller()];
+  await Promise.race([reached, ...running]);
   await server.kill();
-  await Promise.allSettled(callers);
+  await Promise.allSettled(running);
   await serve();
-  const found = JSON.parse(await server.get("/entries", "grown"));
-  const lost = [...told].filter((id) => !found.includes(id));
+  const { ids, steps } = await stored();
+  const lost = [...told].filter((id) => !ids.includes(id));
   assert.deepEqual(lost, [], "every entry that a caller was told is stored is there");
-  assert.equal(new Set(found).size, found.length);
-  console.log(`kill ${kill}: ${told.size} told, ${found.length} found`);
+  assert.deepEqual(steps, [...steps.keys()], "the task made each step once, in order");
+  assert.ok(steps.length > walked, "the task went on after the last kill");
+  walked = steps.length;
+  console.log(`kill ${kill}: ${told.size} told and found, ${walked} steps`);
 }
+const walk = server.get("/walk", session);
+await server.get("/say", session);
+await server.get("/stop", session);
+const { result } = JSON.parse(await walk);
+assert.equal(result, (await stored()).steps.length, "the task ended after its last step");
+console.log(`the task ended after ${result} steps and ${KILLS} kills`);
 process.exit(0);

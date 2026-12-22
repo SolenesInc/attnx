@@ -21,6 +21,7 @@ dependencies = [
  "attnx-storage-tests",
  "console_error_panic_hook",
  "futures",
+ "serde",
  "serde_json",
  "worker",
 ]

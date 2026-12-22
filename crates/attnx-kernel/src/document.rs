@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::delta::Op;
-use crate::ids::ConversationId;
+use crate::ids::{ConversationId, TaskId};
 use crate::records::{DocumentAddress, History, Lifetime};
 use crate::session::SessionError;
 
@@ -45,6 +45,11 @@ impl Place {
 
     pub fn conversation(id: ConversationId, history: History) -> Self {
         Self::new(Lifetime::Conversation(id, history))
+    }
+
+    /// The document is retired when the task ends.
+    pub fn task(id: TaskId) -> Self {
+        Self::new(Lifetime::Task(id))
     }
 
     /// One of several documents of the same kind.

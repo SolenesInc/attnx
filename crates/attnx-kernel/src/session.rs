@@ -1,6 +1,8 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Ref, RefCell, RefMut};
+use std::collections::{BTreeMap, HashMap};
+use std::future::poll_fn;
 use std::rc::Rc;
+use std::task::Poll;
 
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, Shared};
@@ -8,11 +10,15 @@ use serde_json::Value;
 
 use crate::batch::{Batch, Write};
 use crate::document::{self, Document};
-use crate::ids::{ConversationId, ROOT_CONVERSATION, RawId, SubmissionId};
+use crate::ids::{ConversationId, ROOT_CONVERSATION, RawId, SubmissionId, TaskId};
 use crate::line::Line;
-use crate::records::{ConversationRecord, DocumentAddress, NewDocument, Point, SubmissionRecord};
+use crate::records::{
+    ConversationRecord, DocumentAddress, NewDocument, Point, Scope, SubmissionRecord, TaskOutcome,
+    TaskRecord, TaskState,
+};
 use crate::storage::{Call, Records, Storage, StorageError, Stored};
-use crate::transaction::Tx;
+use crate::transaction::{Staged, Tx};
+use crate::work::{Live, Watchers, Work};
 
 /// How long a document that nobody uses stays in memory. pi-durable keeps them as long.
 const DOCUMENT_IDLE_MS: u64 = 10 * 60 * 1000;
@@ -23,6 +29,9 @@ const COMMITS_WAITING: usize = 256;
 pub trait Clock {
     /// Milliseconds since 1970.
     fn now(&self) -> u64;
+
+    /// Resolves once `now` reaches the time, or later.
+    fn sleep_until(&self, time: u64) -> LocalBoxFuture<'static, ()>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -39,14 +48,18 @@ pub enum SessionError {
 }
 
 /// One line of atomic commits over everything that an agent remembers. A clone is the same session.
+/// Its calls need an executor that polls them after `wake` has returned, not inside it.
 #[derive(Clone)]
-pub struct Session(Rc<Inner>);
+pub struct Session(pub(crate) Rc<Inner>);
 
 pub(crate) struct Inner {
     storage: Rc<dyn Storage>,
     clock: Box<dyn Clock>,
     line: Line,
+    /// Lets one drive of the tasks at a time through.
+    pub driving: Line,
     memory: RefCell<Memory>,
+    work: RefCell<Work>,
     writer: RefCell<Writer>,
 }
 
@@ -96,7 +109,8 @@ struct Flight {
 }
 
 impl Session {
-    /// Opens the session that the storage holds, or starts a new one in it.
+    /// Opens the session that the storage holds, or starts a new one in it. It writes nothing to a
+    /// session that is there already.
     pub async fn open(
         storage: impl Storage + 'static,
         clock: impl Clock + 'static,
@@ -105,12 +119,14 @@ impl Session {
             storage: Rc::new(storage),
             clock: Box::new(clock),
             line: Line::default(),
+            driving: Line::default(),
             memory: RefCell::default(),
+            work: RefCell::default(),
             writer: RefCell::default(),
         }));
         session
             .commit(async |tx| match tx.conversation(ROOT_CONVERSATION).await? {
-                Some(_) => Ok(()),
+                Some(_) => tx.inherit().await,
                 None => {
                     tx.start_session();
                     Ok::<_, SessionError>(())
@@ -180,9 +196,56 @@ impl Session {
         Ok(found)
     }
 
+    /// Waits until the task has ended, and returns how.
+    pub async fn wait_for_task(&self, id: TaskId) -> Result<TaskOutcome, SessionError> {
+        self.0.task_until(id, |live| live.is_none()).await?;
+        self.0.all_stored().await?;
+        let task = self.0.read(|records| records.task(id)).await?;
+        match task.map(|task| task.state) {
+            Some(TaskState::Terminal { outcome }) => Ok(outcome),
+            _ => Err(SessionError::Rejected(format!("task {id} does not exist"))),
+        }
+    }
+
+    /// Waits until no work is left inside the conversation, or in the whole session. Background
+    /// work does not count.
+    pub async fn wait_until_idle(
+        &self,
+        conversation: Option<ConversationId>,
+    ) -> Result<(), SessionError> {
+        let busy = |live: &Live| match conversation {
+            Some(conversation) => live.place.keeps_busy(conversation),
+            None => live.place.keeps_session_busy(),
+        };
+        let idle = |work: &Work| !work.live().values().any(busy);
+        self.0.work_until(idle).await?;
+        self.0.all_stored().await
+    }
+
+    /// The task as storage holds it now, or none when it has ended.
+    pub(crate) async fn stored_task(
+        &self,
+        id: TaskId,
+    ) -> Result<Option<Rc<TaskRecord>>, SessionError> {
+        let session = &*self.0;
+        session.check()?;
+        let live = session
+            .work()
+            .live()
+            .get(&id)
+            .map(|live| (live.record.clone(), live.commit));
+        let Some((record, commit)) = live else {
+            session.all_stored().await?;
+            return Ok(None);
+        };
+        session.stored(commit).await?;
+        Ok(Some(record))
+    }
+
     /// Stores every commit asked for before, ends the session, and frees its storage, also after a
-    /// failure. From the call on, the session takes no new commit. Close again when this was
-    /// dropped before it returned.
+    /// failure. From the call on, the session takes no new commit. Tasks that run stop, and go on
+    /// from their checkpoints in the next process. Close again when this was dropped before it
+    /// returned.
     pub async fn close(&self) -> Result<(), SessionError> {
         let session = &*self.0;
         session.writer.borrow_mut().closing = true;
@@ -190,18 +253,21 @@ impl Session {
         if let Some(closed) = session.writer.borrow().closed.clone() {
             return closed;
         }
-        let stored = session.all_stored().await;
+        let mut tx = Tx::new(session);
+        tx.stop_running_tasks();
+        let stopped = tx.finish();
+        let stored = stopped.and(session.all_stored().await);
         session.end(SessionError::Closed);
-        let closed = session.storage.close().await;
-        let closed = closed.map_err(|error| SessionError::Failed(error.to_string()));
-        let closed = stored.and(closed);
+        let freed = session.storage.close();
+        let freed = freed.map_err(|error| SessionError::Failed(error.to_string()));
+        let closed = stored.and(freed);
         session.writer.borrow_mut().closed = Some(closed.clone());
         closed
     }
 }
 
 impl Inner {
-    fn check_open(&self) -> Result<(), SessionError> {
+    pub fn check_open(&self) -> Result<(), SessionError> {
         self.check()?;
         match self.writer.borrow().closing {
             true => Err(SessionError::Closed),
@@ -234,10 +300,63 @@ impl Inner {
         }
     }
 
-    /// Ends the session. The first reason is the one that everyone hears.
+    /// Ends the session. The first reason is the one that everyone hears of.
     fn end(&self, why: SessionError) -> SessionError {
-        let mut writer = self.writer.borrow_mut();
-        writer.ended.get_or_insert(why).clone()
+        let why = self.writer.borrow_mut().ended.get_or_insert(why).clone();
+        self.work.borrow().wake_everyone();
+        why
+    }
+
+    pub fn now(&self) -> u64 {
+        self.clock.now()
+    }
+
+    pub fn sleep_until(&self, time: u64) -> LocalBoxFuture<'static, ()> {
+        self.clock.sleep_until(time)
+    }
+
+    pub fn work(&self) -> Ref<'_, Work> {
+        self.work.borrow()
+    }
+
+    pub fn work_mut(&self) -> RefMut<'_, Work> {
+        self.work.borrow_mut()
+    }
+
+    pub async fn work_until(&self, done: impl Fn(&Work) -> bool) -> Result<(), SessionError> {
+        let watcher = Rc::default();
+        poll_fn(|context| {
+            self.check()?;
+            let work = self.work();
+            if done(&work) {
+                return Poll::Ready(Ok(()));
+            }
+            work.watchers.add(&watcher, context.waker());
+            Poll::Pending
+        })
+        .await
+    }
+
+    /// Waits for a change to a task. A task that has ended does not change any more.
+    pub async fn task_until(
+        &self,
+        id: TaskId,
+        done: impl Fn(Option<&Live>) -> bool,
+    ) -> Result<(), SessionError> {
+        let watcher = Rc::default();
+        poll_fn(|context| {
+            self.check()?;
+            let work = self.work();
+            let live = work.live().get(&id);
+            if done(live) {
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(live) = live {
+                live.watchers.add(&watcher, context.waker());
+            }
+            Poll::Pending
+        })
+        .await
     }
 
     /// The newest record that a commit on its way to storage wrote.
@@ -324,7 +443,12 @@ impl Inner {
     }
 
     /// Puts a commit on the way to storage. From now on the session can only go on with it or fail.
-    pub fn admit(&self, batch: Batch, documents: Vec<(DocumentAddress, Option<Rc<Life>>)>) {
+    pub fn admit(
+        &self,
+        batch: Batch,
+        documents: Vec<(DocumentAddress, Option<Rc<Life>>)>,
+        tasks: BTreeMap<TaskId, Staged>,
+    ) {
         if batch.is_empty() {
             return;
         }
@@ -339,6 +463,7 @@ impl Inner {
         writer.pending.push(batch);
         writer.admitted += 1;
         let commit = writer.admitted;
+        self.work.borrow_mut().admit(commit, tasks, &documents);
         memory
             .documents
             .extend(documents.into_iter().map(|(address, life)| {
@@ -441,6 +566,46 @@ impl Writer {
             Some(refusal) => Err(refusal.to_string()),
             None if seqs.len() == landed.batches.len() => Ok(()),
             None => Err("storage did not store every commit".into()),
+        }
+    }
+}
+
+impl Work {
+    fn admit(
+        &mut self,
+        commit: u64,
+        tasks: BTreeMap<TaskId, Staged>,
+        documents: &[(DocumentAddress, Option<Rc<Life>>)],
+    ) {
+        if !tasks.is_empty() {
+            self.version += 1;
+            self.watchers.wake();
+        }
+        for (id, staged) in tasks {
+            let (documents, watchers) = match self.remove(id) {
+                Some(live) => (live.documents, live.watchers),
+                None => (Vec::new(), Watchers::default()),
+            };
+            watchers.wake();
+            if !matches!(staged.record.state, TaskState::Terminal { .. }) {
+                let live = Live {
+                    record: staged.record,
+                    place: staged.place,
+                    commit,
+                    documents,
+                    watchers,
+                };
+                self.insert(id, live);
+            }
+        }
+        for (address, life) in documents {
+            if let Scope::Task { task_id } = address.scope
+                && let Some(live) = self.live_mut(task_id)
+            {
+                live.documents.retain(|(known, _)| known != address);
+                let id = life.as_ref().map(|life| life.document.id);
+                live.documents.extend(id.map(|id| (address.clone(), id)));
+            }
         }
     }
 }

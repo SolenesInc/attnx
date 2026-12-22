@@ -160,7 +160,7 @@ fn a_commit_sees_what_earlier_ones_wrote_before_the_disk_has_it() {
     let mut wrote = host.start(async move {
         writer
             .commit(async |tx| {
-                let conversation = tx.create_conversation().await?;
+                let conversation = tx.create_conversation(None).await?;
                 tx.append_entry(conversation, message("hello")).await?;
                 tx.doc(conversation, Notes::default).await?.text = "seen".into();
                 tx.create_submission(queued(conversation, "r1")).await?;
@@ -681,13 +681,14 @@ fn a_fork_starts_with_the_documents_that_their_definitions_ask_for() {
     let at: EntryId = host.run(write("then")).unwrap();
     host.run(write("now")).unwrap();
     let fork = host.run(session.commit(async |tx| {
-        let fork = tx.fork_conversation(ROOT, at).await?;
+        let fork = tx.fork_conversation(ROOT, at, None).await?;
         let plan = tx.existing_doc::<Plan>(fork).await?.unwrap();
         plan.text.push_str(", and more");
         Ok::<_, SessionError>(fork)
     }));
     let fork = fork.unwrap();
-    let grandchild = host.run(session.commit(async |tx| tx.fork_conversation(fork, at).await));
+    let grandchild =
+        host.run(session.commit(async |tx| tx.fork_conversation(fork, at, None).await));
     let grandchild = grandchild.unwrap();
     for session in [session, host.open()] {
         assert_eq!(said(&host, &session, fork), [json!("then")]);
@@ -713,7 +714,7 @@ fn a_fork_finds_its_documents_also_where_someone_looked_before() {
     assert_eq!(host.run(session.snapshot::<Notes>(next)), Ok(None));
     let forked = host.run(session.commit(async |tx| {
         assert!(tx.doc(next, Notes::default).await.is_err());
-        tx.fork_conversation(ROOT, at).await
+        tx.fork_conversation(ROOT, at, None).await
     }));
     assert_eq!(forked, Ok(next));
     let notes = host.run(session.snapshot::<Notes>(next)).unwrap();
@@ -738,7 +739,7 @@ fn a_fork_cannot_start_with_two_documents_at_one_address() {
         Ok::<_, SessionError>(())
     }))
     .unwrap();
-    let forked = host.run(session.commit(async |tx| tx.fork_conversation(ROOT, at).await));
+    let forked = host.run(session.commit(async |tx| tx.fork_conversation(ROOT, at, None).await));
     assert!(matches!(forked, Err(SessionError::Rejected(_))));
 }
 
@@ -751,7 +752,7 @@ fn a_request_id_names_one_submission_of_a_conversation() {
             tx.create_submission(queued(conversation, request)).await
         })
     };
-    let other = host.run(session.commit(async |tx| tx.create_conversation().await));
+    let other = host.run(session.commit(async |tx| tx.create_conversation(None).await));
     host.run(create(ROOT, "r1")).unwrap();
     host.run(create(ROOT, "r2")).unwrap();
     host.run(create(other.unwrap(), "r1")).unwrap();
@@ -766,8 +767,8 @@ fn a_commit_can_fork_twice_and_after_it_wrote() {
     let at = host.run(say(session.clone(), "here")).unwrap();
     let forks = host.run(session.commit(async |tx| {
         tx.append_entry(ROOT, message("later")).await?;
-        let first = tx.fork_conversation(ROOT, at).await?;
-        Ok::<_, SessionError>([first, tx.fork_conversation(ROOT, at).await?])
+        let first = tx.fork_conversation(ROOT, at, None).await?;
+        Ok::<_, SessionError>([first, tx.fork_conversation(ROOT, at, None).await?])
     }));
     for fork in forks.unwrap() {
         assert_eq!(said(&host, &session, fork), [json!("here")]);
@@ -785,7 +786,7 @@ fn a_fork_waits_for_the_commits_that_it_starts_from() {
     let forker = session.clone();
     let mut forked = host.start(async move {
         forker
-            .commit(async |tx| tx.fork_conversation(ROOT, EntryId(4)).await)
+            .commit(async |tx| tx.fork_conversation(ROOT, EntryId(4), None).await)
             .await
     });
     let reader = session.clone();
@@ -806,17 +807,17 @@ fn a_commit_that_forks_cannot_change_what_the_fork_starts_with() {
     let at = host.run(say(session.clone(), "here")).unwrap();
     let refused = [
         host.run(session.commit(async |tx| {
-            tx.fork_conversation(ROOT, at).await?;
+            tx.fork_conversation(ROOT, at, None).await?;
             tx.doc(ROOT, Notes::default).await?.text = "after".into();
             Ok::<_, SessionError>(())
         })),
         host.run(session.commit(async |tx| {
-            tx.fork_conversation(ROOT, at).await?;
+            tx.fork_conversation(ROOT, at, None).await?;
             tx.retire_doc::<Notes>(ROOT).await
         })),
         host.run(session.commit(async |tx| {
             tx.doc(ROOT, Todos::default).await?.text = "new".into();
-            tx.fork_conversation(ROOT, at).await.map(drop)
+            tx.fork_conversation(ROOT, at, None).await.map(drop)
         })),
     ];
     for answer in refused {
@@ -839,9 +840,11 @@ fn writes_into_a_conversation_that_does_not_exist_are_refused() {
             session.commit(async |tx| tx.append_entry(nowhere, message("hello")).await.map(drop)),
         ),
         host.run(note(session.clone(), nowhere, "hello")),
-        host.run(
-            session.commit(async |tx| tx.fork_conversation(nowhere, EntryId(1)).await.map(drop)),
-        ),
+        host.run(session.commit(async |tx| {
+            tx.fork_conversation(nowhere, EntryId(1), None)
+                .await
+                .map(drop)
+        })),
     ];
     for answer in refused {
         assert!(matches!(answer, Err(SessionError::Rejected(_))));

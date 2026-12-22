@@ -211,7 +211,7 @@ pub async fn every_kind_of_record_shares_one_id_space(p: Probe<'_>) {
 
 pub async fn a_closed_storage_answers_nothing(p: Probe<'_>) {
     p.root().await;
-    p.0.close().await.unwrap();
+    p.0.close().unwrap();
     assert!(p.0.conversation(ROOT_CONVERSATION).await.is_err());
     assert!(
         p.0.commit(&[vec![conversation(json!({"id": 2}))]])
