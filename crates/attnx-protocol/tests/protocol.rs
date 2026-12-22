@@ -32,6 +32,8 @@ struct Client {
     items: Vec<(String, Item)>,
     after: Option<EntryId>,
     positions: Vec<EntryId>,
+    /// The IDs of all items that ever came.
+    known: HashSet<String>,
     /// The calls whose end came since the client opened the conversation.
     ended: HashSet<String>,
     /// All that is no item.
@@ -59,7 +61,19 @@ impl Client {
                         self.ended.insert(id);
                     }
                 }
-                None => self.items.push((id, item)),
+                None => {
+                    let end = |(id, item): &(String, Item)| {
+                        matches!(item, Item::End(_)).then(|| number(id))
+                    };
+                    let last_end = self.items.iter().filter_map(end).max();
+                    // A client that did not get the position after an item gets the item again.
+                    let is_new = self.known.insert(id.clone());
+                    assert!(
+                        !is_new || Some(number(&id)) > last_end,
+                        "{id} is new after {last_end:?}"
+                    );
+                    self.items.push((id, item));
+                }
             },
             Message::Text { id, at, text } => {
                 let place = self.place(&id).expect("the client knows the item");
@@ -120,6 +134,11 @@ impl Client {
             .filter(|(id, item)| maker(id, item).is_none());
         items.position(|(known, _)| known == id)
     }
+}
+
+/// The numbers at the start of the IDs grow from run to run.
+fn number(id: &str) -> u64 {
+    id.split(['.', '/']).next().unwrap().parse().unwrap()
 }
 
 /// The call that made this one, and which of its calls it is.

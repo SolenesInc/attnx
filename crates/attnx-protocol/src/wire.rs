@@ -94,7 +94,8 @@ pub enum Message {
     Lost { after: EntryId },
     /// The answer to `Command::Open`.
     Opened { protocol: u32, models: Vec<Offer> },
-    /// An item as it is now, new or changed.
+    /// An item as it is now, new or changed. Its ID starts with a number, which is higher than that of
+    /// every item of an earlier run.
     Item { id: String, item: Item },
     /// The text of an item goes on. A client whose text is longer than `at` replaces the rest.
     Text {
