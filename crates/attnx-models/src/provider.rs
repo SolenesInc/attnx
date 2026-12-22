@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use futures::StreamExt;
 use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use serde::{Deserialize, Serialize};
@@ -123,4 +124,29 @@ pub struct HttpResponse {
     /// With names in lower case.
     pub headers: Vec<(String, String)>,
     pub body: LocalBoxStream<'static, Result<Vec<u8>, String>>,
+}
+
+impl HttpResponse {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        let mut headers = self.headers.iter();
+        let (_, value) = headers.find(|(known, _)| known == name)?;
+        Some(value.trim())
+    }
+
+    /// The milliseconds that the headers ask to wait.
+    pub(crate) fn retry_after(&self) -> u64 {
+        let number = |name| self.header(name)?.parse::<f64>().ok();
+        let milliseconds = number("retry-after-ms");
+        let milliseconds = milliseconds.or_else(|| Some(number("retry-after")? * 1000.0));
+        milliseconds.unwrap_or(0.0) as u64
+    }
+
+    /// The body, or what came of it.
+    pub(crate) async fn whole_body(&mut self) -> Vec<u8> {
+        let mut body = Vec::new();
+        while let Some(Ok(more)) = self.body.next().await {
+            body.extend(more);
+        }
+        body
+    }
 }

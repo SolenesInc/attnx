@@ -1,0 +1,26 @@
+{"type":"transcript_start","provider":"anthropic","scenario":"answers that reach their longest length, the first while Claude thinks","metadata":{}}
+{"type":"expect_outbound","frame":{"messages":[{"role":"user","content":[{"type":"text","text":"prove it"}]}]}}
+{"type":"emit_inbound","frame":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":1}}}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"First"}}}
+{"type":"emit_inbound","frame":{"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},"usage":{"output_tokens":4}}}
+{"type":"emit_inbound","frame":{"type":"message_stop"}}
+{"type":"expect_outbound","frame":{"messages":[{"role":"user","content":[{"type":"text","text":"prove it"},{"type":"text","text":"go on"}]}]}}
+{"type":"emit_inbound","frame":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":1}}}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Then"}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2VhbA=="}}}
+{"type":"emit_inbound","frame":{"type":"content_block_stop","index":0}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Because"}}}
+{"type":"emit_inbound","frame":{"type":"content_block_stop","index":1}}
+{"type":"emit_inbound","frame":{"type":"message_delta","delta":{"stop_reason":"model_context_window_exceeded","stop_sequence":null},"usage":{"output_tokens":4}}}
+{"type":"emit_inbound","frame":{"type":"message_stop"}}
+{"type":"expect_outbound","frame":{"messages":[{"role":"user","content":[{"type":"text","text":"prove it"},{"type":"text","text":"go on"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"Then","signature":"c2VhbA=="},{"type":"text","text":"Because"}]},{"role":"user","content":[{"type":"text","text":"go on"}]}]}}
+{"type":"emit_inbound","frame":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":1}}}}
+{"type":"emit_inbound","frame":{"type":"ping"}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}}
+{"type":"emit_inbound","frame":{"type":"content_block_stop","index":0}}
+{"type":"emit_inbound","frame":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":4}}}
+{"type":"emit_inbound","frame":{"type":"message_stop"}}

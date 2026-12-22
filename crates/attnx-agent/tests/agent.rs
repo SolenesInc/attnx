@@ -519,8 +519,8 @@ fn a_fork_before_a_result_does_not_claim_that_the_call_did_nothing() {
 /// What the model hears of a call that ended in the background.
 fn heard(tool: &str, number: u64, how: &str) -> String {
     format!(
-        "user This message comes from attnx, not from the user. {tool} has ended, which ran in the \
-         background as {number}. + {how}"
+        "user This message comes from attnx, not from the user. The call of {tool} that ran in the \
+         background as {number} has ended.\n + {how}"
     )
 }
 

@@ -10,8 +10,9 @@ attnx is experimental. The formats it stores can still change without a migratio
 
 ## Try it
 
-`attnx run` gives an agent a task in the folder that you are in. It uses OpenAI's API with the key in
-`OPENAI_API_KEY`.
+`attnx run` gives an agent a task in the folder that you are in. It uses the models of OpenAI with the
+key in `OPENAI_API_KEY`, and those of Anthropic with the key in `ANTHROPIC_API_KEY`. One of the two is
+enough.
 
 ```sh
 cargo install --git https://github.com/SolenesInc/attnx attnx
@@ -27,11 +28,14 @@ attnx run --session FILE                       # goes on where it was cut off, o
 attnx run --session FILE "Now add a test."     # sends another message
 ```
 
+`attnx models` lists the models. A new session starts with the one that you name, as in
+`--model anthropic/claude-opus-5-6`, or else with the first one of a provider that you have a key for.
+
 Only one process at a time can work on a session.
 
 The agent works as you, without asking: it can change any file that you can change, and run any
-command. `OPENAI_API_KEY` is not in the environment of a command, but a command that looks for it can
-still find it.
+command. The keys are not in the environment of a command, but a command that looks for them can still
+find them.
 
 ## Tell it how you work
 
@@ -61,7 +65,7 @@ export ATTNX_MCP_SERVERS='{
 
 The model knows the tool `find` of the first one as `mcp__notes__find`. attnx waits up to 30 seconds
 for the servers, says which of them do not work, and goes on without those. Neither a server nor a
-command gets to see this variable or the key of the model.
+command gets to see this variable or the keys of the models.
 
 ## Use it from another program
 
@@ -130,7 +134,7 @@ call runs twice. Limits on steps, time and memory stop a program that never ends
 | Crate | What it holds |
 | --- | --- |
 | `attnx-kernel` | The session, its tasks and their scheduler, its records, the storage contract, storage in memory, and storage in any SQLite that a host has |
-| `attnx-models` | Messages, the interface to a provider, and OpenAI's Responses API |
+| `attnx-models` | Messages, the interface to a provider, OpenAI's Responses API, and Anthropic's Messages API |
 | `attnx-telemetry` | The events that a host can listen to |
 | `attnx-agent` | Runs, tool calls, the messages that wait, and the interface for tools |
 | `attnx-tools` | The tools read, write, edit, bash and stop, on the files and the shell that a host gives |
@@ -143,7 +147,7 @@ call runs twice. Limits on steps, time and memory stop a program that never ends
 ## Work on it
 
 `scripts/gate.sh` runs every check. It needs [rustup](https://rustup.rs) and Node 22 or later, and
-downloads the other tools that it uses. `scripts/live.sh` runs attnx on OpenAI's API and costs a few
+downloads the other tools that it uses. `scripts/live.sh` runs attnx on a real model and costs a few
 cents.
 
 ## Credit

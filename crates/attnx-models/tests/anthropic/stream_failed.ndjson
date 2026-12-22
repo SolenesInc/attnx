@@ -1,0 +1,4 @@
+{"type":"transcript_start","provider":"anthropic","scenario":"an error in the stream","metadata":{}}
+{"type":"expect_outbound","frame":{"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}}
+{"type":"emit_inbound","frame":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":1}}}}
+{"type":"emit_inbound","frame":{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"request_id":"req_1"}}

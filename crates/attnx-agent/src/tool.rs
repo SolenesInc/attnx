@@ -692,8 +692,8 @@ async fn tell_end(
     drop(ended);
     let BackgroundCall { id, name, .. } = &background;
     let who = format!(
-        "This message comes from attnx, not from the user. {name} has ended, which ran in the \
-         background as {id}."
+        "This message comes from attnx, not from the user. The call of {name} that ran in the \
+         background as {id} has ended.\n"
     );
     let hear = Ask::Hear {
         content: [Part::text(who)]

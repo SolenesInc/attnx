@@ -100,7 +100,7 @@ Compaction (`§8.7`):
 
 | What | pi-durable | attnx |
 | --- | --- | --- |
-| When a conversation is too long | At the model's window less 16,384 tokens | At a number that the provider gives for each model it lists. For OpenAI it is 272,000 of 1,050,000, because a request with more costs twice as much. For any other model, when the provider refuses the request |
+| When a conversation is too long | At the model's window less 16,384 tokens | At a number that the provider gives for each model it lists. For OpenAI it is 272,000 of 1,050,000, because a request with more costs twice as much. For Claude it is 872,000 of 1,000,000, which leaves room for the longest answer, and 100,000 for Claude Haiku, because a request with more costs five times as much. For any other model, when the provider refuses the request |
 | A compaction that someone asks for | Goes on beside the run. Its summary joins as a write once the run has ended | Waits for its turn as a message does, and is a run of its own. So nothing joins the conversation while a summary is written |
 | What asks for the summary | A request that is fixed at the first attempt, with a limit on the length of the answer | Each attempt takes the model that the conversation has then. Without a limit |
 | A compaction that failed | Shows in the live document until another one works | Leaves an entry, as a run that ended does |

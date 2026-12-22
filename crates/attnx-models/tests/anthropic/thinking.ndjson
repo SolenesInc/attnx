@@ -1,0 +1,39 @@
+{"type":"transcript_start","provider":"anthropic","scenario":"thinking goes back as it came, also to another model, which leaves out what it cannot read","metadata":{}}
+{"type":"expect_outbound","frame":{"model":"claude-opus-5-6","output_config":{"effort":"low"},"messages":[{"role":"user","content":[{"type":"text","text":"list the files"}]}]}}
+{"type":"emit_inbound","frame":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":10,"cache_creation_input_tokens":30,"cache_read_input_tokens":60,"output_tokens":1}}}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"I need a listing."}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2VhbA=="}}}
+{"type":"emit_inbound","frame":{"type":"content_block_stop","index":0}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"aGlkZGVu"}}}
+{"type":"emit_inbound","frame":{"type":"content_block_stop","index":1}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":"","signature":""}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"c2VhbDI="}}}
+{"type":"emit_inbound","frame":{"type":"content_block_stop","index":2}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"Let me "}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"look."}}}
+{"type":"emit_inbound","frame":{"type":"content_block_stop","index":3}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":4,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":""}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"comm"}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"and\":\"ls\"}"}}}
+{"type":"emit_inbound","frame":{"type":"content_block_stop","index":4}}
+{"type":"emit_inbound","frame":{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":20,"output_tokens_details":{"thinking_tokens":12}}}}
+{"type":"emit_inbound","frame":{"type":"message_stop"}}
+{"type":"expect_outbound","frame":{"messages":[{"role":"user","content":[{"type":"text","text":"list the files"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"I need a listing.","signature":"c2VhbA=="},{"type":"redacted_thinking","data":"aGlkZGVu"},{"type":"thinking","thinking":"","signature":"c2VhbDI="},{"type":"text","text":"Let me look."},{"type":"tool_use","id":"toolu_1","name":"bash","input":{"command":"ls"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"README.md\n"}],"is_error":false}]}]}}
+{"type":"emit_inbound","frame":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":1}}}}
+{"type":"emit_inbound","frame":{"type":"ping"}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"One file."}}}
+{"type":"emit_inbound","frame":{"type":"content_block_stop","index":0}}
+{"type":"emit_inbound","frame":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":4}}}
+{"type":"emit_inbound","frame":{"type":"message_stop"}}
+{"type":"expect_outbound","frame":{"model":"claude-sonnet-5-6","messages":[{"role":"user","content":[{"type":"text","text":"list the files"}]},{"role":"assistant","content":[{"type":"thinking","thinking":"I need a listing.","signature":"c2VhbA=="},{"type":"redacted_thinking","data":"aGlkZGVu"},{"type":"thinking","thinking":"","signature":"c2VhbDI="},{"type":"text","text":"Let me look."},{"type":"tool_use","id":"toolu_1","name":"bash","input":{"command":"ls"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"README.md\n"}],"is_error":false}]},{"role":"assistant","content":[{"type":"text","text":"One file."}]},{"role":"user","content":[{"type":"text","text":"and hidden ones?"}]}]}}
+{"type":"emit_inbound","frame":{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":1}}}}
+{"type":"emit_inbound","frame":{"type":"ping"}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}
+{"type":"emit_inbound","frame":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"None."}}}
+{"type":"emit_inbound","frame":{"type":"content_block_stop","index":0}}
+{"type":"emit_inbound","frame":{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":4}}}
+{"type":"emit_inbound","frame":{"type":"message_stop"}}

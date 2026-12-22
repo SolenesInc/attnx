@@ -1,3 +1,4 @@
+mod anthropic;
 mod events;
 mod growing;
 mod message;
@@ -6,6 +7,7 @@ mod provider;
 mod scripted;
 mod setup;
 
+pub use anthropic::Anthropic;
 pub use growing::Growing;
 pub use message::*;
 pub use openai::OpenAi;

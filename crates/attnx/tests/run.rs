@@ -45,6 +45,7 @@ impl Place {
             .env("HOME", self.path("home"))
             .env("OPENAI_API_KEY", "secret key")
             .env("OPENAI_BASE_URL", &service.url)
+            .env_remove("ANTHROPIC_API_KEY")
             .env("ATTNX_MCP_SERVERS", "{}")
             .env("TMOUT", "1")
             .stdin(Stdio::null())
@@ -164,6 +165,60 @@ fn a_small_task_gets_done() {
             .unwrap()
             .contains(folder)
     );
+}
+
+#[test]
+fn claude_works_with_a_key_of_its_own() {
+    let events = |block: Value, delta: Value, reason: &str| {
+        Reply::Whole(vec![
+            json!({"type": "message_start", "message": {"id": "msg_1"}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": block}),
+            json!({"type": "content_block_delta", "index": 0, "delta": delta}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": reason}}),
+            json!({"type": "message_stop"}),
+        ])
+    };
+    let command = json!({"command": "echo \"[$ANTHROPIC_API_KEY]\""}).to_string();
+    let service = Service::new([
+        events(
+            json!({"type": "tool_use", "id": "a", "name": "bash", "input": {}}),
+            json!({"type": "input_json_delta", "partial_json": command}),
+            "tool_use",
+        ),
+        events(
+            json!({"type": "text", "text": ""}),
+            json!({"type": "text_delta", "text": "Nothing there."}),
+            "end_turn",
+        ),
+    ]);
+    let place = Place::new();
+    let mut attnx = place.attnx(&service, Some("Look for the key."));
+    attnx.env_remove("OPENAI_API_KEY");
+    let output = attnx.output().unwrap();
+    let shown = text(&output.stderr);
+    assert!(
+        shown.contains("OPENAI_API_KEY or ANTHROPIC_API_KEY"),
+        "{shown}"
+    );
+
+    attnx.env("ANTHROPIC_API_KEY", "secret key");
+    attnx.env("ANTHROPIC_BASE_URL", service.url.trim_end_matches("/v1"));
+    let output = attnx.output().unwrap();
+    let shown = text(&output.stderr);
+    assert!(output.status.success(), "{shown}");
+    assert_eq!(text(&output.stdout), "Nothing there.\n");
+    let requests: Vec<Value> = service.requests.iter().collect();
+    assert_eq!(requests[0]["model"], "claude-opus-5-6");
+    let result = &requests[1]["messages"][2]["content"][0];
+    assert_eq!(result["content"][0]["text"], "[]\n");
+
+    let output = attnx.args(["--model", "openai/gpt-6-luna"]).output();
+    let output = output.unwrap();
+    let shown = text(&output.stderr);
+    let why = "No answer: gpt-6-luna needs an API key in OPENAI_API_KEY.";
+    assert!(shown.contains(why), "{shown}");
+    assert_eq!(output.status.code(), Some(1));
 }
 
 /// The texts of the messages that tell the model its setup and what changed in it.

@@ -162,6 +162,7 @@ fn a_client_that_names_no_model_gets_the_first_one() {
 fn a_program_can_offer_the_models() {
     let mut attnx = Command::new(env!("CARGO_BIN_EXE_attnx"));
     attnx.arg("models").env_remove("OPENAI_API_KEY");
+    attnx.env_remove("ANTHROPIC_API_KEY");
     let models: Vec<Value> = serde_json::from_slice(&attnx.output().unwrap().stdout).unwrap();
     let luna = models.iter().find(|model| model["id"] == "gpt-6-luna");
     let expected = json!({
@@ -173,4 +174,14 @@ fn a_program_can_offer_the_models() {
         "efforts": ["none", "low", "medium", "high", "xhigh", "max"],
     });
     assert_eq!(luna, Some(&expected));
+    let opus = models.iter().find(|model| model["id"] == "claude-opus-5-6");
+    let expected = json!({
+        "provider": "anthropic",
+        "id": "claude-opus-5-6",
+        "name": "Claude Opus 5.6",
+        "contextWindow": 1_000_000,
+        "compactAt": 872_000,
+        "efforts": ["low", "medium", "high", "xhigh", "max"],
+    });
+    assert_eq!(opus, Some(&expected));
 }

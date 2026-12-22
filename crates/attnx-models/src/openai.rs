@@ -5,8 +5,8 @@ mod stream;
 
 use std::rc::Rc;
 
+use futures::FutureExt;
 use futures::future::LocalBoxFuture;
-use futures::{FutureExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -251,28 +251,14 @@ async fn refused(mut response: HttpResponse) -> CallError {
     struct Body {
         error: Reported,
     }
-    let mut body = Vec::new();
-    while let Some(Ok(more)) = response.body.next().await {
-        body.extend(more);
-    }
+    let body = response.whole_body().await;
     let status = response.status;
     let reported =
         serde_json::from_slice(&body).map_or_else(|_| Reported::default(), |body: Body| body.error);
     let otherwise = match status {
-        408 | 409 | 429 | 500.. => Remedy::Wait(retry_after(&response.headers)),
+        408 | 409 | 429 | 500.. => Remedy::Wait(response.retry_after()),
         _ => Remedy::None,
     };
     let message = reported.describe(&format!("the request was refused with status {status}"));
     CallError::new(message, reported.remedy(otherwise))
-}
-
-/// The milliseconds that the headers ask to wait.
-fn retry_after(headers: &[(String, String)]) -> u64 {
-    let number = |name: &str| {
-        let (_, value) = headers.iter().find(|(known, _)| known == name)?;
-        value.trim().parse::<f64>().ok()
-    };
-    let milliseconds = number("retry-after-ms");
-    let milliseconds = milliseconds.or_else(|| Some(number("retry-after")? * 1000.0));
-    milliseconds.unwrap_or(0.0) as u64
 }

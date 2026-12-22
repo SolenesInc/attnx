@@ -261,16 +261,8 @@ fn block(item: Item) -> Option<Block> {
             name,
             arguments,
         } => {
-            let (arguments, arguments_error) = match parse(&arguments) {
-                Ok(arguments) => (arguments, None),
-                Err(why) => (Map::new(), Some(why)),
-            };
-            Block::ToolCall(ToolCall {
-                id: call_id(&call, id.as_deref()),
-                name,
-                arguments,
-                arguments_error,
-            })
+            let id = call_id(&call, id.as_deref());
+            Block::ToolCall(ToolCall::written(id, name, &arguments))
         }
         Item::Other => return None,
     })
@@ -296,12 +288,4 @@ fn summary(reasoning: &Map<String, Value>) -> String {
         .flatten()
         .filter_map(|part| part["text"].as_str());
     texts.collect::<Vec<_>>().join("\n\n")
-}
-
-fn parse(arguments: &str) -> Result<Map<String, Value>, String> {
-    if arguments.is_empty() {
-        return Ok(Map::new());
-    }
-    serde_json::from_str(arguments)
-        .map_err(|error| format!("the arguments are no JSON object ({error}): {arguments}"))
 }

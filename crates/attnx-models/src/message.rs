@@ -155,7 +155,51 @@ pub struct ToolResultMessage {
     pub timestamp: u64,
 }
 
+impl SystemMessage {
+    /// What a model reads of the setup, or of a change in it. None when only the tools change.
+    pub(crate) fn words(&self, is_first: bool) -> Option<String> {
+        let sections = self.sections.iter().map(|(name, text)| match text {
+            Some(text) if is_first => format!("<{name}>\n{text}\n</{name}>"),
+            Some(text) => {
+                format!("From here on, this is <{name}>:\n\n<{name}>\n{text}\n</{name}>")
+            }
+            None => format!("From here on, there is no <{name}>."),
+        });
+        let words = sections.collect::<Vec<_>>().join("\n\n");
+        (!words.is_empty()).then_some(words)
+    }
+}
+
+impl ToolCall {
+    /// The call with the arguments that the model wrote.
+    pub(crate) fn written(id: String, name: String, arguments: &str) -> Self {
+        let parsed = match arguments {
+            "" => Ok(Map::new()),
+            text => serde_json::from_str(text),
+        };
+        let why = |error| format!("the arguments are no JSON object ({error}): {arguments}");
+        let (arguments, arguments_error) = match parsed {
+            Ok(arguments) => (arguments, None),
+            Err(error) => (Map::new(), Some(why(error))),
+        };
+        ToolCall {
+            id,
+            name,
+            arguments,
+            arguments_error,
+        }
+    }
+}
+
 impl AssistantMessage {
+    /// The blocks without the thinking that nothing follows, as an answer that was cut short can
+    /// have. Providers refuse it.
+    pub(crate) fn finished_blocks(&self) -> &[Block] {
+        let is_thinking = |block: &Block| matches!(block, Block::Thinking { .. });
+        let last = self.content.iter().rposition(|block| !is_thinking(block));
+        &self.content[..last.map_or(0, |last| last + 1)]
+    }
+
     /// An answer that has not begun.
     pub fn pending(provider: &str, model: &str, timestamp: u64) -> Self {
         AssistantMessage {

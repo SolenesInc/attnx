@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# Runs attnx on OpenAI's API: a small coding task, a kill while the model answers, a kill while a
+# Runs attnx on a real model: a small coding task, a kill while the model answers, a kill while a
 # command runs, and a large image. It costs money, so it runs only when a person starts it.
 #
 #   scripts/live.sh [provider/model]
 #
-# It needs ImageMagick for the image, and asks for the key when OPENAI_API_KEY is not set.
+# It needs ImageMagick for the image, and asks for the provider's key when it is not set, such as
+# OPENAI_API_KEY or ANTHROPIC_API_KEY.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 model=${1:-openai/gpt-6-luna}
-if [ -z "${OPENAI_API_KEY:-}" ]; then
-    read -rsp "OpenAI API key: " OPENAI_API_KEY
+provider=${model%%/*}
+key=${provider^^}_API_KEY
+if [ -z "${!key:-}" ]; then
+    read -rsp "$key: " "${key?}"
     echo
 fi
-export OPENAI_API_KEY
+export "${key?}"
 cargo build --release --locked -p attnx
 attnx=$PWD/target/release/attnx
 place=$(mktemp -d)

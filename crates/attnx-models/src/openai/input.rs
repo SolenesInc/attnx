@@ -65,29 +65,16 @@ pub(super) fn items(messages: &[Message], model: &str) -> Vec<Value> {
 
 /// The setup, or what has changed in it. None when only the tools have, which the request holds.
 fn told(change: &SystemMessage, is_first: bool) -> Option<Value> {
-    let sections = change.sections.iter().map(|(name, text)| match text {
-        Some(text) if is_first => format!("<{name}>\n{text}\n</{name}>"),
-        Some(text) => format!("From here on, this is <{name}>:\n\n<{name}>\n{text}\n</{name}>"),
-        None => format!("From here on, there is no <{name}>."),
-    });
-    let text = sections.collect::<Vec<_>>().join("\n\n");
-    (!text.is_empty()).then(|| {
-        json!({
-            "type": "message",
-            "role": "developer",
-            "content": [{"type": "input_text", "text": text}],
-        })
-    })
+    let text = change.words(is_first)?;
+    Some(json!({
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": text}],
+    }))
 }
 
 fn blocks(answer: &AssistantMessage, own: bool) -> impl Iterator<Item = Value> {
-    // OpenAI refuses reasoning that nothing follows, as an answer that was cut short can have.
-    let is_reasoning = |block: &Block| matches!(block, Block::Thinking { .. });
-    let last = answer
-        .content
-        .iter()
-        .rposition(|block| !is_reasoning(block));
-    let blocks = answer.content.iter().take(last.map_or(0, |last| last + 1));
+    let blocks = answer.finished_blocks().iter();
     blocks.filter_map(move |block| match block {
         Block::Thinking {
             thinking_signature, ..
