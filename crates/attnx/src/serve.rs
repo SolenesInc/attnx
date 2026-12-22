@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, stdin, stdout};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::timeout;
 
-use crate::host::{host, with_mcp_servers};
+use crate::host::{Background, host, with_mcp_servers};
 
 /// How long the last lines may take. A client that reads has them within milliseconds, and one that
 /// does not gets them when it opens the session again.
@@ -23,7 +23,7 @@ pub async fn serve(session: &Path) -> Result<(), Box<dyn Error>> {
     let (queue, lines) = unbounded_channel();
     // So a client that is slow to read holds up nothing but its own lines.
     let writer = tokio::spawn(write(lines));
-    let (host, servers, problems) = with_mcp_servers(host()?).await?;
+    let (host, servers, problems) = with_mcp_servers(host(Background::Offered)?).await?;
     for McpProblem { server, why } in problems {
         let _ = queue.send(Message::Problem { server, why });
     }

@@ -106,6 +106,12 @@ pub struct Queued {
 pub enum Ask {
     /// To answer a message.
     Answer { mode: Mode, content: Vec<Part> },
+    /// To hear how a call ended in the background. It joins a run as a message that steers does.
+    Hear {
+        background: BackgroundCall,
+        end: ToolCallEnd,
+        content: Vec<Part>,
+    },
     /// To put a summary in the place of the older part of the conversation. It waits as a message
     /// that follows up does.
     Compact {
@@ -139,7 +145,7 @@ impl Document for Inbox {
     }
 }
 
-/// What happens in a conversation right now. It is empty while nobody works.
+/// What happens in a conversation right now. It is empty while nothing does.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Live {
@@ -158,6 +164,22 @@ pub struct Live {
     /// Why the last run has no answer. It goes when the next run starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<RunFailure>,
+    /// The calls that go on in the background, oldest first, also while no run does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub background: Vec<BackgroundCall>,
+}
+
+/// A call that has given its result, and goes on beside the conversation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundCall {
+    /// What the model knows it by, which is `Call::id`.
+    pub id: TaskId,
+    /// The task of the run at the time of the call.
+    pub generation: TaskId,
+    pub call: String,
+    pub name: String,
+    pub(crate) task: TaskId,
 }
 
 /// From a message to the model's answer, with every tool call in between.
@@ -367,6 +389,11 @@ pub enum Note {
     /// A call ended that another call made. The model does not see it. `Conversation::nested` says
     /// what it was and what it found.
     Nested { generation: TaskId, task: TaskId },
+    /// The model hears how a call ended in the background.
+    Background {
+        background: BackgroundCall,
+        end: ToolCallEnd,
+    },
     /// A compaction ended. When it did what it should, the entry holds the summary, and the model
     /// sees none of the entries before the one that `head` names.
     Compaction {

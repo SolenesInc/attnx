@@ -3,17 +3,18 @@ use std::rc::Rc;
 
 use attnx_kernel::{
     ConversationId, EntryId, NewEntry, Run, Session, SessionError, Signal, Signalled, Step, Task,
-    TaskError, TaskId, TaskOutcome, TaskRecord, TaskState, Tx,
+    TaskError, TaskId, TaskOutcome, TaskOwner, TaskRecord, TaskState, Tx,
 };
 use attnx_models::{Growing, Message, Part, ToolCall, ToolResultMessage, ToolSpec};
 use attnx_telemetry::{Event, Resumed, ToolCallEnd};
-use futures::future::{Either, LocalBoxFuture, select};
+use futures::FutureExt;
+use futures::future::{Either, LocalBoxFuture, ready, select};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::calls::{Calls, stop_calls_of};
-use crate::documents::{Decision, Live, Note, Settings, SlotStatus};
+use crate::documents::{Ask, BackgroundCall, Decision, Live, Note, Settings, SlotStatus};
 use crate::host::Host;
 use crate::progress::show_while;
 use crate::runs;
@@ -32,6 +33,18 @@ pub trait Tool {
     /// Dropping the future aborts the call. What the call started must end then, and also when the
     /// process of the host ends.
     fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>>;
+
+    /// Goes on in the background after a result of `run` with `ToolOutput::goes_on`, which is
+    /// `with`. The conversation goes on meanwhile, and gets what this returns as a message. All that
+    /// `run` promises holds here too.
+    fn go_on<'a>(
+        &'a self,
+        _call: &'a Call<'a>,
+        _with: &'a Value,
+    ) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
+        let why = ToolError::Failed("this tool does nothing in the background".into());
+        ready(Err(why)).boxed_local()
+    }
 }
 
 impl<T: Tool + ?Sized> Tool for Rc<T> {
@@ -45,6 +58,14 @@ impl<T: Tool + ?Sized> Tool for Rc<T> {
 
     fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
         (**self).run(call)
+    }
+
+    fn go_on<'a>(
+        &'a self,
+        call: &'a Call<'a>,
+        with: &'a Value,
+    ) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
+        (**self).go_on(call, with)
     }
 }
 
@@ -70,6 +91,9 @@ pub struct ToolOutput {
     pub details: Option<Value>,
     #[serde(default)]
     pub is_error: bool,
+    /// The call has more to do in the background, where `Tool::go_on` gets this.
+    #[serde(skip)]
+    pub goes_on: Option<Value>,
 }
 
 /// Why a tool has no result.
@@ -126,10 +150,32 @@ impl<'a> Call<'a> {
             let why = "a tool that cannot repeat makes no calls";
             return Err(ToolError::Failed(why.into()));
         }
+        if let ToolInput::Background { .. } = self.run.input() {
+            let why = "a tool makes no calls in the background";
+            return Err(ToolError::Failed(why.into()));
+        }
         Ok(Calls::of(self).await?)
     }
 
-    /// Tells the call from every other one of the session.
+    /// Stops the call with this number, which goes on in the background, and waits for its end. The
+    /// model gets no message about it. False when it had ended, or there is no such call.
+    pub async fn stop(&self, number: u64) -> Result<bool, ToolError> {
+        let session = self.run.session();
+        let live = session.snapshot::<Live>(self.run.conversation()).await?;
+        let mut background = live.into_iter().flat_map(|live| live.background);
+        let Some(call) = background.find(|call| call.id.0 == number) else {
+            return Ok(false);
+        };
+        let stop = self.run.commit(async |tx| {
+            tx.abort_task(call.task).await?;
+            Ok::<_, SessionError>(Step::Stay)
+        });
+        stop.await?;
+        let ended = session.wait_for_task(call.task).await?;
+        Ok(matches!(ended, TaskOutcome::Aborted { .. }))
+    }
+
+    /// Tells the call from every other one of the session, also in the background.
     pub fn number(&self) -> u64 {
         self.run.id().0
     }
@@ -180,6 +226,8 @@ pub(crate) enum ToolInput {
         by: String,
         call: ToolCall,
     },
+    /// The call has its result, and goes on.
+    Background { call: ToolCall, with: Value },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,7 +322,8 @@ impl Task for ToolTask {
                 }
                 let settings = run.session().snapshot::<Settings>(run.conversation());
                 let free = settings.await?.and_then(|settings| settings.free_tools);
-                if free.is_some_and(|free| !free.contains(&asked.name)) {
+                let is_decided = matches!(run.input(), ToolInput::Background { .. });
+                if !is_decided && free.is_some_and(|free| !free.contains(&asked.name)) {
                     let ask = Step::Sleep {
                         then: At::Decide,
                         until: None,
@@ -335,20 +384,19 @@ impl Task for ToolTask {
         let input: ToolInput = serde_json::from_value(task.input.clone()).map_err(unreadable)?;
         let asked = match &input {
             ToolInput::Answered { answer, call } => call_in(tx.entry(*answer).await?, call),
-            ToolInput::Nested { call, .. } => Some(call.clone()),
+            ToolInput::Nested { call, .. } | ToolInput::Background { call, .. } => {
+                Some(call.clone())
+            }
         };
         let Some(asked) = asked else {
             return Ok(());
         };
         let output = faulted(&asked, &error.message);
-        self.report(
-            task.conversation_id,
-            &asked,
-            &output,
-            ToolCallEnd::Failed,
-            0,
-        );
-        store(tx, task, &input, &asked, output, ToolCallEnd::Failed).await?;
+        let end = ToolCallEnd::Failed;
+        let stored = store(tx, task, &input, &asked, output.clone(), end).await?;
+        self.report(task.conversation_id, &input, &asked, &output, end, 0);
+        let started = stored.started;
+        self.0.report_run(task.conversation_id, None, started);
         Ok(())
     }
 }
@@ -386,7 +434,10 @@ impl ToolTask {
             cwd: settings.await?.and_then(|settings| settings.cwd),
             output: Growing::default(),
         };
-        let work = tool.run(&call);
+        let work = match run.input() {
+            ToolInput::Background { with, .. } => tool.go_on(&call, with),
+            _ => tool.run(&call),
+        };
         let show = |live: &mut Live| {
             if let Some(slot) = live.slot(run.id()) {
                 slot.output = Some(call.output.now().clone());
@@ -437,8 +488,8 @@ impl ToolTask {
         let result = ToolOutput {
             content: text.map(Part::text).into_iter().collect(),
             notes: output.missing().into_iter().chain([note]).collect(),
-            details: None,
             is_error: true,
+            ..ToolOutput::default()
         };
         self.settle(run, asked, result, end, 0).await
     }
@@ -451,9 +502,12 @@ impl ToolTask {
         end: ToolCallEnd,
         milliseconds: u64,
     ) -> Result<(), TaskError> {
-        let stored = output.clone();
+        let new = output.clone();
+        let mut has_started = false;
         run.commit(async |tx| {
-            let result = store(tx, run.record(), run.input(), asked, stored, end).await?;
+            let stored = store(tx, run.record(), run.input(), asked, new, end).await?;
+            let Stored { result, started } = stored;
+            has_started = started;
             Ok::<_, SessionError>(match end {
                 ToolCallEnd::Aborted => Step::Aborted {
                     reason: None,
@@ -463,18 +517,25 @@ impl ToolTask {
             })
         })
         .await?;
-        self.report(run.conversation(), asked, &output, end, milliseconds);
+        let (conversation, input) = (run.conversation(), run.input());
+        self.report(conversation, input, asked, &output, end, milliseconds);
+        self.0.report_run(conversation, None, has_started);
         Ok(())
     }
 
     fn report(
         &self,
         conversation: ConversationId,
+        input: &ToolInput,
         asked: &ToolCall,
         output: &ToolOutput,
         end: ToolCallEnd,
         milliseconds: u64,
     ) {
+        // The call counted when it gave its result.
+        if let ToolInput::Background { .. } = input {
+            return;
+        }
         self.0.telemetry.emit(|| Event::ToolCalled {
             conversation,
             tool: (self.0.tool_named(&asked.name)).map(|_| asked.name.clone()),
@@ -524,7 +585,9 @@ fn size(part: &Part) -> usize {
 async fn asked(run: &Run<ToolTask>) -> Result<ToolCall, SessionError> {
     let (id, call) = match run.input() {
         ToolInput::Answered { answer, call } => (*answer, call),
-        ToolInput::Nested { call, .. } => return Ok(call.clone()),
+        ToolInput::Nested { call, .. } | ToolInput::Background { call, .. } => {
+            return Ok(call.clone());
+        }
     };
     let entry = run.session().read(move |records| records.entry(id)).await?;
     let missing = || SessionError::Rejected(format!("entry {id} has no tool call {call}"));
@@ -539,18 +602,45 @@ fn call_in(entry: Option<attnx_kernel::EntryRecord>, id: &str) -> Option<ToolCal
     }
 }
 
-/// Stores what the call found, and returns it when it must stay with the task.
+struct Stored {
+    /// What must stay with the task.
+    result: Option<Found>,
+    /// Whether a run has started for it.
+    started: bool,
+}
+
+/// Stores what the call found.
 async fn store(
     tx: &mut Tx<'_>,
     task: &TaskRecord,
     input: &ToolInput,
     asked: &ToolCall,
-    output: ToolOutput,
+    mut output: ToolOutput,
     end: ToolCallEnd,
-) -> Result<Option<Found>, SessionError> {
+) -> Result<Stored, SessionError> {
     let conversation = task.conversation_id;
+    if let ToolInput::Background { .. } = input {
+        let started = tell_end(tx, task, output, end).await?;
+        let result = None;
+        return Ok(Stored { result, started });
+    }
+    let started = false;
     let live = tx.existing_doc::<Live>(conversation).await?;
     let generation = live.and_then(|live| live.run.as_ref()).map(|run| run.task);
+    if let (Some(with), Some(generation)) = (output.goes_on.take(), generation) {
+        let call = asked.clone();
+        let input = ToolInput::Background { call, with };
+        let owner = TaskOwner::Background(conversation);
+        let background = BackgroundCall {
+            id: task.id,
+            generation,
+            call: asked.id.clone(),
+            name: asked.name.clone(),
+            task: tx.create_task::<ToolTask>(owner, input).await?,
+        };
+        let live = tx.doc(conversation, Live::default).await?;
+        live.background.push(background);
+    }
     if let ToolInput::Nested { .. } = input {
         let task = task.id;
         let note = generation.map(|generation| Note::Nested { generation, task });
@@ -562,7 +652,8 @@ async fn store(
         tx.append_entry(conversation, entry).await?;
         let live = tx.doc(conversation, Live::default).await?;
         live.tools.retain(|slot| slot.task != task);
-        return Ok(Some(Found { end, output }));
+        let result = Some(Found { end, output });
+        return Ok(Stored { result, started });
     }
     let message = Message::ToolResult(ToolResultMessage {
         tool_call_id: asked.id.clone(),
@@ -580,5 +671,38 @@ async fn store(
         slot.output = None;
         slot.entry = Some(entry);
     }
-    Ok(None)
+    let result = None;
+    Ok(Stored { result, started })
+}
+
+/// Tells the model how a call ended in the background, unless someone stopped it. Returns whether a
+/// run has started for that.
+async fn tell_end(
+    tx: &mut Tx<'_>,
+    task: &TaskRecord,
+    output: ToolOutput,
+    end: ToolCallEnd,
+) -> Result<bool, SessionError> {
+    let conversation = task.conversation_id;
+    let live = tx.doc(conversation, Live::default).await?;
+    let mut ended = live.background.extract_if(.., |call| call.task == task.id);
+    let Some(background) = ended.next().filter(|_| end != ToolCallEnd::Aborted) else {
+        return Ok(false);
+    };
+    drop(ended);
+    let BackgroundCall { id, name, .. } = &background;
+    let who = format!(
+        "This message comes from attnx, not from the user. {name} has ended, which ran in the \
+         background as {id}."
+    );
+    let hear = Ask::Hear {
+        content: [Part::text(who)]
+            .into_iter()
+            .chain(output.into_parts())
+            .collect(),
+        background,
+        end,
+    };
+    let (_, started) = runs::queue(tx, conversation, None, hear).await?;
+    Ok(started)
 }

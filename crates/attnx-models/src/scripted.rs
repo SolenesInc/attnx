@@ -43,6 +43,11 @@ impl Scripted {
         }
     }
 
+    /// Makes the script longer, for a turn that depends on what came before.
+    pub fn add(&self, turns: impl IntoIterator<Item = Turn>) {
+        self.turns.borrow_mut().extend(turns);
+    }
+
     /// The requests that came in, oldest first.
     pub fn requests(&self) -> Ref<'_, Vec<Request>> {
         self.requests.borrow()

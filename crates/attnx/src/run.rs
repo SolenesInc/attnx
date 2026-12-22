@@ -9,7 +9,7 @@ use attnx_models::Message;
 use tokio::signal::ctrl_c;
 
 use crate::Run;
-use crate::host::{host, with_mcp_servers};
+use crate::host::{Background, host, with_mcp_servers};
 use crate::printer::Printer;
 
 /// What shells give a program that Ctrl-C ended.
@@ -22,7 +22,7 @@ pub async fn run(options: Run) -> Result<ExitCode, Box<dyn Error>> {
             pressed?;
             return Ok(ExitCode::from(STOPPED));
         }
-        started = with_mcp_servers(host()?) => started?,
+        started = with_mcp_servers(host(Background::NotOffered)?) => started?,
     };
     for problem in problems {
         eprintln!("The MCP server {}: {}", problem.server, problem.why);

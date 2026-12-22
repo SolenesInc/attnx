@@ -3,8 +3,8 @@
 mod client;
 mod service;
 
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::process::Command;
 
 use client::{Client, is_call, is_idle};
@@ -62,6 +62,45 @@ fn attnx_ends_with_its_input_and_stops_its_commands() {
     let rest = client.until(is_idle);
     let whole = |message: &Value| message["item"] == json!({"kind": "text", "text": "Hello."});
     assert!(rest.iter().any(whole), "{rest:?}");
+}
+
+#[test]
+fn a_command_in_the_background_ends_with_attnx_and_the_model_hears_of_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let pulse = folder.path().join("pulse");
+    let made = Command::new("mkfifo").arg(&pulse).status().unwrap();
+    assert!(made.success());
+    let command = "exec 3>pulse; echo ready >&3; sleep 1000";
+    let call = called("a", "bash", json!({"command": command, "background": true}));
+    let service = Service::new([whole([call]), whole([said("It runs.")])]);
+    let mut client = Client::start(&folder, &service, &Value::Null);
+    client.until(is_idle);
+    client.ask("r1", "go");
+    let asked = client.until(is_call("asking"));
+    let call = asked.last().unwrap()["id"].clone();
+    client.send(json!({"type": "decide", "call": call, "decision": "allow"}));
+    client.until(|message| *message == json!({"type": "background", "calls": [call]}));
+    let mut pulse = File::open(pulse).unwrap();
+    pulse.read_exact(&mut [0; 6]).unwrap();
+    client.until(is_idle);
+    client.attnx.kill().unwrap();
+    client.attnx.wait().unwrap();
+    // Ends once nothing is left of the command.
+    pulse.read_to_end(&mut Vec::new()).unwrap();
+
+    let service = Service::new([whole([said("I see.")])]);
+    let mut client = Client::start(&folder, &service, &client.after);
+    let rest = client.until(|message| message["item"]["kind"] == "end");
+    let heard = rest
+        .iter()
+        .find(|message| message["item"]["kind"] == "background");
+    let heard = &heard.unwrap()["item"];
+    assert_eq!(
+        (&heard["call"], &heard["end"]),
+        (&call, &json!("interrupted"))
+    );
+    let request = service.requests.recv().unwrap().to_string();
+    assert!(request.contains("bash was interrupted"), "{request}");
 }
 
 #[test]

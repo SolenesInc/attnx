@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt;
@@ -9,7 +10,7 @@ use attnx_tools::{Exit, Process, Shell};
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, ready};
 use rustix::process::setsid;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
 use tokio::process::{Child, ChildStdin, Command};
@@ -64,9 +65,18 @@ impl Bash {
         self
     }
 
-    fn spawn(&self, cwd: Option<&str>, command: &str) -> io::Result<Running> {
-        let mut all = tempfile::Builder::new();
-        all.prefix("attnx-").suffix(".log");
+    fn spawn(&self, cwd: Option<&str>, command: &str, file: Option<&str>) -> io::Result<Running> {
+        let all = match file {
+            Some(path) => Some(All {
+                file: File::options().append(true).open(path)?,
+                path: AllPath::Given(path.into()),
+            }),
+            None => new_file().ok().map(|new| {
+                let (file, path) = new.into_parts();
+                let path = AllPath::Temporary(path);
+                All { file, path }
+            }),
+        };
         let (output, input) = io::pipe()?;
         let mut bash = Command::new("bash");
         bash.args(["-c", COMMAND, command, WATCHER])
@@ -96,7 +106,7 @@ impl Bash {
             output: Output {
                 pipe: pipe::Receiver::from_owned_fd(OwnedFd::from(output))?,
                 piece: Vec::with_capacity(PIECE),
-                all: all.tempfile().ok(),
+                all,
             },
         })
     }
@@ -107,13 +117,29 @@ impl Shell for Bash {
         &'a self,
         cwd: Option<&'a str>,
         command: &'a str,
+        output: Option<&'a str>,
     ) -> LocalBoxFuture<'a, Result<Box<dyn Process>, String>> {
-        let started = match self.spawn(cwd, command) {
+        let started = match self.spawn(cwd, command, output) {
             Ok(running) => Ok(Box::new(running) as Box<dyn Process>),
             Err(error) => Err(format!("Could not start bash: {error}.")),
         };
         ready(started).boxed_local()
     }
+
+    fn output_file(&self) -> LocalBoxFuture<'_, Result<String, String>> {
+        let made = new_file().and_then(|new| Ok(new.keep()?.1));
+        let path = match made.map(|path| path.into_os_string().into_string()) {
+            Ok(Ok(path)) => Ok(path),
+            Ok(Err(path)) => Err(format!("The path {path:?} is not UTF-8.")),
+            Err(error) => Err(format!("Could not make a file for the output: {error}.")),
+        };
+        ready(path).boxed_local()
+    }
+}
+
+fn new_file() -> io::Result<NamedTempFile> {
+    let mut file = tempfile::Builder::new();
+    file.prefix("attnx-").suffix(".log").tempfile()
 }
 
 struct Running {
@@ -163,7 +189,18 @@ struct Output {
     pipe: pipe::Receiver,
     piece: Vec<u8>,
     /// All of it. None when there is no room for it.
-    all: Option<NamedTempFile>,
+    all: Option<All>,
+}
+
+struct All {
+    file: File,
+    path: AllPath,
+}
+
+enum AllPath {
+    /// The file goes away unless it is kept.
+    Temporary(TempPath),
+    Given(String),
 }
 
 impl Output {
@@ -172,7 +209,7 @@ impl Output {
         self.piece.clear();
         let read = self.pipe.read_buf(&mut self.piece).await?;
         let all = self.all.take();
-        self.all = all.filter(|mut all| all.write_all(&self.piece).is_ok());
+        self.all = all.filter(|all| (&all.file).write_all(&self.piece).is_ok());
         hear(&self.piece);
         Ok(read)
     }
@@ -191,7 +228,9 @@ impl Process for Running {
     }
 
     fn keep_output(&mut self) -> Option<String> {
-        let (_, path) = self.output.all.take()?.keep().ok()?;
-        path.into_os_string().into_string().ok()
+        match self.output.all.take()?.path {
+            AllPath::Temporary(path) => path.keep().ok()?.into_os_string().into_string().ok(),
+            AllPath::Given(path) => Some(path),
+        }
     }
 }

@@ -34,5 +34,20 @@ pub fn show_image(name: &str, content: &[u8]) -> Option<Result<ToolOutput, Strin
 
 /// Runs commands.
 pub fn bash(shell: Rc<dyn Shell>) -> Rc<dyn Tool> {
-    Rc::new(bash::Bash(shell))
+    let has_background = false;
+    Rc::new(bash::Bash {
+        shell,
+        has_background,
+    })
+}
+
+/// Runs commands, also in the background, and stops those. It is for a host that stays when a run is
+/// over, because a command ends with its host.
+pub fn bash_with_background(shell: Rc<dyn Shell>) -> [Rc<dyn Tool>; 2] {
+    let has_background = true;
+    let bash = bash::Bash {
+        shell,
+        has_background,
+    };
+    [Rc::new(bash), Rc::new(bash::Stop)]
 }

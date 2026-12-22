@@ -8,9 +8,9 @@ use std::process::Command;
 use std::rc::Rc;
 
 use attnx::{Bash, LocalFiles, SystemClock};
-use attnx_agent::{Agent, Host, Input};
+use attnx_agent::{Agent, Conversation, Host, Input, Live};
 use attnx_models::{Message, Part, Scripted, ToolResultMessage, Turn};
-use attnx_tools::{bash, file_tools};
+use attnx_tools::{bash_with_background, file_tools};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use image::{DynamicImage, ImageFormat, RgbImage};
@@ -45,12 +45,10 @@ impl Desk {
     }
 
     async fn agent(&self, model: Rc<Scripted>) -> Agent {
-        let mut host = Host::default()
-            .provider(model)
-            .tool(bash(Rc::new(Bash::default().hide("PATH_TO_NOWHERE"))));
-        for tool in file_tools(Rc::new(LocalFiles)) {
-            host = host.tool(tool);
-        }
+        let shell = Rc::new(Bash::default().hide("PATH_TO_NOWHERE"));
+        let commands = bash_with_background(shell);
+        let tools = commands.into_iter().chain(file_tools(Rc::new(LocalFiles)));
+        let host = tools.fold(Host::default().provider(model), Host::tool);
         let storage = attnx_sqlite::open(self.session.path().join("session.db")).unwrap();
         let agent = Agent::open(storage, SystemClock, host).await.unwrap();
         let folder = self.path().to_str().unwrap().to_string();
@@ -525,4 +523,119 @@ async fn an_abort_stops_a_command_with_all_that_it_started() {
         error = agent.runner().serve() => panic!("{error}"),
         () = abort => {}
     }
+}
+
+/// Works with the agent, while it runs, until `talk` is over.
+async fn talk<T>(agent: &Agent, talk: impl Future<Output = T>) -> T {
+    tokio::select! {
+        error = agent.runner().serve() => panic!("{error}"),
+        done = talk => done,
+    }
+}
+
+/// Has the model start a command in the background, and returns the file with its output.
+async fn start_in_background(chat: &Conversation, model: &Scripted, arguments: Value) -> PathBuf {
+    model.add([Turn::call("a", "bash", arguments), Turn::say("It runs.")]);
+    chat.submit(Input::text("go")).await.unwrap();
+    chat.wait_until_idle().await.unwrap();
+    let requests = model.requests();
+    let Some(Message::ToolResult(result)) = requests[1].messages.last() else {
+        panic!("the model got no result");
+    };
+    let text = texts(result)[0];
+    let (_, file) = text.split_once(" Its output goes to ").expect(text);
+    file.trim_end_matches('.').into()
+}
+
+/// Waits until nothing runs any more, also in the background.
+async fn all_ended(chat: &Conversation) {
+    let mut watch = chat.watch();
+    while watch.next().await.unwrap().unwrap_or_default() != Live::default() {}
+}
+
+#[tokio::test]
+async fn a_command_in_the_background_reports_how_it_ended() {
+    let fails = "read -r word <go; echo \"$word\"; echo oops >/dev/stderr; exit 3";
+    let works = "read -r word <go; echo it\\'s on";
+    for (arguments, end, output) in [
+        (
+            json!({"command": fails}),
+            "ended with exit code 3",
+            "go\noops\n",
+        ),
+        (
+            json!({"command": works}),
+            "ended with exit code 0",
+            "it's on\n",
+        ),
+        (
+            json!({"command": "exec sleep 1000", "timeout": 0.5}),
+            "took longer than 0.5 seconds and was stopped",
+            "",
+        ),
+    ] {
+        let desk = Desk::new();
+        let go = desk.pipe("go");
+        let model = Rc::new(Scripted::new([]));
+        let agent = desk.agent(model.clone()).await;
+        let chat = agent.root();
+        let mut arguments = arguments;
+        arguments["background"] = json!(true);
+        talk(&agent, async {
+            let file = start_in_background(&chat, &model, arguments).await;
+            model.add([Turn::say("I see.")]);
+            // Open for both, so that nothing waits here for a reader.
+            let mut go = File::options().read(true).write(true).open(go).unwrap();
+            go.write_all(b"go\n").unwrap();
+            all_ended(&chat).await;
+            let requests = model.requests();
+            let Some(Message::User(heard)) = requests[2].messages.last() else {
+                panic!("the model heard nothing");
+            };
+            let Part::Text { text } = &heard.content[1] else {
+                panic!("{heard:?}");
+            };
+            let how = format!("The command {end}. Its output is in {}.", file.display());
+            assert_eq!(*text, how);
+            assert_eq!(fs::read_to_string(&file).unwrap(), output);
+            fs::remove_file(file).unwrap();
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_model_can_stop_a_command_in_the_background_with_all_that_it_started() {
+    let desk = Desk::new();
+    let pulse = desk.pulse();
+    let command = "exec 3>pulse; echo ready >&3; set -m; sleep 1000 & wait";
+    let model = Rc::new(Scripted::new([]));
+    let agent = desk.agent(model.clone()).await;
+    let chat = agent.root();
+    talk(&agent, async {
+        let arguments = json!({"command": command, "background": true});
+        let file = start_in_background(&chat, &model, arguments).await;
+        let alive = pulse.felt().await;
+        let live = chat.watch().next().await.unwrap().unwrap();
+        let number = live.background[0].id.0;
+        let stop = |id| Turn::call(id, "stop", json!({"number": number}));
+        model.add([stop("b"), stop("c"), Turn::say("Done.")]);
+        chat.submit(Input::text("stop it")).await.unwrap();
+        all_ended(&chat).await;
+        assert_eq!(alive.ended().await, "");
+        let requests = model.requests();
+        let results = requests[4]
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult(result) => Some(texts(result)[0].to_owned()),
+                _ => None,
+            });
+        let results: Vec<String> = results.skip(1).collect();
+        let stopped = format!("{number} was stopped.");
+        let nothing = format!("Nothing runs in the background as {number}.");
+        assert_eq!(results, [stopped, nothing]);
+        fs::remove_file(file).unwrap();
+    })
+    .await;
 }

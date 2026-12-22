@@ -117,6 +117,8 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry: Option<Retry>,
     },
+    /// The calls that go on in the background, by the IDs of their items. It comes when that changes.
+    Background { calls: Vec<String> },
     /// What became of a message that the client sent.
     Submission {
         request: String,
@@ -176,6 +178,13 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<Value>,
     },
+    /// The model has heard that a call ended in the background.
+    Background {
+        /// The ID of the call's item.
+        call: String,
+        end: ToolCallEnd,
+        text: String,
+    },
     /// The model sees a summary in the place of the older part of the conversation. That part stays
     /// for people.
     Compaction {
@@ -192,6 +201,7 @@ impl Item {
     pub(crate) fn text(&mut self) -> Option<&mut String> {
         match self {
             Item::User { text, .. }
+            | Item::Background { text, .. }
             | Item::Text { text }
             | Item::Thinking { text }
             | Item::Call { text, .. } => Some(text),

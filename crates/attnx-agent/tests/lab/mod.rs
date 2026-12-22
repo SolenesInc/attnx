@@ -19,7 +19,7 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 pub use machine::Host as Machine;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// An agent on a machine whose disk and clock the test controls, with a scripted model.
 pub struct Lab {
@@ -259,6 +259,10 @@ pub struct Order {
     /// How long the tool takes.
     #[serde(default)]
     takes: u64,
+    /// How long it then goes on in the background.
+    goes_on: Option<u64>,
+    /// A call in the background to stop.
+    stops: Option<u64>,
 }
 
 pub struct Ending<'a>(&'a Bench, String);
@@ -284,7 +288,16 @@ impl Tool for Bench {
 
     fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
         async move {
-            let Order { text, takes } = call.arguments()?;
+            let Order {
+                text,
+                takes,
+                goes_on,
+                stops,
+            } = call.arguments()?;
+            if let Some(number) = stops {
+                let stopped = call.stop(number).await?;
+                return Ok(ToolOutput::text(format!("{text} {stopped}")));
+            }
             let ending = Ending(self, text.clone());
             self.log.borrow_mut().push(format!("{text} began"));
             if takes > 0 {
@@ -294,6 +307,30 @@ impl Tool for Bench {
             std::mem::forget(ending);
             match text.as_str() {
                 "bad" => Err(ToolError::Failed("it broke".into())),
+                _ => Ok(ToolOutput {
+                    goes_on: goes_on.map(|takes| json!(takes)),
+                    ..ToolOutput::text(text)
+                }),
+            }
+        }
+        .boxed_local()
+    }
+
+    fn go_on<'a>(
+        &'a self,
+        call: &'a Call<'a>,
+        with: &'a Value,
+    ) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
+        async move {
+            let Order { text, .. } = call.arguments()?;
+            let text = format!("later {text}");
+            let ending = Ending(self, text.clone());
+            self.log.borrow_mut().push(format!("{text} began"));
+            let takes = with.as_u64().unwrap();
+            self.clock.sleep_until(self.clock.now() + takes).await;
+            std::mem::forget(ending);
+            match text.as_str() {
+                "later worse" => Err(ToolError::Failed("it broke".into())),
                 _ => Ok(ToolOutput::text(text)),
             }
         }
@@ -307,6 +344,11 @@ pub fn call(id: &str, text: &str) -> Turn {
 
 pub fn nap(id: &str, text: &str, takes: u64) -> Turn {
     Turn::call(id, "nap", json!({"text": text, "takes": takes}))
+}
+
+/// A call of `name` that is done at once, and goes on in the background.
+pub fn later(id: &str, name: &str, text: &str, takes: u64) -> Turn {
+    Turn::call(id, name, json!({"text": text, "goes_on": takes}))
 }
 
 pub fn decide(lab: &Lab, decision: Decision) -> Delivery {

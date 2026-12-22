@@ -156,7 +156,7 @@ async fn result(
         content: text.map(Part::text).into_iter().collect(),
         notes,
         is_error,
-        details: None,
+        ..ToolOutput::default()
     })
 }
 

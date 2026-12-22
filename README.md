@@ -97,6 +97,11 @@ When a conversation takes up more than the `compactAt` tokens of its model, a su
 its older part before the model is asked again. The program can ask for that earlier with `compact`, which
 has a `request` as a message has. The list then has an item of the kind `compaction`, and keeps all that
 came before it.
+
+A call of `bash` with `background` is done at once, and its command goes on. The message `background` has
+the IDs of the calls that do so, and comes whenever they change. When the command ends, the model hears
+of it: the list gets an item of the kind `background`, and a run starts if none goes on. `stop` does not
+stop these commands. They end when attnx does, so the program keeps attnx for as long as there are any.
 [wire.rs](crates/attnx-protocol/src/wire.rs) has every command and message.
 
 ## What works today
@@ -112,8 +117,9 @@ and lets each task clean up.
 An agent on top of that. Each model call and each tool call is a task, so a new process goes on with a
 run that was cut off. It asks the model again, and never runs a command again by itself: the model
 hears that the command was interrupted, and decides. A tool can wait until a person allows it. A
-message can wait for the end of a run or join it after the tools that run now. A host can listen to
-what happens, and gets numbers and names but no text of a conversation.
+message can wait for the end of a run or join it after the tools that run now. Under `attnx serve`, a
+command can run in the background while the conversation goes on, and the model gets a message when it
+ends. A host can listen to what happens, and gets numbers and names but no text of a conversation.
 
 Code mode, for work that takes many calls. The model writes a program in JavaScript or TypeScript, and
 `codemode` runs it. The program calls the other tools, and the model gets only what it returns or logs.
@@ -127,7 +133,7 @@ call runs twice. Limits on steps, time and memory stop a program that never ends
 | `attnx-models` | Messages, the interface to a provider, and OpenAI's Responses API |
 | `attnx-telemetry` | The events that a host can listen to |
 | `attnx-agent` | Runs, tool calls, the messages that wait, and the interface for tools |
-| `attnx-tools` | The tools read, write, edit and bash, on the files and the shell that a host gives |
+| `attnx-tools` | The tools read, write, edit, bash and stop, on the files and the shell that a host gives |
 | `attnx-codemode` | The tool codemode, which runs programs that call the other tools |
 | `attnx-protocol` | The commands and messages of `attnx serve`, for any connection that carries lines |
 | `attnx` | Files, shell, HTTP, clock and MCP servers of a machine, and the program `attnx` |

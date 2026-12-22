@@ -1,9 +1,9 @@
 use std::rc::Rc;
 
 use attnx_kernel::{
-    Clock, ContinueProgress, ConversationId, Delivery, EntryId, EntryRecord, InputProgress,
-    NewSubmission, ROOT_CONVERSATION, Runner, Session, SessionError, Storage, SubmissionId,
-    SubmissionProgress, SubmissionRecord, TaskId, Tasks, Tx, Watch,
+    Clock, ContinueProgress, ConversationId, Delivery, EntryId, EntryRecord, NewSubmission,
+    ROOT_CONVERSATION, Runner, Session, SessionError, Storage, SubmissionId, SubmissionProgress,
+    SubmissionRecord, TaskId, Tasks, Tx, Watch,
 };
 use attnx_models::Part;
 use attnx_telemetry::Event;
@@ -180,22 +180,8 @@ impl Conversation {
             {
                 return Ok(earlier.id);
             }
-            let submission = NewSubmission {
-                conversation: self.id,
-                request_id: request_id.clone(),
-                notify: None,
-                progress: SubmissionProgress::Input(InputProgress::Queued),
-            };
-            let id = tx.create_submission(submission).await?;
-            let inbox = tx.doc(self.id, Inbox::default).await?;
-            inbox.items.push(Queued {
-                id,
-                request_id,
-                ask,
-            });
-            if !self.busy(tx).await? {
-                started = runs::start_next(tx, self.id).await?;
-            }
+            let (id, has_started) = runs::queue(tx, self.id, request_id, ask).await?;
+            started = has_started;
             Ok::<_, SessionError>(id)
         });
         let id = id.await?;
@@ -207,7 +193,7 @@ impl Conversation {
     /// turn it is join it.
     pub async fn go_on(&self) -> Result<SubmissionId, SessionError> {
         let id = self.session().commit(async |tx| {
-            if self.busy(tx).await? {
+            if runs::is_busy(tx, self.id).await? {
                 let busy = format!("conversation {} works already", self.id);
                 return Err(SessionError::Rejected(busy));
             }
@@ -246,12 +232,14 @@ impl Conversation {
     }
 
     /// Stops the run and everything below it, and returns the messages that waited, which no run
-    /// takes any more. The run has ended once `wait_until_idle` returns.
+    /// takes any more. The run has ended once `wait_until_idle` returns. What goes on in the
+    /// background does not stop.
     pub async fn abort(&self) -> Result<Vec<Queued>, SessionError> {
         self.session()
             .commit(async |tx| {
                 tx.abort_conversation(self.id, false);
-                self.withdraw_from(tx, "aborted", |_| true).await
+                let is_asked = |item: &Queued| !matches!(item.ask, Ask::Hear { .. });
+                self.withdraw_from(tx, "aborted", is_asked).await
             })
             .await
     }
@@ -302,11 +290,6 @@ impl Conversation {
 
     pub fn session(&self) -> &Session {
         &self.agent.session
-    }
-
-    async fn busy(&self, tx: &mut Tx<'_>) -> Result<bool, SessionError> {
-        let live = tx.existing_doc::<Live>(self.id).await?;
-        Ok(live.is_some_and(|live| live.run.is_some()))
     }
 
     async fn withdraw_from(

@@ -516,6 +516,170 @@ fn a_fork_before_a_result_does_not_claim_that_the_call_did_nothing() {
     assert_eq!(lab.seen()[3], unknown);
 }
 
+/// What the model hears of a call that ended in the background.
+fn heard(tool: &str, number: u64, how: &str) -> String {
+    format!(
+        "user This message comes from attnx, not from the user. {tool} has ended, which ran in the \
+         background as {number}. + {how}"
+    )
+}
+
+/// Has the model make a call that goes on in the background, and returns the call's number.
+fn go_on_later(lab: &Lab) -> u64 {
+    let id = lab.say("go");
+    assert_eq!(lab.answer(id), "model It runs.");
+    let live = lab.live();
+    assert_eq!((live.run, live.background.len()), (None, 1));
+    live.background[0].id.0
+}
+
+const RUNS: &str = "It runs.";
+
+#[test]
+fn a_call_goes_on_in_the_background_and_its_end_starts_a_run() {
+    for (text, how) in [("one", "later one"), ("worse", "it broke")] {
+        let turn = later("a", "echo", text, 5000);
+        let lab = Lab::new([turn, Turn::say(RUNS), Turn::say("It ended.")]);
+        let number = go_on_later(&lab);
+        lab.pass(4999);
+        assert_eq!(lab.transcript().len(), 5);
+        lab.pass(1);
+        let (result, heard) = (format!("tool#a {text}"), heard("echo", number, how));
+        let all = [&result, "model It runs.", &heard, "model It ended."];
+        assert_eq!(lab.transcript()[3..], all);
+        assert_eq!(lab.live(), Live::default());
+        assert_eq!(runs(&lab), ["started", "answered", "started", "answered"]);
+    }
+}
+
+#[test]
+fn the_end_of_a_call_in_the_background_joins_a_run_that_goes_on() {
+    let turns = [
+        later("a", "echo", "one", 1000),
+        Turn::say(RUNS),
+        nap("b", "two", 3000),
+        Turn::say("Both."),
+    ];
+    let lab = Lab::new(turns);
+    let number = go_on_later(&lab);
+    let id = lab.say("and now?");
+    lab.pass(1000);
+    assert_eq!(lab.live().background, []);
+    lab.pass(2000);
+    assert_eq!(lab.answer(id), "model Both.");
+    let heard = heard("echo", number, "later one");
+    assert_eq!(lab.transcript()[7..], ["tool#b two", &heard, "model Both."]);
+}
+
+#[test]
+fn a_call_in_the_background_that_a_crash_cut_off_ends_unless_it_can_repeat() {
+    let interrupted = "echo was interrupted, because the process that ran it ended. It may have \
+                       done a part of its work, or all of it, and it does not run again by itself.";
+    for (tool, takes, how) in [("echo", 0, interrupted), ("look", 5000, "later one")] {
+        let lab = Lab::new([later("a", tool, "one", 5000), Turn::say(RUNS)]);
+        let number = go_on_later(&lab);
+        lab.pass(4000);
+        let lab = lab.crash([Turn::say("I see.")]);
+        lab.pass(takes);
+        let heard = heard(tool, number, how);
+        assert_eq!(lab.transcript()[5..], [&heard, "model I see."]);
+    }
+}
+
+#[test]
+fn a_tool_can_stop_a_call_in_the_background() {
+    let stop = |id: &str, number: u64| {
+        let arguments = json!({"text": "stopped", "stops": number});
+        Turn::call(id, "echo", arguments)
+    };
+    let lab = Lab::new([later("a", "echo", "one", 5000), Turn::say(RUNS)]);
+    let number = go_on_later(&lab);
+    let turns = [stop("b", number), stop("c", number), Turn::say("Done.")];
+    lab.model.add(turns);
+    let id = lab.say("stop it");
+    assert_eq!(lab.answer(id), "model Done.");
+    let transcript = lab.transcript();
+    let results = [&transcript[7], &transcript[9]];
+    assert_eq!(results, ["tool#b stopped true", "tool#c stopped false"]);
+    assert_eq!(
+        lab.record.tools.borrow().last().unwrap(),
+        "later one stopped"
+    );
+    lab.pass(5000);
+    assert_eq!(lab.transcript(), transcript);
+    assert_eq!(lab.live(), Live::default());
+}
+
+#[test]
+fn an_abort_leaves_the_background_alone_and_starts_no_run_for_what_ended_before() {
+    let turns = [
+        later("a", "echo", "one", 1000).and_call(
+            "b",
+            "look",
+            json!({"text": "two", "goes_on": 3000}),
+        ),
+        Turn::say(RUNS),
+        nap("c", "three", 9000),
+        Turn::say("I see."),
+        Turn::say("Both ended."),
+    ];
+    let lab = Lab::new(turns);
+    lab.say("go");
+    let numbers: Vec<u64> = lab.live().background.iter().map(|call| call.id.0).collect();
+    lab.say("and now?");
+    lab.pass(1000);
+    let withdrawn = lab.machine.run(lab.chat().abort()).unwrap();
+    assert_eq!(withdrawn, []);
+    lab.machine.work();
+    let first = heard("echo", numbers[0], "later one");
+    assert_eq!(lab.transcript().last(), Some(&first));
+    let live = lab.live();
+    assert_eq!((live.run, live.background.len()), (None, 1));
+    let id = lab.say("well?");
+    assert_eq!(lab.answer(id), "model I see.");
+    assert!(lab.seen().contains(&first));
+    lab.pass(2000);
+    let second = heard("look", numbers[1], "later two");
+    assert_eq!(lab.seen().last(), Some(&second));
+}
+
+#[test]
+fn what_ended_in_the_background_while_a_run_failed_waits_for_the_next_message() {
+    let fails = |remedy| Turn::default().and_fail(CallError::new("no", remedy));
+    let lab = Lab::new([
+        later("a", "echo", "one", 1000),
+        Turn::say(RUNS),
+        fails(Remedy::Wait(5000)),
+        fails(Remedy::None),
+        Turn::say("I see both."),
+    ]);
+    let number = go_on_later(&lab);
+    lab.say("and now?");
+    lab.pass(5000);
+    let live = lab.live();
+    assert_eq!((live.run, live.background.len()), (None, 0));
+    let heard = heard("echo", number, "later one");
+    assert_eq!(lab.transcript().last(), Some(&heard));
+    let id = lab.say("well?");
+    assert_eq!(lab.answer(id), "model I see both.");
+    let seen = lab.seen();
+    assert_eq!(seen[seen.len() - 2..], [&heard, "user well?"]);
+}
+
+#[test]
+fn a_person_decides_once_on_a_call_that_goes_on_in_the_background() {
+    let lab = Lab::new([
+        later("a", "echo", "one", 1000),
+        Turn::say(RUNS),
+        Turn::say("I see."),
+    ]);
+    lab.configure(|settings| settings.free_tools = Some(Vec::new()));
+    lab.say("go");
+    decide(&lab, Decision::Allow);
+    lab.pass(1000);
+    assert_eq!(lab.transcript().last().unwrap(), "model I see.");
+}
+
 /// A lab where only `look` runs without a person's word. The model calls `nap` and `look`.
 fn careful(turns: impl IntoIterator<Item = Turn>) -> (Lab, SubmissionId) {
     let both = nap("a", "one", 100).and_call("b", "look", json!({"text": "two"}));

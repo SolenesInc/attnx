@@ -39,6 +39,7 @@ pub(crate) struct View {
     /// When the client got the output of a running tool.
     output_at: HashMap<String, u64>,
     status: Option<Message>,
+    background: Option<Message>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -63,6 +64,7 @@ impl View {
             calls: HashMap::new(),
             output_at: HashMap::new(),
             status: None,
+            background: None,
         };
         if let Some(after) = after {
             let entries = view.chat.entries(None).await?.into_iter();
@@ -166,6 +168,15 @@ impl View {
             self.status = Some(status.clone());
             lines.push(status);
         }
+        let background = live.background.iter();
+        let calls = background.map(|call| call_id(call.generation, &call.call));
+        let background = Message::Background {
+            calls: calls.collect(),
+        };
+        if self.background.as_ref() != Some(&background) {
+            self.background = Some(background.clone());
+            lines.push(background);
+        }
     }
 
     /// Takes a client back to the last attempt that is shown of the answer, or to none.
@@ -212,15 +223,23 @@ impl View {
                 .map_err(|error| SessionError::Rejected(unreadable(error)))?;
             match (message, &note) {
                 (Said::User(user), note) => {
-                    let request = match note {
-                        Some(Note::Input { request_id }) => request_id.clone(),
-                        _ => None,
-                    };
                     let (text, images) = parts(&user.content);
-                    let item = Item::User {
-                        request,
-                        text,
-                        images,
+                    let item = match note {
+                        Some(Note::Background { background, end }) => Item::Background {
+                            call: call_id(background.generation, &background.call),
+                            end: *end,
+                            text,
+                        },
+                        Some(Note::Input { request_id }) => Item::User {
+                            request: request_id.clone(),
+                            text,
+                            images,
+                        },
+                        _ => Item::User {
+                            request: None,
+                            text,
+                            images,
+                        },
                     };
                     let id = entry.id.to_string();
                     lines.push(Message::Item { id, item });

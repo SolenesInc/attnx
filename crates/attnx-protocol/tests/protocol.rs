@@ -36,7 +36,9 @@ struct Client {
     known: HashSet<String>,
     /// The calls whose end came since the client opened the conversation.
     ended: HashSet<String>,
-    /// All that is no item.
+    /// The calls that go on in the background.
+    background: Vec<String>,
+    /// All else that is no item.
     heard: Vec<Value>,
     /// The type of each message that is no event.
     types: Vec<String>,
@@ -97,6 +99,7 @@ impl Client {
                 self.positions.push(after);
             }
             Message::Event { .. } => {}
+            Message::Background { calls } => self.background = calls,
             other => {
                 let other = json!(other);
                 if self.heard.last() != Some(&other) {
@@ -153,6 +156,7 @@ fn maker(id: &str, item: &Item) -> Option<(String, usize)> {
 fn text_of(item: &mut Item) -> &mut String {
     match item {
         Item::User { text, .. }
+        | Item::Background { text, .. }
         | Item::Text { text }
         | Item::Thinking { text }
         | Item::Call { text, .. } => text,
@@ -164,6 +168,10 @@ fn line(item: &Item) -> String {
     match item {
         Item::User { request, text, .. } => {
             format!("{} asks {text}", request.as_deref().unwrap_or("nobody"))
+        }
+        Item::Background { call, end, .. } => {
+            let end = json!(end);
+            format!("model hears that {call} is {}", end.as_str().unwrap())
         }
         Item::Text { text } => format!("model says {text}"),
         Item::Thinking { text } => format!("model thinks {text}"),
@@ -345,12 +353,28 @@ impl Tool for Nap {
 
     fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
         async move {
-            let steps: Vec<u64> = call.arguments::<IndexSteps>()?.0;
+            let Steps { steps, goes_on } = call.arguments()?;
             for step in steps {
                 call.put_out(&format!("{step}\n"));
                 self.0.sleep_until(self.0.now() + step).await;
             }
-            Ok(ToolOutput::text("slept"))
+            Ok(ToolOutput {
+                goes_on: goes_on.map(|step| json!(step)),
+                ..ToolOutput::text("slept")
+            })
+        }
+        .boxed_local()
+    }
+
+    fn go_on<'a>(
+        &'a self,
+        _: &'a Call<'a>,
+        step: &'a Value,
+    ) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
+        async move {
+            let step = step.as_u64().unwrap();
+            self.0.sleep_until(self.0.now() + step).await;
+            Ok(ToolOutput::text("slept on"))
         }
         .boxed_local()
     }
@@ -397,20 +421,19 @@ fn each(id: &str, naps: &[&[u64]]) -> Turn {
     Turn::call(id, "each", json!({"naps": naps}))
 }
 
-struct IndexSteps(Vec<u64>);
-
-impl<'de> serde::Deserialize<'de> for IndexSteps {
-    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
-        #[derive(serde::Deserialize)]
-        struct Arguments {
-            steps: Vec<u64>,
-        }
-        Arguments::deserialize(from).map(|arguments| IndexSteps(arguments.steps))
-    }
+#[derive(serde::Deserialize)]
+struct Steps {
+    steps: Vec<u64>,
+    /// How long the nap goes on in the background.
+    goes_on: Option<u64>,
 }
 
 fn nap(id: &str, steps: &[u64]) -> Turn {
     Turn::call(id, "nap", json!({"steps": steps}))
+}
+
+fn nap_on(id: &str, step: u64) -> Turn {
+    Turn::call(id, "nap", json!({"steps": [], "goes_on": step}))
 }
 
 /// More than a summary leaves as it is, and less than half of what is too much for the model.
@@ -844,6 +867,37 @@ fn a_client_can_have_a_conversation_compacted() {
     lab.done();
 }
 
+#[test]
+fn a_client_sees_what_goes_on_in_the_background() {
+    let turns = [
+        nap_on("a", 5000),
+        Turn::say("It naps."),
+        Turn::say("It is up."),
+    ];
+    let lab = Lab::new(turns);
+    let background = |lab: &Lab| lab.client.borrow().background.join(" ");
+    lab.ask("r1", "go");
+    let call = {
+        let client = lab.client.borrow();
+        let is_call = |(_, item): &&(String, Item)| matches!(item, Item::Call { .. });
+        client.items.iter().find(is_call).unwrap().0.clone()
+    };
+    assert_eq!(background(&lab), call);
+    lab.pass(5000);
+    assert_eq!(background(&lab), "");
+    let end = [
+        "r1 asks go",
+        "nap done slept",
+        "model says It naps.",
+        "answered after 1",
+        &format!("model hears that {call} is done"),
+        "model says It is up.",
+        "answered after 0",
+    ];
+    assert_eq!(lab.shown(), end);
+    lab.done();
+}
+
 /// Whatever happens, a client that comes back after each crash sees what a new client sees.
 #[test]
 fn a_client_never_differs_from_a_new_one() {
@@ -859,7 +913,7 @@ fn a_client_never_differs_from_a_new_one() {
         let script = |pick: &mut dyn FnMut(u64) -> u64| {
             let turns = (0..12).map(|turn| {
                 let id = format!("call{}", pick(2));
-                match pick(11) {
+                match pick(12) {
                     0 => Turn::think("No.").and_say("One.").and_hang(),
                     1 => Turn::think("Hm.")
                         .and_say("Two")
@@ -874,6 +928,7 @@ fn a_client_never_differs_from_a_new_one() {
                     5 => Turn::say("Four").and_fail(CallError::lasting("no")),
                     6 => each(&id, &[&[800], &[], &[50, 2500]]),
                     7 | 8 => long(),
+                    9 => nap_on(&id, 1500),
                     _ => Turn::think("So.").and_say(&format!("Five, {turn}.")),
                 }
             });
@@ -928,6 +983,11 @@ fn a_client_never_differs_from_a_new_one() {
         }
         lab.machine.release_disk();
         lab.send(json!({"type": "stop"}));
+        // What a kill cuts off would show as cut off.
+        while !lab.client.borrow().background.is_empty() {
+            lab.pass(1500);
+            lab.send(json!({"type": "stop"}));
+        }
         lab.done();
     }
 }

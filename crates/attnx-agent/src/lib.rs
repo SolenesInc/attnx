@@ -13,9 +13,9 @@ mod tool;
 pub use agent::{Agent, Compact, Conversation, Input};
 pub use calls::{Calls, Heard};
 pub use documents::{
-    Ask, Attempt, CompactionEnd, CompactionReason, CompactionReport, Decision, Inbox, Live,
-    LiveCompaction, LiveRun, Mode, ModelRef, Note, Queued, Retry, RunFailure, RunReport, Settings,
-    Slot, SlotStatus, Totals,
+    Ask, Attempt, BackgroundCall, CompactionEnd, CompactionReason, CompactionReport, Decision,
+    Inbox, Live, LiveCompaction, LiveRun, Mode, ModelRef, Note, Queued, Retry, RunFailure,
+    RunReport, Settings, Slot, SlotStatus, Totals,
 };
 pub use host::{Host, Offer, Section, SectionText};
 pub use tail::{MAX_BYTES, MAX_LINES, Tail};

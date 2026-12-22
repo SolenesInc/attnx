@@ -37,11 +37,16 @@ pub enum FileError {
 
 /// Runs commands with bash.
 pub trait Shell {
+    /// All that the command puts out also goes to the file `output`, when there is one.
     fn start<'a>(
         &'a self,
         cwd: Option<&'a str>,
         command: &'a str,
+        output: Option<&'a str>,
     ) -> LocalBoxFuture<'a, Result<Box<dyn Process>, String>>;
+
+    /// Makes an empty file for the output of a command, and returns its path.
+    fn output_file(&self) -> LocalBoxFuture<'_, Result<String, String>>;
 }
 
 /// A command that runs. It stops, with all that it started, when this is dropped before its end, and

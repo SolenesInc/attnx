@@ -1,8 +1,8 @@
 //! How runs begin and end, as parts of the commits that make it so.
 
 use attnx_kernel::{
-    ConversationId, EntryId, NewEntry, SessionError, Settlement, SubmissionId, TaskId, TaskOwner,
-    Tx, Unanswered,
+    ConversationId, EntryId, InputProgress, NewEntry, NewSubmission, SessionError, Settlement,
+    SubmissionId, SubmissionProgress, TaskId, TaskOwner, Tx, Unanswered,
 };
 use attnx_models::{AssistantMessage, Message, StopReason, Usage, UserMessage};
 use attnx_telemetry::RunEnd;
@@ -22,19 +22,61 @@ pub(crate) enum Outcome {
     Failed(RunEnd, Option<String>),
 }
 
-/// Moves the messages that steer into the conversation.
+pub(crate) async fn is_busy(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+) -> Result<bool, SessionError> {
+    let live = tx.existing_doc::<Live>(conversation).await?;
+    Ok(live.is_some_and(|live| live.run.is_some()))
+}
+
+/// Puts something behind all that waits, and starts a run when none goes on. Returns whether it did.
+pub(crate) async fn queue(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+    request_id: Option<String>,
+    ask: Ask,
+) -> Result<(SubmissionId, bool), SessionError> {
+    let submission = NewSubmission {
+        conversation,
+        request_id: request_id.clone(),
+        notify: None,
+        progress: SubmissionProgress::Input(InputProgress::Queued),
+    };
+    let id = tx.create_submission(submission).await?;
+    let inbox = tx.doc(conversation, Inbox::default).await?;
+    inbox.items.push(Queued {
+        id,
+        request_id,
+        ask,
+    });
+    let started = !is_busy(tx, conversation).await? && start_next(tx, conversation).await?;
+    Ok((id, started))
+}
+
+/// Moves what joins a run at once into the conversation.
 pub(crate) async fn place_steers(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
 ) -> Result<Vec<SubmissionId>, SessionError> {
-    let inbox = tx.doc(conversation, Inbox::default).await?;
-    let steers = |item: &mut Queued| {
-        let mode = Mode::Steer;
-        matches!(item.ask, Ask::Answer { mode: known, .. } if known == mode)
+    let steers = |ask: &Ask| match ask {
+        Ask::Answer { mode, .. } => *mode == Mode::Steer,
+        Ask::Hear { .. } => true,
+        Ask::Compact { .. } => false,
     };
-    let steers: Vec<Queued> = inbox.items.extract_if(.., steers).collect();
+    place_all(tx, conversation, steers).await
+}
+
+async fn place_all(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+    which: impl Fn(&Ask) -> bool,
+) -> Result<Vec<SubmissionId>, SessionError> {
+    let inbox = tx.doc(conversation, Inbox::default).await?;
+    let items = inbox.items.extract_if(.., |item| which(&item.ask));
+    let items: Vec<Queued> = items.collect();
     let mut inputs = Vec::new();
-    for item in steers {
+    for item in items {
         inputs.push(place(tx, conversation, item).await?);
     }
     Ok(inputs)
@@ -68,17 +110,27 @@ async fn place(
         ask,
     } = item;
     let timestamp = tx.now();
-    let (kind, message) = match ask {
-        Ask::Answer { content, .. } => {
-            let message = Message::User(UserMessage { content, timestamp });
-            ("user", Some(vec![json!(message)]))
+    let said = |content| {
+        let message = Message::User(UserMessage { content, timestamp });
+        Some(vec![json!(message)])
+    };
+    let input = Note::Input { request_id };
+    let (kind, message, note) = match ask {
+        Ask::Answer { content, .. } => ("user", said(content), input),
+        Ask::Hear {
+            background,
+            end,
+            content,
+        } => {
+            let note = Note::Background { background, end };
+            ("background", said(content), note)
         }
-        Ask::Compact { .. } => ("compact", None),
+        Ask::Compact { .. } => ("compact", None, input),
     };
     let entry = NewEntry {
         kind: kind.into(),
         model: message,
-        data: Some(Note::Input { request_id }.json()),
+        data: Some(note.json()),
         ..NewEntry::default()
     };
     let entry = tx.append_entry(conversation, entry).await?;
@@ -112,12 +164,20 @@ async fn begin(
         usage: Usage::default(),
         context: Usage::default(),
     };
-    let live = Live {
-        run: Some(run),
+    let live = tx.doc(conversation, Live::default).await?;
+    clear(live);
+    live.run = Some(run);
+    Ok(())
+}
+
+/// Takes away all that belongs to a run.
+fn clear(live: &mut Live) -> Option<LiveRun> {
+    let background = std::mem::take(&mut live.background);
+    let before = Live {
+        background,
         ..Live::default()
     };
-    *tx.doc(conversation, Live::default).await? = live;
-    Ok(())
+    std::mem::replace(live, before).run
 }
 
 /// Starts a run for what is next in turn. Returns whether anything was.
@@ -170,7 +230,7 @@ pub(crate) async fn end(
 ) -> Result<Option<RunReport>, SessionError> {
     let now = tx.now();
     let live = tx.doc(conversation, Live::default).await?;
-    let Some(run) = std::mem::take(live).run else {
+    let Some(run) = clear(live) else {
         return Ok(None);
     };
     let (end, detail, settlement) = match outcome {
@@ -206,6 +266,18 @@ pub(crate) async fn end(
         ..NewEntry::default()
     };
     tx.append_entry(conversation, entry).await?;
+    let can_go_on = matches!(
+        end,
+        RunEnd::Answered | RunEnd::Compacted | RunEnd::NothingToCompact
+    );
+    if !can_go_on {
+        // Someone wants quiet, or the model does not answer. So these start no run, and the model
+        // hears of them with the next message.
+        for input in place_all(tx, conversation, |ask| matches!(ask, Ask::Hear { .. })).await? {
+            tx.settle_submission(input, unanswered(&name(end), None))
+                .await?;
+        }
+    }
     Ok(Some(report))
 }
 

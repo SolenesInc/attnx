@@ -27,7 +27,7 @@ Nothing in attnx needs these yet:
 | `reset`, handoff, and edits of the context | A host wants to change what the model sees other than by a summary |
 | Compaction in the background, its hook, and settings for when it starts and how much it keeps | Someone minds the wait for a summary, or a model needs other numbers |
 | Writes, which are entries that wait for the end of a run, and entries that only people see | A host has something to add that is not a message |
-| Tools that end later than their call, and rounds that run one call after the other | A host has such a tool |
+| Rounds that run one call after the other | A host has a tool that needs it |
 | In code mode: a tool search, namespaces, results with a structure, images and long output in files, a store between programs, and model calls from a program | A model needs one of them for a task that it does today |
 | `maxTurns` | A host wants to limit a run by its number of model calls |
 | A cost for each model call | A host needs it here. The events and the totals hold the tokens |
@@ -83,6 +83,8 @@ The agent:
 | An answer with two calls that share an ID | Its specification has no rule | Counts as a call that failed, and the model is asked again. A person who allows one of them could not tell which |
 | How a program hears how a run ended | Hooks, `afterRun` and `onRunEnd` | An entry at the end of each run, so a program that was away reads it later. The model does not see it |
 | Which tools run again after a crash | Those that say `replay: "safe"`. None of its own tools does | Those whose `can_repeat` says so, which is only `read` |
+| Work that goes on after the result of its call | The tool creates a task in the background, which sends what it finds as a message that follows up | The tool says so in its result, and the agent calls its `go_on` in the background. What that finds joins a run as a message that steers does, or starts one |
+| What came from the background when a person stops the run, or when the run fails | Goes with the messages that wait, unless its sender said to keep it. After a failure it waits | Joins the conversation and starts no run, so the model hears of it with the next message |
 | A command that runs when its process is killed | Its specification has no rule | Stops at once, because a watcher beside it hears that attnx is gone |
 | What stops with a command | Its process group | Also what the group started in groups of its own, as `timeout` does |
 | A program that a command leaves running | Its output belongs to the command until it is silent for 100 ms | It has 100 ms in all. If it still holds the output then, the model hears that this output is lost |
