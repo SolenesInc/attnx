@@ -11,6 +11,7 @@ use attnx_kernel::{
     SubmissionStatus, Tx, Unanswered,
 };
 use futures::channel::oneshot;
+use futures::future::join_all;
 use host::Host;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -148,6 +149,17 @@ fn commits_that_gather_while_the_disk_is_busy_are_stored_together() {
     });
     assert!(seqs.collect::<Vec<_>>().is_sorted_by(|a, b| a < b));
     assert_eq!(host.syncs(), before + 2);
+}
+
+#[test]
+fn commits_that_come_at_the_same_time_share_one_sync() {
+    let host = Host::new();
+    let session = host.open();
+    let before = host.syncs();
+    let commits = ["a", "b", "c"].map(|text| say(session.clone(), text));
+    let ids = host.run(join_all(commits));
+    assert!(ids.iter().all(Result::is_ok));
+    assert_eq!(host.syncs(), before + 1);
 }
 
 #[test]

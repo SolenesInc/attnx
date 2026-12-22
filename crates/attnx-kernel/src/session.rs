@@ -106,6 +106,8 @@ struct Writer {
     stored: u64,
     flight: Option<Flight>,
     pending: Vec<Batch>,
+    /// Someone let others join the next call, and left before it began.
+    is_late: bool,
     hear: Option<Rc<dyn Fn(StorageCall)>>,
     /// No new commit can join. Those that asked before still run.
     closing: bool,
@@ -645,8 +647,31 @@ impl Inner {
         Ok(())
     }
 
+    /// Lets everyone who can go on now do so before the next call begins, so that their commits share
+    /// it. Storage that blocks lets nobody come while it works.
+    async fn let_others_join(&self, commit: u64) {
+        let is_next =
+            |writer: &Writer| commit > writer.stored && writer.flight.is_none() && !writer.is_late;
+        if !is_next(&self.writer.borrow()) {
+            return;
+        }
+        let leaves = Leaves(&self.writer);
+        let mut is_back = false;
+        poll_fn(|context| {
+            if is_back {
+                return Poll::Ready(());
+            }
+            is_back = true;
+            context.waker().wake_by_ref();
+            Poll::Pending
+        })
+        .await;
+        std::mem::forget(leaves);
+    }
+
     pub async fn stored(&self, commit: u64) -> Result<(), SessionError> {
         loop {
+            self.let_others_join(commit).await;
             let flight = {
                 let mut writer = self.writer.borrow_mut();
                 if commit <= writer.stored {
@@ -666,6 +691,15 @@ impl Inner {
     }
 }
 
+/// Makes up for a caller that leaves while it lets others go first.
+struct Leaves<'a>(&'a RefCell<Writer>);
+
+impl Drop for Leaves<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().is_late = true;
+    }
+}
+
 impl Writer {
     fn last_in_flight(&self) -> u64 {
         let flying = self
@@ -676,6 +710,7 @@ impl Writer {
     }
 
     fn fly(&mut self, storage: &Rc<dyn Storage>, clock: &Rc<dyn Clock>) -> Flight {
+        self.is_late = false;
         let (pending, hear) = (&mut self.pending, &self.hear);
         let flight = self.flight.get_or_insert_with(|| {
             let batches = Rc::new(std::mem::take(pending));

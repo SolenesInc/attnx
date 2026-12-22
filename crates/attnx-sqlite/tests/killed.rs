@@ -88,10 +88,12 @@ async fn stored(folder: &Path) -> Vec<Value> {
 fn write_until_killed(folder: &Path, step: usize) {
     let file = File::open(folder.join("session.db")).unwrap();
     let left = Rc::new(Cell::new(usize::MAX));
+    let syncs = Rc::new(Cell::new(false));
     let all_came = Rc::new(Cell::new(true));
     let mortal = Mortal {
         file,
         left: left.clone(),
+        syncs: syncs.clone(),
         all_came: all_came.clone(),
     };
     let storage = SqliteStorage::open(mortal).unwrap();
@@ -99,8 +101,12 @@ fn write_until_killed(folder: &Path, step: usize) {
     block_on(async {
         let session = Session::open(storage, NoClock).await.unwrap();
         left.set(step);
+        syncs.set(false);
         all_came.set(false);
         let callers = (0..CALLERS).map(async |caller| {
+            if caller > 0 {
+                until(&syncs).await;
+            }
             let commit = session.commit(async |tx| {
                 for half in ["a", "b"] {
                     let entry = NewEntry {
@@ -115,14 +121,30 @@ fn write_until_killed(folder: &Path, step: usize) {
             commit.await.unwrap();
             writeln!(&told, "{caller}").unwrap();
         });
-        join(join_all(callers), async { all_came.set(true) }).await;
+        let come = async {
+            until(&syncs).await;
+            all_came.set(true);
+        };
+        join(join_all(callers), come).await;
     });
+}
+
+async fn until(it_is: &Cell<bool>) {
+    poll_fn(|context| {
+        if it_is.get() {
+            return Poll::Ready(());
+        }
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 /// A file whose process is killed after a number of steps. A sync ends once every caller has come.
 struct Mortal {
     file: File,
     left: Rc<Cell<usize>>,
+    syncs: Rc<Cell<bool>>,
     all_came: Rc<Cell<bool>>,
 }
 
@@ -157,14 +179,8 @@ impl Sql for Mortal {
 
     fn sync(&self) -> LocalBoxFuture<'_, Result<(), String>> {
         self.step();
-        poll_fn(|context| {
-            if self.all_came.get() {
-                return Poll::Ready(Ok(()));
-            }
-            context.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .boxed_local()
+        self.syncs.set(true);
+        until(&self.all_came).map(Ok).boxed_local()
     }
 }
 
