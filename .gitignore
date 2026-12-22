@@ -1,0 +1,3 @@
+/target
+/tests/durable-object/build
+node_modules
