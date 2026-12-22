@@ -29,9 +29,9 @@ const LASTING: [&str; 6] = [
 /// As https://developers.openai.com/api/docs/models has them on 2026-12-22. OpenAI's list of models
 /// for programs has only their IDs.
 const MODELS: [(&str, &str, &[&str]); 4] = [
+    ("gpt-6.1-terra", "GPT-6.1 Terra", &CAN_SKIP_THINKING),
     ("gpt-6.3-astra", "GPT-6.3 Astra", &ALWAYS_THINKS),
     ("gpt-6.2-sol", "GPT-6.2 Sol", &ALWAYS_THINKS),
-    ("gpt-6.1-terra", "GPT-6.1 Terra", &CAN_SKIP_THINKING),
     ("gpt-6-luna", "GPT-6 Luna", &CAN_SKIP_THINKING),
 ];
 const ALWAYS_THINKS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];

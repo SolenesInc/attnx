@@ -57,12 +57,14 @@ pub enum Command {
 pub struct Setup {
     /// Where the tools work.
     pub cwd: Option<String>,
+    /// None takes the first one of the models in `Message::Opened`.
     pub model: Option<ModelRef>,
     /// How hard the model thinks, in the words of its provider.
     pub effort: Option<String>,
     /// What the client tells the model.
     pub instructions: Option<String>,
     /// The tools that run without a decision. A call of any other one waits for `Command::Decide`.
+    /// `*` stands for every tool.
     #[serde(default)]
     pub free_tools: Vec<String>,
 }
@@ -78,6 +80,9 @@ pub enum Message {
     /// The agent lacks something, because an MCP server does not work as it should. These come before
     /// `Opened`.
     Problem { server: String, why: String },
+    /// The session does not hold the position after which the client opens it, so it is not the one
+    /// that the client knows. `Refused` follows, and attnx ends.
+    Lost { after: EntryId },
     /// The answer to `Command::Open`.
     Opened { protocol: u32, models: Vec<Offer> },
     /// An item as it is now, new or changed.
@@ -85,7 +90,7 @@ pub enum Message {
     /// The text of an item goes on. A client whose text is longer than `at` replaces the rest.
     Text {
         id: String,
-        /// The length in UTF-8 bytes of the text before.
+        /// The length in UTF-8 bytes of the text before when it goes on, and 0 when it starts again.
         at: usize,
         text: String,
     },

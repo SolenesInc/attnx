@@ -559,6 +559,15 @@ fn a_client_that_names_no_free_tools_decides_on_each_call() {
 }
 
 #[test]
+fn a_client_can_let_every_tool_run() {
+    let lab = Lab::new([nap("a", &[]), Turn::say("I slept.")]);
+    lab.send(json!({"type": "configure", "setup": {"freeTools": ["*"]}}));
+    lab.ask("r1", "go");
+    assert_eq!(lab.shown()[1..3], ["nap done slept", "model says I slept."]);
+    lab.done();
+}
+
+#[test]
 fn a_client_hears_why_a_command_has_no_effect() {
     let lab = Lab::new([Turn::say("Hello.")]);
     lab.heard();
@@ -587,11 +596,14 @@ fn a_client_hears_why_a_command_has_no_effect() {
 fn a_session_that_was_lost_is_not_taken_for_the_old_one() {
     let lab = Lab::new([Turn::say("Hello.")]);
     lab.ask("r1", "hi");
+    lab.heard();
     let after = lab.client.borrow().after.unwrap();
     let lab = Lab::open(Machine::new(), lab.client, []);
     let why = format!("the session does not hold position {after}");
     let refused = json!({"type": "refused", "why": why});
-    assert_eq!(lab.heard().last(), Some(&refused));
+    let mut heard = lab.heard();
+    heard.dedup();
+    assert_eq!(heard, [json!({"type": "lost", "after": after}), refused]);
 }
 
 /// Whatever happens, a client that comes back after each crash sees what a new client sees.

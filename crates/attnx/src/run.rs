@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use attnx::SystemClock;
-use attnx_agent::{Agent, Conversation, Host, Input, Live, ModelRef};
+use attnx_agent::{Agent, Conversation, Host, Input, Live};
 use attnx_kernel::Clock;
-use attnx_models::{Message, OpenAi};
+use attnx_models::Message;
 use tokio::signal::ctrl_c;
 
 use crate::Run;
@@ -46,10 +46,8 @@ async fn talk(options: Run, host: Host) -> Result<ExitCode, Box<dyn Error>> {
     chat.configure(|settings| {
         settings.cwd.get_or_insert(folder);
         settings.effort = options.effort.or(settings.effort.take());
-        settings.model = options.model.or(settings.model.take()).or(Some(ModelRef {
-            provider: OpenAi::NAME.into(),
-            model: "gpt-6.1-terra".into(),
-        }));
+        let model = options.model.or(settings.model.take());
+        settings.model = model.or_else(|| agent.first_model());
     })
     .await?;
     eprintln!("Session: {}", path.display());

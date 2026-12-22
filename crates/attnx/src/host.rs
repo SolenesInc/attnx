@@ -2,7 +2,7 @@ use std::error::Error;
 use std::rc::Rc;
 
 use attnx::{Bash, Client, LocalFiles, McpProblem, McpServers, coding_sections};
-use attnx_agent::Host;
+use attnx_agent::{Host, Offer};
 use attnx_models::OpenAi;
 use attnx_tools::{bash, file_tools};
 
@@ -18,6 +18,15 @@ const SECRETS: [&str; 2] = [KEY, MCP_SERVERS];
 /// What an agent on this machine works with. The keys come from the environment.
 pub fn host() -> Result<Host, Box<dyn Error>> {
     let key = std::env::var(KEY).map_err(|_| format!("{KEY} must hold a key of the OpenAI API"))?;
+    host_with(key)
+}
+
+/// The models to choose from, which no key is needed to know.
+pub fn models() -> Result<Vec<Offer>, Box<dyn Error>> {
+    Ok(host_with(String::new())?.models())
+}
+
+fn host_with(key: String) -> Result<Host, Box<dyn Error>> {
     let mut openai = OpenAi::new(Rc::new(Client::new()?), key);
     if let Ok(url) = std::env::var(BASE_URL) {
         openai = openai.at(url);

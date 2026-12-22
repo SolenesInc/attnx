@@ -47,8 +47,7 @@ struct Attempt {
 type Lines = Vec<Message>;
 
 impl View {
-    /// Shows what came after `after`, and then what happens. Rejected when the conversation has no such
-    /// position, as when its file was lost and is new.
+    /// Shows what came after `after`, and then what happens.
     pub async fn open(chat: Conversation, after: Option<EntryId>) -> Result<Self, SessionError> {
         let mut view = View {
             watch: chat.watch(),
@@ -68,12 +67,13 @@ impl View {
             for entry in entries.take_while(|entry| entry.id <= after) {
                 view.entry(entry, &mut Lines::new())?;
             }
-            if view.after != Some(after) {
-                let lost = format!("the session does not hold position {after}");
-                return Err(SessionError::Rejected(lost));
-            }
         }
         Ok(view)
+    }
+
+    /// False when the conversation has no such entry, as when its file was lost and is new.
+    pub fn is_after(&self, entry: EntryId) -> bool {
+        self.after == Some(entry)
     }
 
     /// Waits until there is something new. Dropping a call before it answers loses nothing.

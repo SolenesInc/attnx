@@ -53,8 +53,8 @@ fn main() -> ExitCode {
             serve::serve(&session).await?;
             Ok(ExitCode::SUCCESS)
         }),
-        Command::Models => host::host().map(|host| {
-            println!("{}", serde_json::json!(host.models()));
+        Command::Models => host::models().map(|models| {
+            println!("{}", serde_json::json!(models));
             ExitCode::SUCCESS
         }),
     };

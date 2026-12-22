@@ -74,7 +74,9 @@ and gets, among others:
 
 The program shows the items as a list. A tool that is not in `freeTools` waits for `decide`. After a
 crash, the program starts attnx again, opens the session after the last position that it stored, and
-sends again each message that it is not sure of, because one `request` counts once.
+sends again each message that it is not sure of, because one `request` counts once. When the session
+does not hold that position, attnx says `lost` and ends, and the program starts it again and opens the
+session from its beginning.
 [wire.rs](crates/attnx-protocol/src/wire.rs) has every command and message.
 
 ## What works today

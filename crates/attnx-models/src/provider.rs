@@ -12,7 +12,8 @@ pub trait Provider {
     /// Names the provider in stored messages, so it can never change.
     fn name(&self) -> &str;
 
-    /// The models that a person can choose from. A request can name another one.
+    /// The models that a person can choose from, first the one to start with. A request can name
+    /// another one.
     fn models(&self) -> Vec<Model>;
 
     /// Writes the model's answer into `answer` while it streams in, and returns once it is whole.

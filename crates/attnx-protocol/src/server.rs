@@ -8,6 +8,8 @@ use futures::{Stream, StreamExt};
 use crate::view::{View, asking};
 use crate::wire::{Command, Message, Setup, VERSION};
 
+const EVERY_TOOL: &str = "*";
+
 /// Works for one client until its lines end. The tasks that then still run stop, and go on when the
 /// session is opened again.
 pub async fn serve(
@@ -21,7 +23,7 @@ pub async fn serve(
         return Ok(());
     };
     let refuse = |why: String| send(Message::Refused { why });
-    let mut view = match open(&chat, &line).await {
+    let mut view = match open(agent, &chat, &line, &send).await {
         Ok(view) => view,
         Err(error) => {
             if let SessionError::Rejected(why) = &error {
@@ -39,7 +41,7 @@ pub async fn serve(
             let news = match select(lines.next(), pin!(view.next())).await {
                 Either::Left((None, _)) => return Ok(()),
                 Either::Left((Some(line), _)) => match read(&line) {
-                    Ok(command) => obey(&chat, command).await,
+                    Ok(command) => obey(agent, &chat, command).await,
                     Err(error) => Err(error),
                 },
                 Either::Right((news, _)) => news,
@@ -57,7 +59,12 @@ pub async fn serve(
     }
 }
 
-async fn open(chat: &Conversation, line: &str) -> Result<View, SessionError> {
+async fn open(
+    agent: &Agent,
+    chat: &Conversation,
+    line: &str,
+    send: impl Fn(Message),
+) -> Result<View, SessionError> {
     let Command::Open {
         protocol,
         after,
@@ -70,7 +77,13 @@ async fn open(chat: &Conversation, line: &str) -> Result<View, SessionError> {
         return rejected(format!("attnx speaks protocol {VERSION}, not {protocol}"));
     }
     let view = View::open(chat.clone(), after).await?;
-    configure(chat, setup).await?;
+    if let Some(after) = after
+        && !view.is_after(after)
+    {
+        send(Message::Lost { after });
+        return rejected(format!("the session does not hold position {after}"));
+    }
+    configure(agent, chat, setup).await?;
     Ok(view)
 }
 
@@ -78,11 +91,15 @@ fn read(line: &str) -> Result<Command, SessionError> {
     serde_json::from_str(line).or_else(|error| rejected(format!("this is no command: {error}")))
 }
 
-async fn obey(chat: &Conversation, command: Command) -> Result<Vec<Message>, SessionError> {
+async fn obey(
+    agent: &Agent,
+    chat: &Conversation,
+    command: Command,
+) -> Result<Vec<Message>, SessionError> {
     match command {
         Command::Open { .. } => rejected("the conversation is open already"),
         Command::Configure { setup } => {
-            configure(chat, setup).await?;
+            configure(agent, chat, setup).await?;
             Ok(Vec::new())
         }
         Command::Submit {
@@ -135,7 +152,7 @@ fn rejected<T>(why: impl Into<String>) -> Result<T, SessionError> {
     Err(SessionError::Rejected(why.into()))
 }
 
-async fn configure(chat: &Conversation, setup: Setup) -> Result<(), SessionError> {
+async fn configure(agent: &Agent, chat: &Conversation, setup: Setup) -> Result<(), SessionError> {
     chat.configure(|settings: &mut Settings| {
         let Setup {
             cwd,
@@ -145,10 +162,11 @@ async fn configure(chat: &Conversation, setup: Setup) -> Result<(), SessionError
             free_tools,
         } = setup;
         settings.cwd = cwd;
-        settings.model = model;
+        settings.model = model.or_else(|| agent.first_model());
         settings.effort = effort;
         settings.instructions = instructions;
-        settings.free_tools = Some(free_tools);
+        let is_every = free_tools.iter().any(|tool| tool == EVERY_TOOL);
+        settings.free_tools = (!is_every).then_some(free_tools);
     })
     .await
 }

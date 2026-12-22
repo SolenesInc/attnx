@@ -107,9 +107,22 @@ fn attnx_ends_when_nobody_can_read_it() {
 }
 
 #[test]
+fn a_client_that_names_no_model_gets_the_first_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let service = Service::new([whole([said("Hello.")])]);
+    let mut client = Client::start(&folder, &service, &Value::Null);
+    let opened = client.until(|message| message["type"] == "opened").pop();
+    let models = opened.unwrap()["models"].take();
+    assert!(models.as_array().unwrap().len() > 1);
+    client.send(json!({"type": "configure", "setup": {"cwd": folder.path()}}));
+    client.ask("r1", "hi");
+    assert_eq!(service.requests.recv().unwrap()["model"], models[0]["id"]);
+}
+
+#[test]
 fn a_program_can_offer_the_models() {
     let mut attnx = Command::new(env!("CARGO_BIN_EXE_attnx"));
-    attnx.arg("models").env("OPENAI_API_KEY", "secret key");
+    attnx.arg("models").env_remove("OPENAI_API_KEY");
     let models: Vec<Value> = serde_json::from_slice(&attnx.output().unwrap().stdout).unwrap();
     let luna = models.iter().find(|model| model["id"] == "gpt-6-luna");
     let expected = json!({

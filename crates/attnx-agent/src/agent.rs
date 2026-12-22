@@ -9,7 +9,7 @@ use attnx_models::Part;
 use attnx_telemetry::Event;
 
 use crate::context;
-use crate::documents::{Decision, Inbox, Live, Mode, Queued, Settings, Totals};
+use crate::documents::{Decision, Inbox, Live, Mode, ModelRef, Queued, Settings, Totals};
 use crate::generation::Generation;
 use crate::host::{Host, Offer};
 use crate::runs::{self, Boundary};
@@ -91,6 +91,13 @@ impl Agent {
     /// The models that a person can choose from.
     pub fn models(&self) -> Vec<Offer> {
         self.host.models()
+    }
+
+    /// The model to start with when nobody has chosen one.
+    pub fn first_model(&self) -> Option<ModelRef> {
+        let Offer { provider, model } = self.models().into_iter().next()?;
+        let model = model.id;
+        Some(ModelRef { provider, model })
     }
 
     /// The conversation that every session has.
