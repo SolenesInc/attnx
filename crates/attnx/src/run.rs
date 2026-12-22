@@ -3,20 +3,36 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use attnx::SystemClock;
-use attnx_agent::{Agent, Conversation, Input, Live, ModelRef};
+use attnx_agent::{Agent, Conversation, Host, Input, Live, ModelRef};
 use attnx_kernel::Clock;
 use attnx_models::{Message, OpenAi};
 use tokio::signal::ctrl_c;
 
 use crate::Run;
-use crate::host::host;
+use crate::host::{host, with_mcp_servers};
 use crate::printer::Printer;
 
 /// What shells give a program that Ctrl-C ended.
 const STOPPED: u8 = 130;
 
 pub async fn run(options: Run) -> Result<ExitCode, Box<dyn Error>> {
-    let host = host()?;
+    let (host, servers, problems) = tokio::select! {
+        biased;
+        pressed = ctrl_c() => {
+            pressed?;
+            return Ok(ExitCode::from(STOPPED));
+        }
+        started = with_mcp_servers(host()?) => started?,
+    };
+    for problem in problems {
+        eprintln!("The MCP server {}: {}", problem.server, problem.why);
+    }
+    let done = talk(options, host).await;
+    servers.stop().await;
+    done
+}
+
+async fn talk(options: Run, host: Host) -> Result<ExitCode, Box<dyn Error>> {
     let is_new = options.session.is_none();
     let path = options.session.map_or_else(new_session, Ok)?;
     if !is_new && options.prompt.is_none() && !path.exists() {

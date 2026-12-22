@@ -9,6 +9,14 @@ license = "MIT"
 repository = "https://github.com/SolenesInc/attnx"
 publish = false
 
+# For a program that carries attnx with it, as attn does. attnx has 17.7 MB so, and 31.1 MB with the
+# release profile. It takes a minute longer.
+[profile.dist]
+inherits = "release"
+codegen-units = 1
+lto = "fat"
+strip = "symbols"
+
 [workspace.dependencies]
 attnx-agent = { path = "crates/attnx-agent" }
 attnx-kernel = { path = "crates/attnx-kernel" }

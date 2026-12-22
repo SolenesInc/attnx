@@ -38,6 +38,7 @@ impl Place {
             .current_dir(self.0.path())
             .env("OPENAI_API_KEY", "secret key")
             .env("OPENAI_BASE_URL", &service.url)
+            .env("ATTNX_MCP_SERVERS", "{}")
             .env("TMOUT", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -49,16 +50,16 @@ impl Place {
         self.attnx(service, prompt).output().unwrap()
     }
 
+    fn pipe(&self) -> PathBuf {
+        let pipe = self.path("pulse");
+        let made = Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        pipe
+    }
+
     /// Runs attnx until the model's command runs, which writes to the log and then hangs.
     fn hang(&self) -> (Child, Service, Pulse) {
-        let pulse = self.path("pulse");
-        assert!(
-            Command::new("mkfifo")
-                .arg(&pulse)
-                .status()
-                .unwrap()
-                .success()
-        );
+        let pulse = self.pipe();
         let command = "echo run >>log; echo begun; exec 3>pulse; echo ready >&3; \
                        set -m; sleep 1000 & wait";
         let calls = called("a", "bash", json!({"command": command}));
@@ -119,7 +120,7 @@ fn a_small_task_gets_done() {
         whole([called(
             "c",
             "bash",
-            json!({"command": "bash add.sh 1 2; sleep 1.2; echo \"[$OPENAI_API_KEY]\""}),
+            json!({"command": "bash add.sh 1 2; sleep 1.2; echo \"[$OPENAI_API_KEY$ATTNX_MCP_SERVERS]\""}),
         )]),
         whole([called(
             "d",
@@ -269,6 +270,22 @@ fn a_signal_stops_the_command_and_the_session_can_go_on() {
         assert_eq!(text(&output.stdout), "I see.\n");
         assert_eq!(fs::read_to_string(place.path("log")).unwrap(), "run\n");
     }
+}
+
+#[test]
+fn a_signal_also_ends_a_server_that_does_not_get_ready() {
+    let place = Place::new();
+    let pipe = place.pipe();
+    let hangs = "exec 3>pulse; echo ready >&3; sleep 1000; echo late";
+    let servers = json!({"mute": {"command": "bash", "args": ["-c", hangs]}});
+    let service = Service::new([]);
+    let mut attnx = place.attnx(&service, Some("go"));
+    let attnx = attnx.env("ATTNX_MCP_SERVERS", servers.to_string());
+    let mut attnx = attnx.spawn().unwrap();
+    let pulse = Pulse::felt(pipe);
+    signal("-INT", &attnx);
+    assert_eq!(attnx.wait().unwrap().code(), Some(130));
+    pulse.ended();
 }
 
 #[test]

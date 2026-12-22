@@ -8,7 +8,7 @@ use std::rc::Rc;
 use futures::future::LocalBoxFuture;
 use futures::{FutureExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::events::Events;
 use crate::provider::{
@@ -119,7 +119,9 @@ impl Provider for OpenAi {
 
 fn body(request: &Request) -> Value {
     let setup = Setup::of(&request.messages);
-    let tools = setup.tools.values().map(|tool| {
+    let instructions = setup.instructions();
+    let tools = setup.tools.into_values().map(|mut tool| {
+        complete(&mut tool.parameters);
         json!({
             "type": "function",
             "name": tool.name,
@@ -130,7 +132,7 @@ fn body(request: &Request) -> Value {
     });
     let mut body = json!({
         "model": request.model,
-        "instructions": setup.instructions(),
+        "instructions": instructions,
         "input": input::items(&request.messages, &request.model),
         "tools": tools.collect::<Vec<_>>(),
         "tool_choice": "auto",
@@ -145,6 +147,53 @@ fn body(request: &Request) -> Value {
         body["reasoning"]["effort"] = json!(effort);
     }
     body
+}
+
+/// Adds what OpenAI asks of every JSON Schema, and the standard does not. OpenAI refuses the whole
+/// request when one tool lacks it. Codex adds the same (`sanitize_json_schema`).
+fn complete(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            let is = |map: &Map<String, Value>, kind: &str| match map.get("type") {
+                Some(Value::Array(kinds)) => kinds.iter().any(|other| other == kind),
+                Some(other) => other == kind,
+                None => false,
+            };
+            for (kind, member) in [("object", "properties"), ("array", "items")] {
+                if is(map, kind) && !map.contains_key(member) {
+                    map.insert(member.into(), json!({}));
+                }
+            }
+            for (keyword, value) in map {
+                match keyword.as_str() {
+                    "properties" | "patternProperties" | "dependentSchemas" | "$defs"
+                    | "definitions" => {
+                        let named = value.as_object_mut().into_iter();
+                        named.flat_map(Map::values_mut).for_each(complete);
+                    }
+                    "items"
+                    | "prefixItems"
+                    | "additionalItems"
+                    | "additionalProperties"
+                    | "unevaluatedItems"
+                    | "unevaluatedProperties"
+                    | "contains"
+                    | "propertyNames"
+                    | "anyOf"
+                    | "oneOf"
+                    | "allOf"
+                    | "not"
+                    | "if"
+                    | "then"
+                    | "else" => complete(value),
+                    // Any other holds values, which stay as they are.
+                    _ => {}
+                }
+            }
+        }
+        Value::Array(schemas) => schemas.iter_mut().for_each(complete),
+        _ => {}
+    }
 }
 
 /// An error as OpenAI describes it, in the body of a response or in its stream.

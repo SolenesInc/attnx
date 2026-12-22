@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, channel};
@@ -34,7 +35,7 @@ impl Service {
         thread::spawn(move || {
             for reply in replies {
                 let (mut stream, _) = listener.accept().unwrap();
-                heard.send(request(&mut stream)).unwrap();
+                heard.send(request(&mut stream).1).unwrap();
                 thread::spawn(move || answer(stream, reply));
             }
         });
@@ -42,23 +43,24 @@ impl Service {
     }
 }
 
-fn request(stream: &mut TcpStream) -> Value {
+/// The headers of a request, and its body.
+pub fn request(stream: &mut TcpStream) -> (HashMap<String, String>, Value) {
     let mut stream = BufReader::new(stream);
-    let mut length = 0;
+    let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
         stream.read_line(&mut line).unwrap();
-        let line = line.trim_end().to_lowercase();
-        if let Some(value) = line.strip_prefix("content-length: ") {
-            length = value.parse().unwrap();
-        }
-        if line.is_empty() {
+        if line.trim_end().is_empty() {
             break;
         }
+        if let Some((name, value)) = line.trim_end().split_once(": ") {
+            headers.insert(name.to_lowercase(), value.to_owned());
+        }
     }
+    let length = headers["content-length"].parse().unwrap();
     let mut body = vec![0; length];
     stream.read_exact(&mut body).unwrap();
-    serde_json::from_slice(&body).unwrap()
+    (headers, serde_json::from_slice(&body).unwrap())
 }
 
 fn answer(mut stream: TcpStream, reply: Reply) {

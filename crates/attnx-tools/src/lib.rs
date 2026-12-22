@@ -9,7 +9,7 @@ mod write;
 
 use std::rc::Rc;
 
-use attnx_agent::Tool;
+use attnx_agent::{Tool, ToolOutput};
 
 pub use machine::{Bytes, Exit, FileError, Files, Process, Shell};
 
@@ -21,6 +21,13 @@ pub fn file_tools(files: Rc<dyn Files>) -> [Rc<dyn Tool>; 3] {
         Rc::new(write::Write(shared.clone())),
         Rc::new(edit::Edit(shared)),
     ]
+}
+
+/// An image as a model can take it, smaller when it was too large. None when the bytes are no image
+/// that models take.
+pub fn show_image(name: &str, content: &[u8]) -> Option<Result<ToolOutput, String>> {
+    let format = image::format(content)?;
+    Some(image::show(name, content, format))
 }
 
 /// Runs commands.

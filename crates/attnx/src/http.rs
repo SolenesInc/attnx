@@ -45,7 +45,7 @@ impl Http for Client {
 }
 
 /// The error with its causes. The outermost one alone says only that a request failed.
-fn whole(error: reqwest::Error) -> String {
+pub(crate) fn whole(error: impl Error) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(error) = cause {

@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     let done = match Command::parse() {
         Command::Run(options) => block_on(run::run(options)),
         Command::Serve(Serve { session, .. }) => block_on(async {
-            serve::serve(host::host()?, &session).await?;
+            serve::serve(&session).await?;
             Ok(ExitCode::SUCCESS)
         }),
         Command::Models => host::host().map(|host| {

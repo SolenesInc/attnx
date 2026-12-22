@@ -33,6 +33,22 @@ The agent works as you, without asking: it can change any file that you can chan
 command. `OPENAI_API_KEY` is not in the environment of a command, but a command that looks for it can
 still find it.
 
+## Give it MCP servers
+
+`ATTNX_MCP_SERVERS` names the [MCP](https://modelcontextprotocol.io) servers that the agent can use, in
+the form that other agents call `mcpServers`:
+
+```sh
+export ATTNX_MCP_SERVERS='{
+  "notes": {"url": "https://notes.example/mcp", "headers": {"Authorization": "Bearer KEY"}},
+  "clock": {"command": "clock-server", "args": ["--stdio"], "env": {"ZONE": "CET"}}
+}'
+```
+
+The model knows the tool `find` of the first one as `mcp__notes__find`. attnx waits up to 30 seconds
+for the servers, says which of them do not work, and goes on without those. Neither a server nor a
+command gets to see this variable or the key of the model.
+
 ## Use it from another program
 
 `attnx serve --stdio --session FILE` works for a program that starts it. Each command and each message
@@ -85,7 +101,7 @@ what happens, and gets numbers and names but no text of a conversation.
 | `attnx-agent` | Runs, tool calls, the messages that wait, and the interface for tools |
 | `attnx-tools` | The tools read, write, edit and bash, on the files and the shell that a host gives |
 | `attnx-protocol` | The commands and messages of `attnx serve`, for any connection that carries lines |
-| `attnx` | Files, shell, HTTP and clock of a machine, and the program `attnx` |
+| `attnx` | Files, shell, HTTP, clock and MCP servers of a machine, and the program `attnx` |
 | `attnx-sqlite` | The SQLite file for native hosts |
 | `attnx-storage-tests` | The cases that every storage passes, which also run inside a Durable Object |
 

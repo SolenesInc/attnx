@@ -75,6 +75,9 @@ pub struct Setup {
     rename_all_fields = "camelCase"
 )]
 pub enum Message {
+    /// The agent lacks something, because an MCP server does not work as it should. These come before
+    /// `Opened`.
+    Problem { server: String, why: String },
     /// The answer to `Command::Open`.
     Opened { protocol: u32, models: Vec<Offer> },
     /// An item as it is now, new or changed.

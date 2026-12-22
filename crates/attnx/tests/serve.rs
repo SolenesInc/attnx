@@ -1,89 +1,15 @@
 //! `attnx serve --stdio` as another program has it, with a service in place of OpenAI's.
 
+mod client;
 mod service;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Lines, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::io::Write;
+use std::process::Command;
 
-use attnx_protocol::VERSION;
+use client::{Client, is_call, is_idle};
 use serde_json::{Value, json};
 use service::{Reply, Service, called, said, whole};
-use tempfile::TempDir;
-
-/// A program that uses attnx.
-struct Client {
-    attnx: Child,
-    commands: Option<ChildStdin>,
-    messages: Lines<BufReader<ChildStdout>>,
-    /// The last position.
-    after: Value,
-}
-
-impl Client {
-    fn start(folder: &TempDir, service: &Service, after: &Value) -> Self {
-        let mut attnx = Command::new(env!("CARGO_BIN_EXE_attnx"))
-            .args(["serve", "--stdio", "--session"])
-            .arg(folder.path().join("session.db"))
-            .env("OPENAI_API_KEY", "secret key")
-            .env("OPENAI_BASE_URL", &service.url)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut client = Client {
-            commands: attnx.stdin.take(),
-            messages: BufReader::new(attnx.stdout.take().unwrap()).lines(),
-            attnx,
-            after: after.clone(),
-        };
-        let setup = json!({
-            "cwd": folder.path(),
-            "model": {"provider": "openai", "model": "one"},
-            "instructions": "Be kind.",
-            "freeTools": ["read"],
-        });
-        client.send(json!({
-            "type": "open", "protocol": VERSION, "after": after, "setup": setup,
-        }));
-        client.until(|message| message["type"] == "opened");
-        client
-    }
-
-    fn send(&mut self, command: Value) {
-        let commands = self.commands.as_mut().unwrap();
-        writeln!(commands, "{command}").unwrap();
-    }
-
-    fn ask(&mut self, request: &str, text: &str) {
-        let content = json!([{"type": "text", "text": text}]);
-        self.send(json!({"type": "submit", "request": request, "content": content}));
-    }
-
-    /// Reads until a message is the right one, and returns all up to it.
-    fn until(&mut self, is_it: impl Fn(&Value) -> bool) -> Vec<Value> {
-        let mut read = Vec::new();
-        loop {
-            let line = self.messages.next().expect("attnx goes on").unwrap();
-            let message: Value = serde_json::from_str(&line).unwrap();
-            if message["type"] == "position" {
-                self.after = message["after"].clone();
-            }
-            read.push(message);
-            if is_it(read.last().unwrap()) {
-                return read;
-            }
-        }
-    }
-}
-
-fn is_call(status: &'static str) -> impl Fn(&Value) -> bool {
-    move |message| message["item"]["status"] == status
-}
-
-fn is_idle(message: &Value) -> bool {
-    message["type"] == "status" && message["working"] == false
-}
 
 #[test]
 fn a_run_goes_on_with_its_client_after_a_kill() {

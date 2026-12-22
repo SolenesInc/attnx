@@ -2,7 +2,7 @@ use std::error::Error;
 use std::path::Path;
 use std::time::Duration;
 
-use attnx::SystemClock;
+use attnx::{McpProblem, SystemClock};
 use attnx_agent::{Agent, Host};
 use attnx_protocol::Message;
 use attnx_telemetry::{Event, Telemetry};
@@ -12,17 +12,24 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, stdin, stdout};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::timeout;
 
+use crate::host::{host, with_mcp_servers};
+
 /// How long the last lines may take. A client that reads has them within milliseconds, and one that
 /// does not gets them when it opens the session again.
 const LAST_LINES: Duration = Duration::from_secs(1);
 
 /// Works for the client on the standard input and output until one of them ends.
-pub async fn serve(host: Host, session: &Path) -> Result<(), Box<dyn Error>> {
+pub async fn serve(session: &Path) -> Result<(), Box<dyn Error>> {
     let (queue, lines) = unbounded_channel();
     // So a client that is slow to read holds up nothing but its own lines.
     let writer = tokio::spawn(write(lines));
+    let (host, servers, problems) = with_mcp_servers(host()?).await?;
+    for McpProblem { server, why } in problems {
+        let _ = queue.send(Message::Problem { server, why });
+    }
     let done = work(host, session, queue).await;
     let _ = timeout(LAST_LINES, writer).await;
+    servers.stop().await;
     done
 }
 
