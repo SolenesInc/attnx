@@ -28,6 +28,12 @@ impl Place {
         self.0.path().join(name)
     }
 
+    fn put(&self, name: &str, content: &str) {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
     fn attnx(&self, service: &Service, prompt: Option<&str>) -> Command {
         let mut attnx = Command::new(env!("CARGO_BIN_EXE_attnx"));
         attnx
@@ -36,6 +42,7 @@ impl Place {
             .arg(self.path("session.db"))
             .args(prompt)
             .current_dir(self.0.path())
+            .env("HOME", self.path("home"))
             .env("OPENAI_API_KEY", "secret key")
             .env("OPENAI_BASE_URL", &service.url)
             .env("ATTNX_MCP_SERVERS", "{}")
@@ -157,6 +164,125 @@ fn a_small_task_gets_done() {
             .unwrap()
             .contains(folder)
     );
+}
+
+/// The texts of the messages that tell the model its setup and what changed in it.
+fn told(request: &Value) -> Vec<&str> {
+    let items = request["input"].as_array().unwrap().iter();
+    let told = items.filter(|item| item["role"] == "developer");
+    told.map(|item| item["content"][0]["text"].as_str().unwrap())
+        .collect()
+}
+
+fn in_order(text: &str, parts: &[&str]) {
+    let mut rest = text;
+    for part in parts {
+        let at = rest.find(part);
+        let at = at.unwrap_or_else(|| panic!("{part:?} is not there, or too early: {text}"));
+        rest = &rest[at + part.len()..];
+    }
+}
+
+#[test]
+fn a_model_hears_what_the_user_and_the_project_ask_of_every_agent() {
+    let place = Place::new();
+    place.put("AGENTS.md", "Of no project.");
+    place.put("home/.claude/CLAUDE.md", "Of the user.");
+    place.put("project/.git", "gitdir: elsewhere");
+    place.put("project/AGENTS.md", "Of the project.");
+    place.put("project/CLAUDE.md", "Not read.");
+    place.put("project/part/CLAUDE.md", "Of the part.");
+    let service = Service::new([whole([said("Yes.")]), whole([said("Again.")])]);
+    let run = || {
+        let mut attnx = place.attnx(&service, Some("go"));
+        let output = attnx.current_dir(place.path("project/part")).output();
+        assert!(output.unwrap().status.success());
+        service.requests.recv().unwrap()
+    };
+    let first = run();
+    let setup = told(&first)[0];
+    in_order(
+        setup,
+        &[
+            "Of the user.",
+            "Of the project.",
+            "Of the part.",
+            "</agents-md>",
+        ],
+    );
+    assert!(!setup.contains("Of no project.") && !setup.contains("Not read."));
+
+    place.put("project/AGENTS.md", "Of the project now.");
+    let second = run();
+    let [again, change] = told(&second)[..] else {
+        panic!("{second}");
+    };
+    // What came before stays as it was, or the provider's cache would be of no use.
+    assert_eq!(again, setup);
+    in_order(
+        change,
+        &["From here on", "Of the project now.", "Of the part."],
+    );
+}
+
+#[test]
+fn a_model_hears_of_the_skills_and_where_to_read_them() {
+    let place = Place::new();
+    let skill = |about: &str| format!("---\n{about}\n---\n\nThe steps.\n");
+    place.put("project/.git", "gitdir: elsewhere");
+    for (path, about) in [
+        (
+            "home/.agents/skills/tea/SKILL.md",
+            "description: Tea of the user",
+        ),
+        (
+            "home/.agents/skills/milk/SKILL.md",
+            "description: \"Milk: \\\"warm\\\"\"",
+        ),
+        (
+            "project/.agents/skills/tea/SKILL.md",
+            "name: tea\ndescription: >\n  Tea of\n  the project",
+        ),
+        (
+            "project/.agents/skills/ship/SKILL.md",
+            "description: Ships it\ndisable-model-invocation: true",
+        ),
+        (
+            "project/.agents/skills/odd/SKILL.md",
+            "description: Odd: very\ndisable-model-invocation: true",
+        ),
+    ] {
+        place.put(path, &skill(about));
+    }
+    place.put(
+        "home/.agents/skills/oat/SKILL.md",
+        "\u{feff}--- \r\ndescription: Oats\r\n---\r\n",
+    );
+    place.put("project/.agents/skills/notes.txt", "No skill.");
+    let service = Service::new([whole([said("Yes.")])]);
+    let mut attnx = place.attnx(&service, Some("go"));
+    let output = attnx.current_dir(place.path("project")).output();
+    assert!(output.unwrap().status.success());
+    let request = service.requests.recv().unwrap();
+    let setup = told(&request)[0];
+    let folder = fs::canonicalize(place.0.path()).unwrap();
+    let folder = folder.to_str().unwrap();
+    in_order(
+        setup,
+        &[
+            &format!("- tea ({folder}/project/.agents/skills/tea/SKILL.md): Tea of the project\n"),
+            &format!("- milk ({folder}/home/.agents/skills/milk/SKILL.md): Milk: \"warm\"\n"),
+            &format!("- oat ({folder}/home/.agents/skills/oat/SKILL.md): Oats\n"),
+            "only when the user names it",
+            &format!(
+                "- odd ({folder}/project/.agents/skills/odd/SKILL.md): its description cannot"
+            ),
+            &format!("- ship ({folder}/project/.agents/skills/ship/SKILL.md)\n"),
+        ],
+    );
+    for hidden in ["Tea of the user", "Ships it", "The steps.", "notes.txt"] {
+        assert!(!setup.contains(hidden), "{setup}");
+    }
 }
 
 #[test]

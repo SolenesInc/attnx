@@ -3,6 +3,8 @@ use std::rc::Rc;
 use attnx_kernel::ConversationId;
 use attnx_models::{AssistantMessage, Model, Provider, Setup, StopReason, ToolSpec};
 use attnx_telemetry::{Event, ModelCallEnd, Telemetry};
+use futures::FutureExt;
+use futures::future::{LocalBoxFuture, join_all, ready};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
@@ -38,11 +40,22 @@ pub(crate) struct ModelCall<'a> {
 /// of it when it has changed. An empty text is none.
 pub struct Section {
     name: String,
-    text: Box<dyn Fn(&Settings) -> String>,
+    text: Box<dyn Fn(&Settings) -> SectionText>,
 }
+
+/// The text of a section, which may still have to be found.
+pub type SectionText = LocalBoxFuture<'static, String>;
 
 impl Section {
     pub fn new(name: impl Into<String>, text: impl Fn(&Settings) -> String + 'static) -> Self {
+        Self::found(name, move |settings| ready(text(settings)).boxed_local())
+    }
+
+    /// One whose text has to be looked for, such as in files.
+    pub fn found(
+        name: impl Into<String>,
+        text: impl Fn(&Settings) -> SectionText + 'static,
+    ) -> Self {
         Section {
             name: name.into(),
             text: Box::new(text),
@@ -86,9 +99,10 @@ impl Host {
         self.providers.iter().flat_map(of).collect()
     }
 
-    pub(crate) fn setup(&self, settings: &Settings) -> Setup {
-        let sections = self.sections.iter();
-        let sections = sections.map(|section| (section.name.clone(), (section.text)(settings)));
+    pub(crate) async fn setup(&self, settings: &Settings) -> Setup {
+        let names = self.sections.iter().map(|section| section.name.clone());
+        let texts = self.sections.iter().map(|section| (section.text)(settings));
+        let sections = names.zip(join_all(texts).await);
         let instructions = settings.instructions.clone().unwrap_or_default();
         let sections = sections.chain([("instructions".into(), instructions)]);
         let sections = sections.filter(|(_, text)| !text.is_empty());

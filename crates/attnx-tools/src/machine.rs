@@ -13,6 +13,9 @@ pub trait Files {
 
     fn read<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, Result<Bytes, FileError>>;
 
+    /// The names of what is in a folder.
+    fn list<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, Result<Vec<String>, FileError>>;
+
     /// Replaces the file, or creates it with the folders that it needs.
     fn write<'a>(
         &'a self,

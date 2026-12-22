@@ -36,7 +36,13 @@ impl Files for LocalFiles {
 
     fn read<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, Result<Bytes, FileError>> {
         async move {
-            must_be_file(&fs::metadata(path).await.map_err(failed)?)?;
+            match fs::metadata(path).await {
+                // What the path calls a folder is a file.
+                Err(error) if error.kind() == ErrorKind::NotADirectory => {
+                    return Err(FileError::NotFound);
+                }
+                found => must_be_file(&found.map_err(failed)?)?,
+            }
             let file = fs::File::open(path).await.map_err(failed)?;
             let pieces = stream::try_unfold(file, |mut file| async move {
                 let mut piece = Vec::with_capacity(PIECE);
@@ -44,6 +50,18 @@ impl Files for LocalFiles {
                 Ok((read > 0).then_some((piece, file)))
             });
             Ok(pieces.boxed_local())
+        }
+        .boxed_local()
+    }
+
+    fn list<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, Result<Vec<String>, FileError>> {
+        async move {
+            let mut folder = fs::read_dir(path).await.map_err(failed)?;
+            let mut names = Vec::new();
+            while let Some(entry) = folder.next_entry().await.map_err(failed)? {
+                names.extend(entry.file_name().into_string().ok());
+            }
+            Ok(names)
         }
         .boxed_local()
     }

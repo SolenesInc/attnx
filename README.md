@@ -33,6 +33,20 @@ The agent works as you, without asking: it can change any file that you can chan
 command. `OPENAI_API_KEY` is not in the environment of a command, but a command that looks for it can
 still find it.
 
+## Tell it how you work
+
+The agent hears what you and your project tell every agent, and hears of a change before the next model
+call:
+
+| What | Of you | Of the project, in each folder from the one with `.git` down to yours |
+| --- | --- | --- |
+| [Instructions](https://agents.md) | `~/.agents/AGENTS.md`, or else `~/.claude/CLAUDE.md` | `AGENTS.md`, or else `CLAUDE.md` |
+| [Skills](https://agentskills.io) | `~/.agents/skills/NAME/SKILL.md` | `.agents/skills/NAME/SKILL.md` |
+
+Of a skill, it hears the name and the description, and reads the rest when it needs the skill. It uses one
+with `disable-model-invocation: true` only when you name it, as in `/NAME`. Of two skills with one name,
+the one closest to your folder counts.
+
 ## Give it MCP servers
 
 `ATTNX_MCP_SERVERS` names the [MCP](https://modelcontextprotocol.io) servers that the agent can use, in

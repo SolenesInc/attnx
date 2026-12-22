@@ -29,6 +29,7 @@ impl Client {
         let mut attnx = Command::new(env!("CARGO_BIN_EXE_attnx"))
             .args(["serve", "--stdio", "--session"])
             .arg(folder.path().join("session.db"))
+            .env("HOME", folder.path().join("home"))
             .env("OPENAI_API_KEY", "secret key")
             .env("OPENAI_BASE_URL", &service.url)
             .env("ATTNX_MCP_SERVERS", servers.to_string())

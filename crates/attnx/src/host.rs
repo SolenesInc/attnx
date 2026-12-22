@@ -5,7 +5,7 @@ use attnx::{Bash, Client, LocalFiles, McpProblem, McpServers, coding_sections};
 use attnx_agent::{Host, Offer};
 use attnx_codemode::CodeMode;
 use attnx_models::OpenAi;
-use attnx_tools::{bash, file_tools};
+use attnx_tools::{bash, file_tools, project_sections};
 
 const KEY: &str = "OPENAI_API_KEY";
 /// Lets the requests go to a proxy or a test.
@@ -38,7 +38,8 @@ fn host_with(key: String) -> Result<Host, Box<dyn Error>> {
         host = host.tool(tool);
     }
     host = host.tool(CodeMode);
-    for section in coding_sections() {
+    let of_project = project_sections(Rc::new(LocalFiles));
+    for section in coding_sections().into_iter().chain(of_project) {
         host = host.section(section);
     }
     Ok(host)

@@ -140,7 +140,8 @@ impl Generation {
                 .await;
         }
         let began = session.now();
-        let change = Setup::of(&messages).change_to(&self.0.setup(&settings), began);
+        let wanted = self.0.setup(&settings).await;
+        let change = Setup::of(&messages).change_to(&wanted, began);
         let change = change.map(Message::System);
         let can_shrink = || !compacted && context.cut().is_some();
         let models = service.models().into_iter();

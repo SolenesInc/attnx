@@ -17,6 +17,6 @@ pub use documents::{
     LiveCompaction, LiveRun, Mode, ModelRef, Note, Queued, Retry, RunFailure, RunReport, Settings,
     Slot, SlotStatus, Totals,
 };
-pub use host::{Host, Offer, Section};
+pub use host::{Host, Offer, Section, SectionText};
 pub use tail::{MAX_BYTES, MAX_LINES, Tail};
 pub use tool::{Call, Found, NestedCall, Tool, ToolError, ToolOutput};
