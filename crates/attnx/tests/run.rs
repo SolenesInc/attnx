@@ -152,7 +152,7 @@ fn a_small_task_gets_done() {
     assert!(results[2].contains(r"3\n[]\n"), "{results:?}");
     let folder = place.0.path().to_str().unwrap();
     assert!(
-        requests[0]["instructions"]
+        requests[0]["input"][0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains(folder)

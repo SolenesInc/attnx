@@ -22,11 +22,6 @@ impl Setup {
         setup
     }
 
-    pub fn instructions(&self) -> String {
-        let sections: Vec<&str> = self.sections.values().map(String::as_str).collect();
-        sections.join("\n\n")
-    }
-
     /// The message that turns this setup into `wanted`, or none when both are the same.
     pub fn change_to(&self, wanted: &Setup, timestamp: u64) -> Option<SystemMessage> {
         let new = |(name, text): (&String, &String)| {

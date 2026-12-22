@@ -188,6 +188,39 @@ fn a_recorded_answer_comes_back_whole() {
 }
 
 #[test]
+fn the_setup_comes_first_and_its_changes_come_where_they_happened() {
+    let mut chat = Chat::with("setup", "gpt-6.2-sol");
+    let setup = |sections: &[(&str, &str)], tools: &[&str]| {
+        let sections = sections.iter().copied();
+        let tools = tools.iter().copied().map(|name| {
+            let tool = ToolSpec {
+                name: name.into(),
+                description: format!("Does {name}"),
+                parameters: json!({}),
+            };
+            (name.into(), tool)
+        });
+        Setup {
+            sections: sections
+                .map(|(name, text)| (name.into(), text.into()))
+                .collect(),
+            tools: tools.collect(),
+        }
+    };
+    let first = setup(&[("task", "Write code."), ("folder", "/work")], &["look"]);
+    let second = setup(&[("folder", "/other")], &["look"]);
+    let third = setup(&[("folder", "/other")], &["look", "run"]);
+    let steps = [("hello", first), ("go on", second), ("and now?", third)];
+    let answers = steps.map(|(text, wanted)| {
+        chat.say(text);
+        let change = Setup::of(&chat.messages).change_to(&wanted, 0).unwrap();
+        chat.messages.push(Message::System(change));
+        chat.answer().text()
+    });
+    assert_eq!(answers, ["Hi.", "Yes.", "Now too."]);
+}
+
+#[test]
 fn a_tool_call_goes_back_with_its_result() {
     let mut chat = Chat::with("tool_call", "gpt-5.5");
     chat.say("what does echo say?");

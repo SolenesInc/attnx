@@ -1,5 +1,5 @@
 {"type":"transcript_start","provider":"openai","scenario":"the stream ends without a terminal event","metadata":{}}
-{"type":"expect_outbound","frame":{"model":"gpt-5.5","instructions":"<any>","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}],"tools":"<any>","tool_choice":"auto","parallel_tool_calls":true,"store":false,"stream":true,"prompt_cache_key":"<any>"}}
+{"type":"expect_outbound","frame":{"model":"gpt-5.5","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}],"tools":"<any>","tool_choice":"auto","parallel_tool_calls":true,"store":false,"stream":true,"prompt_cache_key":"<any>"}}
 {"type":"emit_inbound","frame":{"type":"response.created","response":{"id":"resp_1"}}}
 {"type":"emit_inbound","frame":{"type":"response.output_item.added","item":{"type":"message","role":"assistant","id":"msg_1","content":[]}}}
 {"type":"emit_inbound","frame":{"type":"response.output_text.delta","delta":"Hel"}}

@@ -122,21 +122,21 @@ impl Provider for OpenAi {
 }
 
 fn body(request: &Request) -> Value {
-    let setup = Setup::of(&request.messages);
-    let instructions = setup.instructions();
-    let tools = setup.tools.into_values().map(|mut tool| {
-        complete(&mut tool.parameters);
-        json!({
-            "type": "function",
-            "name": tool.name,
-            "description": tool.description,
-            "parameters": tool.parameters,
-            "strict": false,
-        })
-    });
+    let tools = Setup::of(&request.messages)
+        .tools
+        .into_values()
+        .map(|mut tool| {
+            complete(&mut tool.parameters);
+            json!({
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+                "strict": false,
+            })
+        });
     let mut body = json!({
         "model": request.model,
-        "instructions": instructions,
         "input": input::items(&request.messages, &request.model),
         "tools": tools.collect::<Vec<_>>(),
         "tool_choice": "auto",

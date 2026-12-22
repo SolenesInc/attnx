@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::OpenAi;
-use crate::message::{AssistantMessage, Block, Message, Part, ToolCall};
+use crate::message::{AssistantMessage, Block, Message, Part, SystemMessage, ToolCall};
 
 /// What a text block keeps of the message that it came in. OpenAI needs both back to know its own
 /// words again.
@@ -33,10 +33,16 @@ fn split_call_id(id: &str) -> (&str, Option<&str>) {
 
 pub(super) fn items(messages: &[Message], model: &str) -> Vec<Value> {
     let mut items = Vec::new();
-    for message in messages {
+    // The conversation starts with what the model has to know. What changes later stays where it is,
+    // because OpenAI's cache holds a request up to the first difference.
+    let is_setup = |message: &Message| matches!(message, Message::System(_));
+    let setup = messages.iter().position(is_setup);
+    let first = setup.map(|at| &messages[at]).into_iter();
+    let rest = messages.iter().enumerate();
+    let rest = rest.filter_map(|(at, message)| (Some(at) != setup).then_some(message));
+    for (at, message) in first.chain(rest).enumerate() {
         match message {
-            // The request holds what these add up to.
-            Message::System(_) => {}
+            Message::System(change) => items.extend(told(change, at == 0)),
             Message::User(user) => items.push(json!({
                 "type": "message",
                 "role": "user",
@@ -55,6 +61,23 @@ pub(super) fn items(messages: &[Message], model: &str) -> Vec<Value> {
         }
     }
     items
+}
+
+/// The setup, or what has changed in it. None when only the tools have, which the request holds.
+fn told(change: &SystemMessage, is_first: bool) -> Option<Value> {
+    let sections = change.sections.iter().map(|(name, text)| match text {
+        Some(text) if is_first => format!("<{name}>\n{text}\n</{name}>"),
+        Some(text) => format!("From here on, this is <{name}>:\n\n<{name}>\n{text}\n</{name}>"),
+        None => format!("From here on, there is no <{name}>."),
+    });
+    let text = sections.collect::<Vec<_>>().join("\n\n");
+    (!text.is_empty()).then(|| {
+        json!({
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": text}],
+        })
+    })
 }
 
 fn blocks(answer: &AssistantMessage, own: bool) -> impl Iterator<Item = Value> {

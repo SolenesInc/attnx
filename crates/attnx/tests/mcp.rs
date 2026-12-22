@@ -152,8 +152,8 @@ fn a_model_uses_the_tools_of_a_server() {
         .find(|tool| tool["name"] == "mcp__notes__hang")
         .unwrap();
     assert_eq!(bare["parameters"]["properties"], json!({}));
-    let instructions = request["instructions"].as_str().unwrap();
-    assert!(instructions.contains("Notes are short."), "{instructions}");
+    let setup = request["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(setup.contains("Notes are short."), "{setup}");
 
     let found = allow_until_done(&mut client);
     let text = found["text"].as_str().unwrap();
