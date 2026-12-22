@@ -1,0 +1,19 @@
+[package]
+name = "attnx-sqlite"
+description = "Keeps an attnx session in a SQLite file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+attnx-kernel.workspace = true
+futures.workspace = true
+rusqlite.workspace = true
+
+[dev-dependencies]
+attnx-storage-tests.workspace = true
+futures = { workspace = true, features = ["executor"] }
+serde_json.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,123 @@
+use attnx_kernel::{
+    Base, Content, ConversationId, DocumentId, EntryId, Point, ROOT_CONVERSATION, Storage,
+    StorageError, Write,
+};
+use attnx_storage_tests::{CASES, check_sql};
+use futures::executor::block_on;
+use serde_json::json;
+
+#[test]
+fn a_sqlite_file_passes_every_storage_case() {
+    for case in CASES {
+        println!("{}", case.name);
+        let folder = tempfile::tempdir().unwrap();
+        let storage = attnx_sqlite::open(folder.path().join("session.db")).unwrap();
+        block_on(case.run(&storage));
+    }
+}
+
+#[test]
+fn a_reopened_file_goes_on_where_it_stopped() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("session.db");
+    let entry = |id: EntryId| {
+        let record = json!({"id": id, "conversationId": 1, "kind": "message"});
+        Write::Entry(serde_json::from_value(record).unwrap())
+    };
+    block_on(async {
+        let storage = attnx_sqlite::open(&path).unwrap();
+        let root = json!({"id": ROOT_CONVERSATION});
+        let document = json!({"id": 3, "kind": "notes", "scope": {"kind": "session"}});
+        let ops = serde_json::from_value(json!([["s", ["count"], 2]])).unwrap();
+        let stored = storage
+            .commit(&[
+                vec![
+                    Write::Conversation(serde_json::from_value(root).unwrap()),
+                    entry(EntryId(2)),
+                    Write::CreateDocument(
+                        serde_json::from_value(document).unwrap(),
+                        Base {
+                            version: 1,
+                            value: json!({"count": 1}),
+                        },
+                    ),
+                ],
+                vec![Write::ChangeDocument(
+                    DocumentId(3),
+                    Content::Delta { version: 1, ops },
+                )],
+            ])
+            .await
+            .unwrap();
+        drop(storage);
+
+        let storage = attnx_sqlite::open(&path).unwrap();
+        assert!(
+            storage
+                .conversation(ConversationId(1))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let read = storage.entry(EntryId(2)).await.unwrap().unwrap();
+        assert_eq!(read.commit_seq, stored.seqs[0]);
+        let notes = storage
+            .document(DocumentId(3), Point::Current)
+            .await
+            .unwrap();
+        assert_eq!(notes.unwrap().value, json!({"count": 2}));
+        let id = storage.mint_id().await.unwrap();
+        assert_eq!(id.0, 4);
+        let after = storage.commit(&[vec![entry(id.into())]]).await.unwrap();
+        assert!(after.seqs[0] > stored.seqs[1]);
+    });
+}
+
+#[test]
+fn a_closed_file_can_be_copied_whole() {
+    let folder = tempfile::tempdir().unwrap();
+    let (path, copy) = (folder.path().join("a.db"), folder.path().join("b.db"));
+    block_on(async {
+        let storage = attnx_sqlite::open(&path).unwrap();
+        let root = serde_json::from_value(json!({"id": ROOT_CONVERSATION})).unwrap();
+        let batch = vec![Write::Conversation(root)];
+        storage.commit(&[batch]).await.unwrap();
+        storage.close().await.unwrap();
+        std::fs::copy(&path, &copy).unwrap();
+        let copied = attnx_sqlite::open(&copy).unwrap();
+        let root = copied.conversation(ROOT_CONVERSATION).await.unwrap();
+        assert!(root.is_some());
+    });
+}
+
+#[test]
+fn a_file_of_a_newer_schema_is_refused_unchanged() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("session.db");
+    drop(attnx_sqlite::open(&path).unwrap());
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "UPDATE session SET schema = 1000;
+             ALTER TABLE session RENAME COLUMN next_id TO next;
+             ALTER TABLE entries RENAME TO items;
+             DROP INDEX tasks_by_kind;",
+        )
+        .unwrap();
+    let schema = || {
+        let mut names = connection
+            .prepare("SELECT group_concat(name || ifnull(sql, '')) FROM sqlite_master")
+            .unwrap();
+        names.query_row([], |row| row.get::<_, String>(0)).unwrap()
+    };
+    let before = schema();
+    let refused = attnx_sqlite::open(&path).err();
+    assert!(matches!(refused, Some(StorageError::Failed(message)) if message.contains("1000")));
+    assert_eq!(schema(), before);
+}
+
+#[test]
+fn a_sqlite_file_keeps_the_promises_of_sql() {
+    let folder = tempfile::tempdir().unwrap();
+    check_sql(&attnx_sqlite::File::open(folder.path().join("checked.db")).unwrap());
+}

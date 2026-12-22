@@ -1,0 +1,514 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound::{Excluded, Unbounded};
+
+use futures::FutureExt;
+use futures::future::ready;
+
+use crate::batch::{
+    Actions, Batch, Change, CheckState, Content, Refusal, Write, actions, claim, copied, replay,
+};
+use crate::ids::{
+    ConversationId, DocumentId, EntryId, MAX_NUMBER, RawId, Seq, SubmissionId, TaskId,
+};
+use crate::records::{
+    ConversationRecord, DocumentAddress, DocumentRecord, EntryRecord, Point, Scope,
+    SubmissionRecord, TaskRecord,
+};
+use crate::storage::{
+    Call, ConversationQuery, Cursor, DocumentQuery, EntryQuery, Page, ScanOrder, ScanStart,
+    Storage, StorageError, Stored, StoredDocument, StoredEntry, SubmissionQuery, TaskQuery,
+};
+
+/// Keeps a session in memory. Nothing survives it.
+pub struct MemoryStorage(RefCell<Option<State>>);
+
+struct State {
+    next_id: u64,
+    next_seq: u64,
+    check: CheckState,
+    conversations: BTreeMap<ConversationId, ConversationRecord>,
+    entries: BTreeMap<EntryId, StoredEntry>,
+    entries_of: HashMap<ConversationId, BTreeSet<EntryId>>,
+    tasks: BTreeMap<TaskId, TaskRecord>,
+    submissions: BTreeMap<SubmissionId, SubmissionRecord>,
+    requests: HashMap<(ConversationId, String), SubmissionId>,
+    documents_in: HashMap<Scope, BTreeSet<DocumentId>>,
+    lives: HashMap<DocumentAddress, Vec<DocumentId>>,
+    contents: HashMap<DocumentId, Vec<(Seq, Content)>>,
+}
+
+impl Default for MemoryStorage {
+    fn default() -> Self {
+        MemoryStorage(RefCell::new(Some(State {
+            next_id: 2,
+            next_seq: 1,
+            check: CheckState::default(),
+            conversations: BTreeMap::new(),
+            entries: BTreeMap::new(),
+            entries_of: HashMap::new(),
+            tasks: BTreeMap::new(),
+            submissions: BTreeMap::new(),
+            requests: HashMap::new(),
+            documents_in: HashMap::new(),
+            lives: HashMap::new(),
+            contents: HashMap::new(),
+        })))
+    }
+}
+
+impl MemoryStorage {
+    fn with<T>(
+        &self,
+        use_state: impl FnOnce(&mut State) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        match self.0.borrow_mut().as_mut() {
+            Some(state) => use_state(state),
+            None => Err(StorageError::Failed("the storage is closed".into())),
+        }
+    }
+
+    fn read<'a, T: 'a>(&self, read: impl FnOnce(&State) -> Result<T, StorageError>) -> Call<'a, T> {
+        ready(self.with(|state| read(state))).boxed_local()
+    }
+}
+
+impl Storage for MemoryStorage {
+    fn commit<'a>(&'a self, batches: &'a [Batch]) -> Call<'a, Stored> {
+        let stored = self.with(|state| {
+            let mut stored = Stored {
+                seqs: Vec::with_capacity(batches.len()),
+                refused: None,
+            };
+            for batch in batches {
+                match state.commit(batch) {
+                    Ok(seq) => stored.seqs.push(seq),
+                    Err(refusal) => {
+                        stored.refused = Some(refusal);
+                        break;
+                    }
+                }
+            }
+            Ok(stored)
+        });
+        ready(stored).boxed_local()
+    }
+
+    fn mint_id(&self) -> Call<'_, RawId> {
+        ready(self.with(|state| {
+            if state.next_id > MAX_NUMBER {
+                return Err(StorageError::Failed("the ID space is exhausted".into()));
+            }
+            let id = RawId(state.next_id);
+            state.next_id += 1;
+            Ok(id)
+        }))
+        .boxed_local()
+    }
+
+    fn conversation(&self, id: ConversationId) -> Call<'_, Option<ConversationRecord>> {
+        self.read(|state| Ok(state.conversations.get(&id).cloned()))
+    }
+
+    fn scan_conversations(
+        &self,
+        query: ConversationQuery,
+        limit: usize,
+        cursor: Option<Cursor>,
+    ) -> Call<'_, Page<ConversationRecord>> {
+        self.read(|state| {
+            let start = ScanStart::new(query.order, cursor, ScanOrder::Ascending)?;
+            Ok(scan(&state.conversations, start, limit, |record| {
+                let owner = record.owner;
+                query
+                    .owner_conversation
+                    .is_none_or(|id| owner.is_some_and(|owner| owner.conversation_id == id))
+                    && query
+                        .owner_task
+                        .is_none_or(|id| owner.is_some_and(|owner| owner.task_id == id))
+            }))
+        })
+    }
+
+    fn entry(&self, id: EntryId) -> Call<'_, Option<StoredEntry>> {
+        self.read(|state| Ok(state.entries.get(&id).cloned()))
+    }
+
+    fn visible_entry(
+        &self,
+        conversation: ConversationId,
+        id: EntryId,
+    ) -> Call<'_, Option<StoredEntry>> {
+        self.read(|state| {
+            let segments = state.segments(conversation, Some(id), Some(id))?;
+            Ok(state.entries.get(&id).cloned().filter(|stored| {
+                segments
+                    .iter()
+                    .any(|segment| segment.conversation == stored.entry.conversation_id)
+            }))
+        })
+    }
+
+    fn latest_head_marker(
+        &self,
+        conversation: ConversationId,
+        cutoff: Option<EntryId>,
+    ) -> Call<'_, Option<EntryRecord>> {
+        self.read(|state| {
+            let segments = state.segments(conversation, None, cutoff)?;
+            Ok(state
+                .visible(&segments, None, ScanOrder::Descending)
+                .find(|entry| entry.head.is_some())
+                .cloned())
+        })
+    }
+
+    fn scan_entries(
+        &self,
+        query: EntryQuery,
+        limit: usize,
+        cursor: Option<Cursor>,
+    ) -> Call<'_, Page<EntryRecord>> {
+        self.read(|state| {
+            let start = ScanStart::new(query.order, cursor, ScanOrder::Descending)?;
+            let (mut oldest, mut newest) = (query.oldest, query.newest);
+            match (start.order, start.after) {
+                (_, None) => {}
+                (ScanOrder::Ascending, Some(RawId(after))) => {
+                    oldest = oldest.max(Some(EntryId(after + 1)));
+                }
+                (ScanOrder::Descending, Some(RawId(after))) => {
+                    let below = EntryId(after.saturating_sub(1));
+                    newest = Some(newest.map_or(below, |newest| newest.min(below)));
+                }
+            }
+            let segments = state.segments(query.conversation, oldest, newest)?;
+            let found = state.visible(&segments, oldest, start.order).cloned();
+            Ok(Page::collect(found, limit, start.order, |entry| {
+                entry.id.into()
+            }))
+        })
+    }
+
+    fn task(&self, id: TaskId) -> Call<'_, Option<TaskRecord>> {
+        self.read(|state| Ok(state.tasks.get(&id).cloned()))
+    }
+
+    fn scan_tasks(
+        &self,
+        query: TaskQuery,
+        limit: usize,
+        cursor: Option<Cursor>,
+    ) -> Call<'_, Page<TaskRecord>> {
+        self.read(|state| {
+            let start = ScanStart::new(query.order, cursor, ScanOrder::Ascending)?;
+            Ok(scan(&state.tasks, start, limit, |task| {
+                query
+                    .conversation
+                    .is_none_or(|id| task.conversation_id == id)
+                    && query.kind.as_ref().is_none_or(|kind| task.kind == *kind)
+                    && query
+                        .status
+                        .is_none_or(|status| task.state.status() == status)
+                    && query
+                        .abort_requested
+                        .is_none_or(|asked| task.abort_requested == asked)
+                    && query
+                        .background
+                        .is_none_or(|background| task.background == background)
+            }))
+        })
+    }
+
+    fn submission(&self, id: SubmissionId) -> Call<'_, Option<SubmissionRecord>> {
+        self.read(|state| Ok(state.submissions.get(&id).cloned()))
+    }
+
+    fn submission_by_request(
+        &self,
+        conversation: ConversationId,
+        request_id: &str,
+    ) -> Call<'_, Option<SubmissionRecord>> {
+        self.read(|state| {
+            let id = state.requests.get(&(conversation, request_id.to_owned()));
+            Ok(id.and_then(|id| state.submissions.get(id)).cloned())
+        })
+    }
+
+    fn scan_submissions(
+        &self,
+        query: SubmissionQuery,
+        limit: usize,
+        cursor: Option<Cursor>,
+    ) -> Call<'_, Page<SubmissionRecord>> {
+        self.read(|state| {
+            let start = ScanStart::new(query.order, cursor, ScanOrder::Ascending)?;
+            Ok(scan(&state.submissions, start, limit, |submission| {
+                query
+                    .conversation
+                    .is_none_or(|id| submission.conversation_id == id)
+                    && query
+                        .status
+                        .is_none_or(|status| submission.status() == status)
+            }))
+        })
+    }
+
+    fn find_document(
+        &self,
+        address: &DocumentAddress,
+        at: Point,
+    ) -> Call<'_, Option<DocumentRecord>> {
+        self.read(|state| {
+            let lives = state.lives.get(address).into_iter().flatten();
+            Ok(lives
+                .map(|id| &state.check.documents[id])
+                .find(|record| record.alive_at(at))
+                .cloned())
+        })
+    }
+
+    fn document(&self, id: DocumentId, at: Point) -> Call<'_, Option<StoredDocument>> {
+        self.read(|state| state.document(id, at))
+    }
+
+    fn scan_documents(
+        &self,
+        query: DocumentQuery,
+        limit: usize,
+        cursor: Option<Cursor>,
+    ) -> Call<'_, Page<DocumentRecord>> {
+        self.read(|state| {
+            let start = ScanStart::new(None, cursor, ScanOrder::Ascending)?;
+            let after = start
+                .after
+                .map_or(Unbounded, |id| Excluded(DocumentId::from(id)));
+            let found = state
+                .documents_in
+                .get(&query.scope)
+                .into_iter()
+                .flat_map(|ids| ids.range::<DocumentId, _>((after, Unbounded)))
+                .map(|id| &state.check.documents[id])
+                .filter(|record| record.alive_at(query.at))
+                .filter(|record| {
+                    let kind = query.kind.as_ref();
+                    kind.is_none_or(|kind| record.document.kind == *kind)
+                })
+                .cloned();
+            Ok(Page::collect(found, limit, start.order, |record| {
+                record.document.id.into()
+            }))
+        })
+    }
+
+    fn close(&self) -> Call<'_, ()> {
+        self.0.borrow_mut().take();
+        ready(Ok(())).boxed_local()
+    }
+}
+
+/// The part of a conversation's history that one conversation in its fork chain holds.
+struct Segment {
+    conversation: ConversationId,
+    newest: Option<EntryId>,
+}
+
+impl State {
+    fn commit(&mut self, batch: &Batch) -> Result<Seq, Refusal> {
+        let mut actions = actions(batch)?;
+        self.check.check(batch, &actions)?;
+        for action in actions.values_mut() {
+            if let Some(Change::Copy(document, source, at)) = action.change {
+                let base = copied(document, source, self.document(source, at))?;
+                action.change = Some(Change::Create(document, std::borrow::Cow::Owned(base)));
+            }
+        }
+        let seq = Seq(self.next_seq);
+        self.next_seq += 1;
+        self.check.apply(batch, &actions, seq);
+        for write in batch {
+            if let Some((RawId(id), _)) = claim(write) {
+                self.next_id = self.next_id.max(id + 1);
+            }
+            self.write_record(write, seq);
+        }
+        self.write_documents(actions, seq);
+        Ok(seq)
+    }
+
+    fn write_record(&mut self, write: &Write, seq: Seq) {
+        match write {
+            Write::Conversation(record) => {
+                self.conversations.insert(record.id, record.clone());
+            }
+            Write::Entry(record) => {
+                let ids = self.entries_of.entry(record.conversation_id).or_default();
+                ids.insert(record.id);
+                let stored = StoredEntry {
+                    entry: record.clone(),
+                    commit_seq: seq,
+                };
+                self.entries.insert(record.id, stored);
+            }
+            Write::Task(record) => {
+                self.tasks.insert(record.id, TaskRecord::clone(record));
+            }
+            Write::Submission(record) => {
+                if let Some(request) = &record.request_id {
+                    let key = (record.conversation_id, request.clone());
+                    self.requests.insert(key, record.id);
+                }
+                self.submissions.insert(record.id, record.clone());
+            }
+            Write::CreateDocument(..)
+            | Write::CopyDocument { .. }
+            | Write::ChangeDocument(..)
+            | Write::RetireDocument(_) => {}
+        }
+    }
+
+    fn write_documents(&mut self, actions: Actions<'_>, seq: Seq) {
+        for (id, action) in actions {
+            let keeps_history = self.check.documents[&id].document.lifetime.keeps_history();
+            let contents = self.contents.entry(id).or_default();
+            let content = match action.change {
+                Some(Change::Create(document, base)) => {
+                    let lives = self.lives.entry(document.address()).or_default();
+                    lives.push(id);
+                    let scope = document.lifetime.scope();
+                    self.documents_in.entry(scope).or_default().insert(id);
+                    Some(Content::Base(base.into_owned()))
+                }
+                Some(Change::Content(content)) => Some(content.clone()),
+                Some(Change::Copy(..)) | None => None,
+            };
+            if let Some(content) = content {
+                if !keeps_history && matches!(content, Content::Base(_)) {
+                    contents.clear();
+                }
+                contents.push((seq, content));
+            }
+            if action.retire && !keeps_history {
+                self.contents.remove(&id);
+            }
+        }
+    }
+
+    fn document(&self, id: DocumentId, at: Point) -> Result<Option<StoredDocument>, StorageError> {
+        let Some(record) = self.check.documents.get(&id) else {
+            return Ok(None);
+        };
+        if at != Point::Current && !record.document.lifetime.keeps_history() {
+            return Err(StorageError::Request(format!(
+                "document {id} does not retain historical content"
+            )));
+        }
+        if !record.alive_at(at) {
+            return Ok(None);
+        }
+        let contents = self.contents.get(&id).map_or(&[][..], Vec::as_slice);
+        let end = match at {
+            Point::Current => contents.len(),
+            Point::At(seq) => contents.partition_point(|(written, _)| *written <= seq),
+        };
+        let newest_base = contents[..end].iter().enumerate().rev().find_map(
+            |(index, (_, content))| match content {
+                Content::Base(base) => Some((index, base.clone())),
+                Content::Delta { .. } => None,
+            },
+        );
+        let Some((index, base)) = newest_base else {
+            return Err(StorageError::Failed(format!("document {id} has no base")));
+        };
+        let changes = contents[index + 1..end]
+            .iter()
+            .map(|(_, change)| change.clone());
+        replay(record.clone(), base, changes).map(Some)
+    }
+
+    /// The fork chain from the conversation back to the oldest one that can hold an entry at or
+    /// after `oldest`.
+    fn segments(
+        &self,
+        conversation: ConversationId,
+        oldest: Option<EntryId>,
+        newest: Option<EntryId>,
+    ) -> Result<Vec<Segment>, StorageError> {
+        let unknown = || StorageError::Request(format!("unknown conversation {conversation}"));
+        let mut record = self.conversations.get(&conversation).ok_or_else(unknown)?;
+        let mut newest = newest;
+        let mut segments = Vec::new();
+        loop {
+            segments.push(Segment {
+                conversation: record.id,
+                newest,
+            });
+            let Some(parent) = record.parent else { break };
+            let cap = newest.map_or(parent.at, |newest| newest.min(parent.at));
+            if oldest.is_some_and(|oldest| cap < oldest) {
+                break;
+            }
+            newest = Some(cap);
+            record = self
+                .conversations
+                .get(&parent.conversation_id)
+                .ok_or_else(unknown)?;
+        }
+        Ok(segments)
+    }
+
+    fn visible<'a>(
+        &'a self,
+        segments: &'a [Segment],
+        oldest: Option<EntryId>,
+        order: ScanOrder,
+    ) -> Box<dyn Iterator<Item = &'a EntryRecord> + 'a> {
+        let within = move |segment: &'a Segment| {
+            let from = oldest.unwrap_or(EntryId(0));
+            let to = segment.newest.unwrap_or(EntryId(MAX_NUMBER));
+            let ids = self.entries_of.get(&segment.conversation);
+            ids.into_iter()
+                .filter(move |_| from <= to)
+                .flat_map(move |ids| ids.range(from..=to))
+        };
+        let entry = |id: &EntryId| &self.entries[id].entry;
+        match order {
+            ScanOrder::Descending => Box::new(
+                segments
+                    .iter()
+                    .flat_map(move |s| within(s).rev())
+                    .map(entry),
+            ),
+            ScanOrder::Ascending => Box::new(segments.iter().rev().flat_map(within).map(entry)),
+        }
+    }
+}
+
+fn scan<K, V>(
+    records: &BTreeMap<K, V>,
+    start: ScanStart,
+    limit: usize,
+    keep: impl Fn(&V) -> bool,
+) -> Page<V>
+where
+    K: Ord + Copy + From<RawId> + Into<RawId>,
+    V: Clone,
+{
+    let after = start.after.map(K::from);
+    let range = match start.order {
+        ScanOrder::Ascending => records.range((after.map_or(Unbounded, Excluded), Unbounded)),
+        ScanOrder::Descending => records.range((Unbounded, after.map_or(Unbounded, Excluded))),
+    };
+    let ordered: Box<dyn Iterator<Item = (&K, &V)>> = match start.order {
+        ScanOrder::Ascending => Box::new(range),
+        ScanOrder::Descending => Box::new(range.rev()),
+    };
+    let found = ordered
+        .filter(|(_, record)| keep(record))
+        .map(|(id, record)| (*id, record.clone()));
+    let page = Page::collect(found, limit, start.order, |(id, _)| (*id).into());
+    Page {
+        items: page.items.into_iter().map(|(_, record)| record).collect(),
+        next: page.next,
+    }
+}

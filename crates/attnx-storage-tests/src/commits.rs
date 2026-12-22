@@ -1,0 +1,222 @@
+use attnx_kernel::{
+    ConversationId, DocumentId, EntryId, MAX_NUMBER, Point, ROOT_CONVERSATION, RawId, RecordKind,
+    Refusal, StorageError, SubmissionId, TaskId, TaskQuery,
+};
+use serde_json::json;
+
+use crate::probe::{
+    Probe, base, conversation, copy, create, delta, entry, entry_of, pending_task, same,
+    submission, task, with,
+};
+
+pub async fn the_root_conversation_has_id_1_and_is_written_once(p: Probe<'_>) {
+    assert_eq!(p.id::<ConversationId>().await, ConversationId(2));
+    p.root().await;
+    let root = json!({"id": 1});
+    same(p.0.conversation(ROOT_CONVERSATION).await.unwrap(), &root);
+    assert_eq!(
+        p.refused(vec![conversation(root)]).await,
+        Refusal::IdTaken(RawId(1), RecordKind::Conversation)
+    );
+}
+
+pub async fn a_refused_commit_stores_nothing_and_the_storage_goes_on(p: Probe<'_>) {
+    let root = p.root().await;
+    let [first, second] = p.ids().await;
+    let stored = p.commit(vec![entry(first, root)]).await;
+    let read = p.0.entry(first).await.unwrap().unwrap();
+    assert_eq!(read.commit_seq, stored);
+    p.refused(vec![entry(second, root), entry(first, root)])
+        .await;
+    assert_eq!(p.0.entry(second).await.unwrap(), None);
+    assert!(p.commit(vec![entry(second, root)]).await > stored);
+}
+
+pub async fn a_batch_that_writes_many_kinds_of_record_is_atomic(p: Probe<'_>) {
+    let root = p.root().await;
+    let entry_id: EntryId = p.id().await;
+    let task_id: TaskId = p.id().await;
+    let submission_id: SubmissionId = p.id().await;
+    let hello = json!({
+        "id": entry_id, "conversationId": root, "kind": "user", "data": {"text": "hello"}
+    });
+    let pending = pending_task(task_id, root);
+    let placed = json!({
+        "id": submission_id, "conversationId": root, "requestId": "request-1",
+        "type": "input", "status": "placed", "entry": entry_id,
+    });
+    let seq = p
+        .commit(vec![
+            entry_of(hello.clone()),
+            task(&pending),
+            submission(&placed),
+        ])
+        .await;
+    let read = p.0.entry(entry_id).await.unwrap().unwrap();
+    assert_eq!(read.commit_seq, seq);
+    same(Some(read.entry), &hello);
+    same(p.0.task(task_id).await.unwrap(), &pending);
+    same(p.0.submission(submission_id).await.unwrap(), &placed);
+
+    let answer: EntryId = p.id().await;
+    let running = json!({"state": {"status": "running", "checkpoint": {"phase": "effect"}}});
+    p.refused(vec![
+        task(&with(&pending, running)),
+        submission(&with(&placed, json!({"status": "done", "answer": answer}))),
+        entry(answer, root),
+        conversation(json!({"id": root})),
+    ])
+    .await;
+    same(p.0.task(task_id).await.unwrap(), &pending);
+    same(p.0.submission(submission_id).await.unwrap(), &placed);
+    assert_eq!(p.0.entry(answer).await.unwrap(), None);
+}
+
+pub async fn batches_are_stored_in_order_each_checked_against_the_ones_before(p: Probe<'_>) {
+    let root = p.root().await;
+    let [first, last] = p.ids().await;
+    let document: DocumentId = p.id().await;
+    let notes = json!({
+        "id": document, "kind": "batch.doc", "history": "latest", "fork": "initial",
+        "scope": {"kind": "conversation", "conversationId": root},
+    });
+    let batches = [
+        vec![entry(first, root), create(notes, 1, json!({"count": 1}))],
+        vec![delta(document, 1, json!([["s", ["count"], 2]]))],
+        vec![entry(last, root)],
+    ];
+    let stored = p.0.commit(&batches).await.unwrap();
+    assert_eq!(stored.refused, None);
+    assert!(stored.seqs.is_sorted_by(|a, b| a < b));
+    let [first_seq, _, last_seq] = stored.seqs[..] else {
+        panic!("three batches give three positions, not {:?}", stored.seqs)
+    };
+    assert_eq!(
+        p.0.entry(first).await.unwrap().unwrap().commit_seq,
+        first_seq
+    );
+    assert_eq!(p.0.entry(last).await.unwrap().unwrap().commit_seq, last_seq);
+    assert_eq!(
+        p.value(document, Point::Current).await,
+        Some(json!({"count": 2}))
+    );
+    assert!(p.commit(vec![entry(p.id().await, root)]).await > last_seq);
+}
+
+pub async fn the_first_refusal_keeps_the_batches_before_it_and_none_after(p: Probe<'_>) {
+    let root = p.root().await;
+    let [first, after] = p.ids().await;
+    let batches = [
+        vec![entry(first, root)],
+        vec![task(&pending_task(p.id().await, root)), entry(first, root)],
+        vec![entry(after, root)],
+    ];
+    let stored = p.0.commit(&batches).await.unwrap();
+    assert_eq!(stored.seqs.len(), 1);
+    assert_eq!(
+        stored.refused,
+        Some(Refusal::IdTaken(first.into(), RecordKind::Entry))
+    );
+    assert!(p.0.entry(first).await.unwrap().is_some());
+    assert_eq!(p.0.entry(after).await.unwrap(), None);
+    let tasks =
+        p.0.scan_tasks(TaskQuery::default(), 10, None)
+            .await
+            .unwrap();
+    assert_eq!(tasks.items, []);
+    p.commit(vec![entry(after, root)]).await;
+}
+
+pub async fn a_batch_that_is_wrong_in_itself_is_refused_like_any_other(p: Probe<'_>) {
+    let root = p.root().await;
+    let document: DocumentId = p.id().await;
+    let staged = json!({"id": document, "kind": "staged", "scope": {"kind": "session"}});
+    p.commit(vec![create(staged, 1, json!({"n": 1}))]).await;
+    let [first, second, after] = p.ids().await;
+    let retire = attnx_kernel::Write::RetireDocument(document);
+    let batches = [
+        vec![entry(first, root)],
+        vec![entry(second, root), retire.clone(), retire],
+        vec![entry(after, root)],
+    ];
+    let stored = p.0.commit(&batches).await.unwrap();
+    assert_eq!(stored.seqs.len(), 1);
+    assert_eq!(stored.refused, Some(Refusal::RetireRepeated(document)));
+    assert!(p.0.entry(first).await.unwrap().is_some());
+    assert_eq!(p.0.entry(second).await.unwrap(), None);
+    assert_eq!(p.0.entry(after).await.unwrap(), None);
+    assert_eq!(
+        p.value(document, Point::Current).await,
+        Some(json!({"n": 1}))
+    );
+}
+
+pub async fn a_copy_reads_what_the_batches_before_it_left(p: Probe<'_>) {
+    let root = p.root().await;
+    let [child, later]: [ConversationId; 2] = p.ids().await;
+    let [source, copied, refused]: [DocumentId; 3] = p.ids().await;
+    let document = |id: DocumentId, conversation: ConversationId| {
+        json!({
+            "id": id, "kind": "batch.copy", "history": "rewindable", "fork": "asOf",
+            "scope": {"kind": "conversation", "conversationId": conversation},
+        })
+    };
+    let batches = [
+        vec![create(document(source, root), 1, json!({"count": 1}))],
+        vec![delta(source, 1, json!([["s", ["count"], 2]]))],
+        vec![
+            conversation(json!({"id": child})),
+            copy(document(copied, child), source, Point::Current),
+        ],
+    ];
+    let stored = p.0.commit(&batches).await.unwrap();
+    assert_eq!((stored.seqs.len(), stored.refused), (3, None));
+    assert_eq!(
+        p.value(copied, Point::Current).await,
+        Some(json!({"count": 2}))
+    );
+    let created = Point::At(stored.seqs[0]);
+    assert_eq!(p.value(source, created).await, Some(json!({"count": 1})));
+
+    let changes_its_source = vec![
+        conversation(json!({"id": later})),
+        copy(document(refused, later), source, Point::Current),
+        base(source, 1, json!({"count": 3})),
+    ];
+    assert_eq!(
+        p.refused(changes_its_source).await,
+        Refusal::SourceChanged(source)
+    );
+    assert_eq!(p.0.conversation(later).await.unwrap(), None);
+    assert_eq!(
+        p.value(source, Point::Current).await,
+        Some(json!({"count": 2}))
+    );
+}
+
+pub async fn every_kind_of_record_shares_one_id_space(p: Probe<'_>) {
+    let root = p.root().await;
+    p.commit(vec![entry(EntryId(100), root)]).await;
+    assert_eq!(p.id::<EntryId>().await, EntryId(101));
+    assert_eq!(
+        p.refused(vec![task(&pending_task(TaskId(100), root))])
+            .await,
+        Refusal::IdTaken(RawId(100), RecordKind::Entry)
+    );
+    p.commit(vec![entry(EntryId(MAX_NUMBER), root)]).await;
+    for _ in 0..2 {
+        assert!(matches!(p.0.mint_id().await, Err(StorageError::Failed(_))));
+    }
+}
+
+pub async fn a_closed_storage_answers_nothing(p: Probe<'_>) {
+    p.root().await;
+    p.0.close().await.unwrap();
+    assert!(p.0.conversation(ROOT_CONVERSATION).await.is_err());
+    assert!(
+        p.0.commit(&[vec![conversation(json!({"id": 2}))]])
+            .await
+            .is_err()
+    );
+    assert!(p.0.mint_id().await.is_err());
+}

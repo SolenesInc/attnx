@@ -1,0 +1,11 @@
+{
+  "name": "attnx-durable-object-tests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "devDependencies": {
+    "workerd": "1.20261217.1"
+  }
+}

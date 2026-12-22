@@ -1,0 +1,8 @@
+{
+  "name": "attnx-durable-object-tests",
+  "main": "build/index.js",
+  "no_bundle": true,
+  "compatibility_date": "2026-11-01",
+  "durable_objects": { "bindings": [{ "name": "SESSIONS", "class_name": "Session" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Session"] }]
+}
