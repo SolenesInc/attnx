@@ -9,16 +9,17 @@ use futures::future::{LocalBoxFuture, Shared};
 use serde_json::Value;
 
 use crate::batch::{Batch, Write};
-use crate::document::{self, Document};
+use crate::document::{self, Document, Draft};
 use crate::ids::{ConversationId, ROOT_CONVERSATION, RawId, SubmissionId, TaskId};
 use crate::line::Line;
 use crate::records::{
-    ConversationRecord, DocumentAddress, NewDocument, Point, Scope, SubmissionRecord, TaskOutcome,
-    TaskRecord, TaskState,
+    ConversationRecord, DocumentAddress, History, LatestFork, Lifetime, NewDocument, Point, Scope,
+    SubmissionRecord, TaskOutcome, TaskRecord, TaskState,
 };
 use crate::storage::{Call, Records, Storage, StorageError, Stored};
 use crate::transaction::{Staged, Tx};
-use crate::work::{Live, Watchers, Work};
+use crate::watch::Watch;
+use crate::work::{Live, Watcher, Watchers, Work};
 
 /// How long a document that nobody uses stays in memory. pi-durable keeps them as long.
 const DOCUMENT_IDLE_MS: u64 = 10 * 60 * 1000;
@@ -76,6 +77,7 @@ struct Remembered {
     used_at: u64,
     /// Storage gives an older answer until it holds this commit.
     commit: u64,
+    watchers: Watchers,
 }
 
 /// The current life of a document.
@@ -84,6 +86,8 @@ pub(crate) struct Life {
     pub version: u32,
     pub value: Value,
     pub changes_since_whole: usize,
+    /// The document as storage has it, when it was shown with changes that are not stored.
+    pub stored: Option<Rc<Life>>,
 }
 
 /// Admitted commits on their way to storage. They are numbered in line order from 1.
@@ -166,20 +170,54 @@ impl Session {
         outcome
     }
 
-    /// The document as it is stored now, or none when nothing has created it.
+    /// The document as it is now, or none when there is none.
     pub async fn snapshot<T: Document>(&self, of: T::Of) -> Result<Option<T>, SessionError> {
+        self.watch(of).next().await
+    }
+
+    /// Shows the document each time it has changed.
+    pub fn watch<T: Document>(&self, of: T::Of) -> Watch<T> {
+        Watch::new(self.clone(), T::place(of))
+    }
+
+    /// Changes a document for those who watch it. Storage gets the change with the next commit
+    /// that opens the document, and a session that ends before that loses it. This is for what
+    /// changes often and costs little to lose, such as an answer that streams in.
+    ///
+    /// The document must exist, belong to a conversation, have no history and stay out of forks.
+    pub async fn show<T: Document>(
+        &self,
+        of: T::Of,
+        change: impl FnOnce(&mut T),
+    ) -> Result<(), SessionError> {
         let session = &*self.0;
         let place = T::place(of);
-        session.check_open()?;
-        let (life, admitted) = {
-            let _turn = session.line.turn().await;
-            session.check()?;
-            let life = session.life(&place.address(T::KIND)).await?;
-            (life, session.writer.borrow().admitted)
+        let Lifetime::Conversation(_, History::Latest(LatestFork::Initial)) = place.lifetime else {
+            return Err(document::rejected::<T>(
+                "its changes are stored before they are shown",
+            ));
         };
-        session.stored(admitted).await?;
-        life.map(|life| document::read(life.document.lifetime, &place, life.version, &life.value))
-            .transpose()
+        session.check_open()?;
+        let _turn = session.line.turn().await;
+        session.check()?;
+        let address = place.address(T::KIND);
+        let missing = || document::rejected::<T>("it does not exist");
+        let life = session.life(&address).await?.ok_or_else(missing)?;
+        let mut draft: T =
+            document::read(life.document.lifetime, &place, life.version, &life.value)?;
+        change(&mut draft);
+        let value = draft.value()?;
+        draft.require_readable(&value)?;
+        let stored = life.stored.clone().unwrap_or(life);
+        let shown = Life {
+            document: stored.document.clone(),
+            version: draft.version(),
+            value,
+            changes_since_whole: stored.changes_since_whole,
+            stored: Some(stored),
+        };
+        session.show(&address, shown);
+        Ok(())
     }
 
     /// Reads what is stored. Commits that are not stored yet do not show, and hold up the answer
@@ -304,6 +342,8 @@ impl Inner {
     fn end(&self, why: SessionError) -> SessionError {
         let why = self.writer.borrow_mut().ended.get_or_insert(why).clone();
         self.work.borrow().wake_everyone();
+        let documents = &self.memory.borrow().documents;
+        documents.values().for_each(|known| known.watchers.wake());
         why
     }
 
@@ -357,6 +397,47 @@ impl Inner {
             Poll::Pending
         })
         .await
+    }
+
+    /// Waits until the document differs from `shown`. Returns it with the commit that wrote it.
+    pub async fn differs(
+        &self,
+        address: &DocumentAddress,
+        shown: Option<&Option<Rc<Life>>>,
+        watcher: &Rc<Watcher>,
+    ) -> Result<(Option<Rc<Life>>, u64), SessionError> {
+        let same = |shown: &Option<Rc<Life>>, now: &Option<Rc<Life>>| {
+            shown.as_ref().map(|life| &life.value) == now.as_ref().map(|life| &life.value)
+        };
+        loop {
+            let found = poll_fn(|context| {
+                let mut memory = self.memory.borrow_mut();
+                let Some(known) = memory.documents.get_mut(address) else {
+                    return Poll::Ready(Ok::<_, SessionError>(None));
+                };
+                if shown.is_some_and(|shown| same(shown, &known.life)) {
+                    self.check()?;
+                    known.watchers.add(watcher, context.waker());
+                    return Poll::Pending;
+                }
+                known.used_at = self.now();
+                Poll::Ready(Ok(Some((known.life.clone(), known.commit))))
+            });
+            if let Some(found) = found.await? {
+                return Ok(found);
+            }
+            let _turn = self.line.turn().await;
+            self.check()?;
+            self.life(address).await?;
+        }
+    }
+
+    fn show(&self, address: &DocumentAddress, shown: Life) {
+        let mut memory = self.memory.borrow_mut();
+        let known = memory.documents.get_mut(address);
+        let known = known.expect("the document was just read");
+        known.life = Some(Rc::new(shown));
+        known.watchers.wake();
     }
 
     /// The newest record that a commit on its way to storage wrote.
@@ -419,6 +500,7 @@ impl Inner {
             life: life.clone(),
             used_at,
             commit: 0,
+            watchers: Watchers::default(),
         };
         let documents = &mut self.memory.borrow_mut().documents;
         documents.insert(address.clone(), remembered);
@@ -439,6 +521,7 @@ impl Inner {
             version: stored.version,
             value: stored.value,
             changes_since_whole: stored.deltas_since_base,
+            stored: None,
         })
     }
 
@@ -457,23 +540,24 @@ impl Inner {
         let mut writer = self.writer.borrow_mut();
         for write in &batch {
             if let Write::CopyDocument { document, .. } = write {
-                memory.documents.remove(&document.address());
+                let before = memory.documents.remove(&document.address());
+                before.iter().for_each(|known| known.watchers.wake());
             }
         }
         writer.pending.push(batch);
         writer.admitted += 1;
         let commit = writer.admitted;
         self.work.borrow_mut().admit(commit, tasks, &documents);
-        memory
-            .documents
-            .extend(documents.into_iter().map(|(address, life)| {
-                let remembered = Remembered {
-                    life,
-                    used_at,
-                    commit,
-                };
-                (address, remembered)
-            }));
+        for (address, life) in documents {
+            let remembered = Remembered {
+                life,
+                used_at,
+                commit,
+                watchers: Watchers::default(),
+            };
+            let before = memory.documents.insert(address, remembered);
+            before.iter().for_each(|known| known.watchers.wake());
+        }
     }
 
     fn forget_idle_documents(&self) {
@@ -484,8 +568,12 @@ impl Inner {
         }
         memory.next_sweep = now + DOCUMENT_IDLE_MS / 10;
         let stored = self.writer.borrow().stored;
-        memory.documents.retain(|_, remembered| {
-            remembered.commit > stored || now < remembered.used_at + DOCUMENT_IDLE_MS
+        memory.documents.retain(|_, known| {
+            let shown = |life: &Rc<Life>| life.stored.is_some();
+            known.commit > stored
+                || now < known.used_at + DOCUMENT_IDLE_MS
+                || known.watchers.any()
+                || known.life.as_ref().is_some_and(shown)
         });
     }
 
@@ -506,7 +594,7 @@ impl Inner {
         Ok(())
     }
 
-    async fn stored(&self, commit: u64) -> Result<(), SessionError> {
+    pub async fn stored(&self, commit: u64) -> Result<(), SessionError> {
         loop {
             let flight = {
                 let mut writer = self.writer.borrow_mut();

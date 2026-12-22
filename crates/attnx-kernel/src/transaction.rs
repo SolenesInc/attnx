@@ -587,14 +587,19 @@ impl<'s> Tx<'s> {
         unchanged: &Value,
         draft: &dyn Draft,
     ) -> Result<Option<Life>, SessionError> {
-        let (id, version, value) = (life.document.id, draft.version(), draft.value()?);
+        let (id, version, mut value) = (life.document.id, draft.version(), draft.value()?);
+        if value == *unchanged && life.version == version {
+            // The type of the draft may not know everything that the document holds.
+            value = life.value.clone();
+        }
+        let life = life.stored.as_deref().unwrap_or(life);
         let migrated = life.version != version;
-        if value == *unchanged && !migrated {
+        let ops = delta::diff(&life.value, &value);
+        if ops.is_empty() && !migrated {
             return Ok(None);
         }
         self.require_no_fork_source(id)?;
         draft.require_readable(&value)?;
-        let ops = delta::diff(&life.value, &value);
         let whole = migrated || draft.checkpoint(&ops, life.changes_since_whole);
         let (content, life) = if whole {
             let base = Base { version, value };
@@ -610,6 +615,7 @@ impl<'s> Tx<'s> {
                 version,
                 value,
                 changes_since_whole: life.changes_since_whole + 1,
+                stored: None,
             };
             (Content::Delta { version, ops }, life)
         };
@@ -670,6 +676,7 @@ impl Life {
             version: base.version,
             value: base.value,
             changes_since_whole: 0,
+            stored: None,
         }
     }
 }

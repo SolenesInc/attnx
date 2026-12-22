@@ -23,7 +23,6 @@ Nothing in attnx needs these yet:
 | `ownedTasks()`, `outcomes()` and `abortOwned()` for a task that runs | A task needs to find or stop its own work by other means than its checkpoint |
 | The `t` and `m` changes, which cut a string's start and reorder a list | A comparison of two values is slow or large without them |
 | Definitions that change while a session is open (`§5.1`) | A host loads extensions while it runs. Until then it opens the session again |
-| Deferred commits (`§4.1`) | Documents can be watched, because nobody sees a deferred change before that |
 
 ## Stored differently
 
@@ -57,5 +56,7 @@ sessions in `tests/pi-durable`.
 | How often in a row a task may be cut off | A setting, five unless the host says otherwise | Five |
 | A definition that cannot read what its own version stored, because its author changed a type and not the version | Runs, and the task ends as faulted when it fails | The task waits for a definition that can read it |
 | A signal with an empty key | Answers `invalid` | Is a key like any other |
+| A change that is shown before it is stored (`§4.1`) | A commit marked as deferred, stored after a second, on close, or with the next commit that opens the document | `Session::show`, which changes one document in memory. The next commit that opens the document stores it. Whoever shows changes also decides how often to commit them |
+| What a watch of a document answers (`§9.1`) | A handle that holds the present value and sends changes | `Watch::next`, which returns the whole document once it differs from the last answer |
 | When a document leaves memory after ten idle minutes | A timer, or the next commit | The next commit |
 | When a commit to a SQLite file survives a power cut | Later, at the next checkpoint | Before its caller hears that it is stored |

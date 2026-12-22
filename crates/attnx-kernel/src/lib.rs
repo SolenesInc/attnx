@@ -12,6 +12,7 @@ mod sqlite;
 mod storage;
 mod task;
 mod transaction;
+mod watch;
 mod work;
 
 pub use batch::{Base, Batch, Content, RecordKind, Refusal, Write};
@@ -29,3 +30,4 @@ pub use sqlite::{Sql, SqlValue, SqliteStorage};
 pub use storage::*;
 pub use task::{Run, Step, Task, TaskOwner, Tasks};
 pub use transaction::{Head, NewEntry, NewSubmission, Tx};
+pub use watch::Watch;

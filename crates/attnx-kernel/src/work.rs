@@ -90,6 +90,11 @@ impl Watchers {
         }
     }
 
+    pub fn any(&self) -> bool {
+        let watchers = self.0.borrow();
+        watchers.iter().any(|watcher| watcher.strong_count() > 0)
+    }
+
     pub fn wake(&self) {
         let watchers = self.0.take().into_iter();
         let present = watchers.filter_map(|watcher| watcher.upgrade());
