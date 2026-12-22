@@ -1,0 +1,528 @@
+//! What the tools do on a real machine.
+
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+
+use attnx::{Bash, LocalFiles, SystemClock};
+use attnx_agent::{Agent, Host, Input};
+use attnx_models::{Message, Part, Scripted, ToolResultMessage, Turn};
+use attnx_tools::{bash, file_tools};
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
+use image::{DynamicImage, ImageFormat, RgbImage};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::task::spawn_blocking;
+
+/// A folder with an agent that does as it is told.
+struct Desk {
+    folder: TempDir,
+    session: TempDir,
+}
+
+impl Desk {
+    fn new() -> Self {
+        Desk {
+            folder: tempfile::tempdir().unwrap(),
+            session: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        self.folder.path()
+    }
+
+    fn put(&self, name: &str, content: impl AsRef<[u8]>) {
+        fs::write(self.path().join(name), content).unwrap();
+    }
+
+    fn get(&self, name: &str) -> String {
+        fs::read_to_string(self.path().join(name)).unwrap()
+    }
+
+    async fn agent(&self, model: Rc<Scripted>) -> Agent {
+        let mut host = Host::default()
+            .provider(model)
+            .tool(bash(Rc::new(Bash::default().hide("PATH_TO_NOWHERE"))));
+        for tool in file_tools(Rc::new(LocalFiles)) {
+            host = host.tool(tool);
+        }
+        let storage = attnx_sqlite::open(self.session.path().join("session.db")).unwrap();
+        let agent = Agent::open(storage, SystemClock, host).await.unwrap();
+        let folder = self.path().to_str().unwrap().to_string();
+        let chat = agent.root();
+        let configured = chat.configure(|settings| {
+            settings.model = Some("scripted/one".parse().unwrap());
+            settings.cwd = Some(folder);
+        });
+        configured.await.unwrap();
+        agent
+    }
+
+    /// Makes the calls at once, and returns their results in the same order.
+    async fn all(&self, calls: Vec<(&str, Value)>) -> Vec<ToolResultMessage> {
+        let calls = calls.into_iter().enumerate();
+        let turn = calls.fold(Turn::default(), |turn, (at, (name, arguments))| {
+            turn.and_call(&at.to_string(), name, arguments)
+        });
+        let model = Rc::new(Scripted::new([turn, Turn::say("Done.")]));
+        let agent = self.agent(model.clone()).await;
+        let chat = agent.root();
+        chat.submit(Input::text("go")).await.unwrap();
+        agent.runner().drive().await.unwrap();
+        agent.session().close().await.unwrap();
+        let requests = model.requests();
+        let results = requests[1]
+            .messages
+            .iter()
+            .rev()
+            .map_while(|message| match message {
+                Message::ToolResult(result) => Some(result.clone()),
+                _ => None,
+            });
+        let mut results: Vec<_> = results.collect();
+        results.reverse();
+        results
+    }
+
+    async fn one(&self, name: &str, arguments: Value) -> ToolResultMessage {
+        self.all(vec![(name, arguments)]).await.remove(0)
+    }
+
+    fn pipe(&self, name: &str) -> PathBuf {
+        let path = self.path().join(name);
+        let made = Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        path
+    }
+
+    /// Makes a pipe that shows whether a command lives. The command opens it with
+    /// `exec 3>pulse; echo ready >&3`.
+    fn pulse(&self) -> Pulse {
+        let path = self.pipe("pulse");
+        Pulse(spawn_blocking(move || {
+            let mut pipe = File::open(path).unwrap();
+            let mut ready = [0; 6];
+            pipe.read_exact(&mut ready).unwrap();
+            assert_eq!(&ready, b"ready\n");
+            pipe
+        }))
+    }
+}
+
+struct Pulse(tokio::task::JoinHandle<File>);
+
+impl Pulse {
+    /// Waits until the command is ready.
+    async fn felt(self) -> Alive {
+        Alive(self.0.await.unwrap())
+    }
+}
+
+struct Alive(File);
+
+impl Alive {
+    /// Waits until everything that the command started has ended, and returns its last words.
+    async fn ended(mut self) -> String {
+        let last = spawn_blocking(move || {
+            let mut last = String::new();
+            self.0.read_to_string(&mut last).unwrap();
+            last
+        });
+        last.await.unwrap()
+    }
+}
+
+/// The file with all of the output, which a test must delete.
+fn full_output(result: &ToolResultMessage) -> PathBuf {
+    let text = texts(result)[1];
+    let (_, path) = text.split_once(" All of it is in ").unwrap();
+    path[..path.find(".log").unwrap() + 4].into()
+}
+
+fn texts(result: &ToolResultMessage) -> Vec<&str> {
+    let parts = result.content.iter().map(|part| match part {
+        Part::Text { text } => text.as_str(),
+        Part::Image { .. } => "<image>",
+    });
+    parts.collect()
+}
+
+#[tokio::test]
+async fn read_shows_the_lines_that_are_asked_for() {
+    let desk = Desk::new();
+    let numbers: String = (1..=5000).map(|number| format!("{number}\n")).collect();
+    desk.put("numbers", &numbers);
+    desk.put("wide", format!("{}\nend\n", "é".repeat(40_000)));
+    desk.put("empty", "");
+    desk.put("short", "\u{feff}a\r\nb");
+    let read = |arguments| ("read", arguments);
+    let results = desk
+        .all(vec![
+            read(json!({"path": "numbers"})),
+            read(json!({"path": "numbers", "offset": 4999})),
+            read(json!({"path": "numbers", "offset": 10, "limit": 2})),
+            read(json!({"path": "numbers", "offset": 5001})),
+            read(json!({"path": "wide"})),
+            read(json!({"path": "wide", "offset": 2})),
+            read(json!({"path": "empty"})),
+            read(json!({"path": "short"})),
+            read(json!({"path": "missing"})),
+            read(json!({"path": "."})),
+        ])
+        .await;
+    let results: Vec<_> = results
+        .iter()
+        .map(|result| (texts(result), result.is_error))
+        .collect();
+    let first: Vec<&str> = numbers.split_inclusive('\n').take(2000).collect();
+    let note = "These are lines 1 to 2000 of 5000. Go on with offset 2001.";
+    assert_eq!(results[0], (vec![&*first.concat(), note], false));
+    assert_eq!(results[1], (vec!["4999\n5000\n"], false));
+    let note = "These are lines 10 to 11 of 5000. Go on with offset 12.";
+    assert_eq!(results[2], (vec!["10\n11\n", note], false));
+    let beyond = "The file has 5000 lines, so there is no line 5001.";
+    assert_eq!(results[3], (vec![beyond], true));
+    assert_eq!(results[4].0[0].len(), 50 * 1024);
+    let long = "Line 1 is longer than 50 KB, and this is its start. Get the rest with bash.";
+    assert_eq!(results[4].0[1], long);
+    assert_eq!(results[5], (vec!["end\n"], false));
+    assert_eq!(results[6], (vec!["The file is empty."], false));
+    assert_eq!(results[7], (vec!["a\r\nb"], false));
+    let missing = "Could not read missing: there is no such file.";
+    assert_eq!(results[8], (vec![missing], true));
+    assert!(results[9].1, "{:?}", results[9]);
+}
+
+#[tokio::test]
+async fn read_cuts_a_long_text_between_two_lines() {
+    let desk = Desk::new();
+    let line = format!("{}\n", "x".repeat(999));
+    desk.put("log", line.repeat(100));
+    let result = desk.one("read", json!({"path": "log"})).await;
+    let note = "These are lines 1 to 51 of 100. Go on with offset 52.";
+    assert_eq!(texts(&result), [line.repeat(51).trim_end(), note]);
+}
+
+#[tokio::test]
+async fn read_finds_a_file_whose_name_is_spelled_a_little_differently() {
+    let desk = Desk::new();
+    desk.put("Shot at 9.41.00\u{202f}AM.txt", "one");
+    desk.put("Capture d\u{2019}e\u{301}cran.txt", "two");
+    let one = json!({"path": "Shot at 9.41.00 AM.txt"});
+    let two = json!({"path": "Capture d'écran.txt"});
+    desk.put("My notes.txt", "three");
+    let three = json!({"path": "My\u{a0}notes.txt"});
+    let results = desk.all([one, two, three].map(|path| ("read", path)).into());
+    let results = results.await;
+    assert_eq!(texts(&results[0]), ["one"]);
+    assert_eq!(texts(&results[1]), ["two"]);
+    assert_eq!(texts(&results[2]), ["three"]);
+}
+
+fn picture(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
+    // Noise does not compress, like the photo or the busy screen that is too large to send.
+    let mut seed = 1_u32;
+    let noise = RgbImage::from_fn(width, height, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgb(seed.to_be_bytes()[..3].try_into().unwrap())
+    });
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::from(noise)
+        .write_to(&mut bytes, format)
+        .unwrap();
+    bytes.into_inner()
+}
+
+#[tokio::test]
+async fn read_makes_an_image_as_small_as_models_take_it() {
+    let desk = Desk::new();
+    desk.put("small.png", picture(30, 20, ImageFormat::Png));
+    desk.put("screen.png", picture(3000, 1500, ImageFormat::Png));
+    desk.put("moving.gif", picture(30, 20, ImageFormat::Gif));
+    desk.put("broken.png", &picture(30, 20, ImageFormat::Png)[..60]);
+    desk.put("tall.png", picture(1, 5000, ImageFormat::Png));
+    desk.put("turned.jpg", turned(picture(30, 20, ImageFormat::Jpeg)));
+    let names = [
+        "small.png",
+        "screen.png",
+        "moving.gif",
+        "broken.png",
+        "tall.png",
+        "turned.jpg",
+    ];
+    let calls = names.map(|name| ("read", json!({"path": name})));
+    let results = desk.all(calls.into()).await;
+    let image = |at: usize| match &results[at].content[1] {
+        Part::Image { data, mime_type } => {
+            assert!(data.len() <= 4_500_000, "{} bytes", data.len());
+            let image = image::load_from_memory(&BASE64_STANDARD.decode(data).unwrap()).unwrap();
+            (mime_type.as_str(), image.width(), image.height())
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(image(0), ("image/png", 30, 20));
+    assert_eq!(
+        texts(&results[0])[0],
+        "The image small.png, 30 x 20 pixels."
+    );
+    assert_eq!(image(1), ("image/jpeg", 2000, 1000));
+    let note = "The image screen.png, 3000 x 1500 pixels. You see it at 2000 x 1000. Multiply a \
+                position in it by 1.500 to get the one in the file.";
+    assert_eq!(texts(&results[1])[0], note);
+    assert_eq!(image(2), ("image/png", 30, 20));
+    assert!(results[3].is_error);
+    assert_eq!(image(4), ("image/png", 1, 2000));
+    let note = texts(&results[4])[0];
+    assert!(note.contains("by 2.500 "), "{note}");
+    assert_eq!(image(5), ("image/jpeg", 20, 30));
+}
+
+/// A photo whose camera was held on its side.
+fn turned(photo: Vec<u8>) -> Vec<u8> {
+    let exif =
+        b"\xff\xe1\0\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    [&photo[..2], exif, &photo[2..]].concat()
+}
+
+#[tokio::test]
+async fn read_refuses_an_image_that_no_memory_holds() {
+    let desk = Desk::new();
+    let mut image = picture(30, 20, ImageFormat::Png);
+    // The width, the height and the checksum in the header of a PNG.
+    image[16..20].copy_from_slice(&300_000_u32.to_be_bytes());
+    image[20..24].copy_from_slice(&300_000_u32.to_be_bytes());
+    let sum = checksum(&image[12..29]);
+    image[29..33].copy_from_slice(&sum.to_be_bytes());
+    desk.put("huge.png", image);
+    let result = desk.one("read", json!({"path": "huge.png"})).await;
+    let why = "Could not read the image huge.png: Memory limit exceeded.";
+    assert_eq!(texts(&result), [why]);
+}
+
+/// The CRC-32 of PNG.
+fn checksum(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(u32::MAX, |sum, byte| {
+        (0..8).fold(sum ^ u32::from(*byte), |sum, _| match sum & 1 {
+            1 => (sum >> 1) ^ 0xEDB8_8320,
+            _ => sum >> 1,
+        })
+    })
+}
+
+#[tokio::test]
+async fn files_that_are_none_are_left_alone() {
+    let desk = Desk::new();
+    desk.pipe("pipe");
+    let edits = json!([{"old_text": "a", "new_text": "b"}]);
+    let results = desk
+        .all(vec![
+            ("read", json!({"path": "pipe"})),
+            ("write", json!({"path": "pipe", "content": "a"})),
+            ("edit", json!({"path": "pipe", "edits": edits})),
+            ("write", json!({"path": ".", "content": "a"})),
+        ])
+        .await;
+    for (result, why) in results.iter().zip([
+        "Could not read pipe: it is no regular file.",
+        "Could not write pipe: it is no regular file.",
+        "Could not read pipe: it is no regular file.",
+        "Could not write .: it is a folder.",
+    ]) {
+        assert_eq!(texts(result), [why]);
+    }
+}
+
+#[tokio::test]
+async fn a_file_keeps_its_nature_when_its_content_changes() {
+    let desk = Desk::new();
+    desk.put("script", "old");
+    desk.put("twin", "old");
+    let path = |name: &str| desk.path().join(name);
+    fs::set_permissions(path("script"), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::hard_link(path("twin"), path("other twin")).unwrap();
+    symlink("script", path("link")).unwrap();
+    let write = |name: &str| ("write", json!({"path": name, "content": "new"}));
+    desk.all(vec![write("link"), write("twin")]).await;
+    assert_eq!(desk.get("script"), "new");
+    let mode = fs::metadata(path("script")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o750);
+    assert!(path("link").is_symlink());
+    assert_eq!(desk.get("other twin"), "new");
+}
+
+#[tokio::test]
+async fn write_and_edit_change_files() {
+    let desk = Desk::new();
+    desk.put("notes", "one\ntwo\nthree\n");
+    let edit = |old: &str, new: &str| {
+        let edits = json!([{"old_text": old, "new_text": new}]);
+        ("edit", json!({"path": "notes", "edits": edits}))
+    };
+    let new = ("write", json!({"path": "a/b/new", "content": "hello"}));
+    let calls = vec![
+        new,
+        edit("one", "1"),
+        edit("two", "2"),
+        edit("three", "3"),
+        edit("x", "y"),
+    ];
+    let results = desk.all(calls).await;
+    assert_eq!(texts(&results[0]), ["Wrote a/b/new."]);
+    assert_eq!(desk.get("a/b/new"), "hello");
+    assert_eq!(texts(&results[1]), ["Edited notes."]);
+    assert_eq!(desk.get("notes"), "1\n2\n3\n");
+    let patch = results[1].details.as_ref().unwrap()["patch"]
+        .as_str()
+        .unwrap();
+    assert!(patch.starts_with("--- notes\n+++ notes\n@@ "), "{patch}");
+    assert!(patch.contains("-one\n+1\n"), "{patch}");
+    let why = "Did not change notes: the old_text is not in the file.";
+    assert!(texts(&results[4])[0].starts_with(why));
+}
+
+#[tokio::test]
+async fn edit_leaves_a_file_alone_that_is_no_text() {
+    let desk = Desk::new();
+    desk.put("data", b"a\xff");
+    let edits = json!([{"old_text": "a", "new_text": "b"}]);
+    let result = desk
+        .one("edit", json!({"path": "data", "edits": edits}))
+        .await;
+    assert_eq!(
+        texts(&result),
+        ["Could not edit data: it is not a UTF-8 text."]
+    );
+    assert_eq!(fs::read(desk.path().join("data")).unwrap(), b"a\xff");
+}
+
+#[tokio::test]
+async fn bash_tells_what_a_command_put_out_and_how_it_ended() {
+    let desk = Desk::new();
+    let run = |command: &str| ("bash", json!({"command": command}));
+    let results = desk
+        .all(vec![
+            run("echo out; echo err >&2; echo \"it's $0\"; pwd -P"),
+            run("echo no; exit 3"),
+            run("true"),
+            run("cat"),
+            run("kill -9 $$"),
+            ("bash", json!({"command": "sleep 0.01; echo", "timeout": 0})),
+        ])
+        .await;
+    let folder = desk.path().canonicalize().unwrap();
+    let all = format!("out\nerr\nit's bash\n{}\n", folder.display());
+    assert_eq!(texts(&results[0]), [all]);
+    assert_eq!(
+        texts(&results[1]),
+        ["no\n", "The command ended with exit code 3."]
+    );
+    assert_eq!(results[1].details, Some(json!({"exitCode": 3})));
+    assert!(results[1].is_error);
+    assert_eq!(texts(&results[2]), ["The command put nothing out."]);
+    assert!(!results[2].is_error);
+    assert_eq!(texts(&results[3]), ["The command put nothing out."]);
+    assert_eq!(
+        texts(&results[4]),
+        ["The command ended with exit code 137."]
+    );
+    assert_eq!(texts(&results[5]), ["\n"]);
+}
+
+#[tokio::test]
+async fn bash_keeps_all_of_a_long_output_in_a_file() {
+    let desk = Desk::new();
+    let result = desk.one("bash", json!({"command": "seq 100000"})).await;
+    let [end, note] = texts(&result)[..] else {
+        panic!("{result:?}");
+    };
+    assert!(end.starts_with("98001\n") && end.ends_with("\n100000\n"));
+    let (note, _) = note.split_once(" All of it is in ").unwrap();
+    let numbers: String = (1..=100_000).map(|number| format!("{number}\n")).collect();
+    let before = numbers.len() - end.len();
+    let expected = format!(
+        "This is only the end of the output. 98000 lines and {before} bytes came before it."
+    );
+    assert_eq!(note, expected);
+    let path = full_output(&result);
+    assert_eq!(fs::read_to_string(&path).unwrap(), numbers);
+    fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn a_program_can_go_on_after_its_command() {
+    let desk = Desk::new();
+    let pulse = desk.pulse();
+    let stop = desk.pipe("stop");
+    let program = "(exec 3>pulse; echo ready >&3; read -r word <stop; echo \"$word\" >&3)";
+    let command = format!("{program} >log 2>&1 & echo ok");
+    let result = desk.one("bash", json!({"command": command})).await;
+    assert_eq!(texts(&result), ["ok\n"]);
+    let alive = pulse.felt().await;
+    let told = spawn_blocking(move || File::create(stop).unwrap().write_all(b"bye\n"));
+    told.await.unwrap().unwrap();
+    assert_eq!(alive.ended().await, "bye\n");
+}
+
+#[tokio::test]
+async fn bash_does_not_wait_for_a_program_that_keeps_the_output() {
+    let desk = Desk::new();
+    let run = |command: &str| ("bash", json!({"command": command}));
+    // The second one ends when nobody reads its output.
+    let quiet = run("sleep 1000 & echo $!");
+    let results = desk.all(vec![quiet, run("yes & echo ok")]).await;
+    let sleeper = texts(&results[0])[0].trim();
+    let stopped = Command::new("kill").arg(sleeper).status().unwrap();
+    assert!(stopped.success());
+    for result in &results {
+        let note = "Something that the command started still runs.";
+        let texts = texts(result);
+        assert!(texts.last().unwrap().contains(note), "{texts:?}");
+        assert_eq!(result.details, Some(json!({"exitCode": 0})));
+    }
+    fs::remove_file(full_output(&results[1])).unwrap();
+}
+
+#[tokio::test]
+async fn bash_stops_a_command_that_takes_too_long_with_all_that_it_started() {
+    let desk = Desk::new();
+    let pulse = desk.pulse();
+    let command = "exec 3>pulse; echo ready >&3; echo begun; set -m; sleep 1000 & wait";
+    let results = desk
+        .all(vec![
+            ("bash", json!({"command": command, "timeout": 0.5})),
+            ("bash", json!({"command": "yes", "timeout": 0.5})),
+        ])
+        .await;
+    let note = "The command took longer than 0.5 seconds and was stopped.";
+    assert_eq!(texts(&results[0]), ["begun\n", note]);
+    let noisy = texts(&results[1])[1];
+    assert!(noisy.ends_with(note), "{noisy}");
+    fs::remove_file(full_output(&results[1])).unwrap();
+    assert_eq!(pulse.felt().await.ended().await, "");
+}
+
+#[tokio::test]
+async fn an_abort_stops_a_command_with_all_that_it_started() {
+    let desk = Desk::new();
+    let pulse = desk.pulse();
+    let command = "exec 3>pulse; echo ready >&3; set -m; sleep 1000 & wait";
+    let turn = Turn::call("a", "bash", json!({"command": command}));
+    let agent = desk.agent(Rc::new(Scripted::new([turn]))).await;
+    let chat = agent.root();
+    chat.submit(Input::text("go")).await.unwrap();
+    let abort = async {
+        let alive = pulse.felt().await;
+        chat.abort().await.unwrap();
+        chat.wait_until_idle().await.unwrap();
+        assert_eq!(alive.ended().await, "");
+    };
+    tokio::select! {
+        error = agent.runner().serve() => panic!("{error}"),
+        () = abort => {}
+    }
+}

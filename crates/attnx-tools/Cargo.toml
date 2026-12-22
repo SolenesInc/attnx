@@ -1,0 +1,20 @@
+[package]
+name = "attnx-tools"
+description = "Tools for coding: read, write, edit and bash, on a machine that the host gives"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+attnx-agent.workspace = true
+attnx-models.workspace = true
+base64 = "0.23"
+futures.workspace = true
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+serde.workspace = true
+serde_json.workspace = true
+similar = "3"
+thiserror.workspace = true
+unicode-normalization = "0.1"

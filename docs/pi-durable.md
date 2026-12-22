@@ -23,6 +23,12 @@ Nothing in attnx needs these yet:
 | `ownedTasks()`, `outcomes()` and `abortOwned()` for a task that runs | A task needs to find or stop its own work by other means than its checkpoint |
 | The `t` and `m` changes, which cut a string's start and reorder a list | A comparison of two values is slow or large without them |
 | Definitions that change while a session is open (`§5.1`) | A host loads extensions while it runs. Until then it opens the session again |
+| Extensions and the hooks of a run: `onYield`, `afterTools`, `afterRun` (`§8`) | A host wants to change what a run does, not only to give it tools and instructions |
+| Compaction, `reset`, handoff, and edits of the context | A conversation outgrows a model's context. Until then the run ends with the provider's error |
+| Writes, which are entries that wait for the end of a run, and entries that only people see | A host has something to add that is not a message |
+| Tools that call tools, tools that end later than their call, and rounds that run one call after the other | Code mode, for the first of them |
+| `maxTurns` | A host wants to limit a run by its number of model calls |
+| A cost for each model call | A host needs it here. The events and the totals hold the tokens |
 
 ## Stored differently
 
@@ -59,4 +65,26 @@ sessions in `tests/pi-durable`.
 | A change that is shown before it is stored (`§4.1`) | A commit marked as deferred, stored after a second, on close, or with the next commit that opens the document | `Session::show`, which changes one document in memory. The next commit that opens the document stores it. Whoever shows changes also decides how often to commit them |
 | What a watch of a document answers (`§9.1`) | A handle that holds the present value and sends changes | `Watch::next`, which returns the whole document once it differs from the last answer |
 | When a document leaves memory after ten idle minutes | A timer, or the next commit | The next commit |
+| Two processes that open one session | Is forbidden, and nothing checks it | The second one cannot open a SQLite file |
 | When a commit to a SQLite file survives a power cut | Later, at the next checkpoint | Before its caller hears that it is stored |
+| What a definition does for a task that ends as faulted | The harness settles what it knows of | `Task::faulted`, which runs in the commit that ends the task |
+
+The agent:
+
+| What | pi-durable | attnx |
+| --- | --- | --- |
+| Messages that steer a run | One joins after each round of tools, unless a setting says all | All that wait join after the round, so the model sees them together |
+| Messages that wait when a run ends | The first that steers and the first that follows up share the next run | Those that steer share the next run, and those that follow up get a run each after it |
+| A message sent after an abort, while the run still ends | Waits until another message comes | Starts the next run |
+| Why an input has no answer, when a person took it back or the run was cut off too often | `aborted`, `restart_limit` | `withdrawn`, `faulted` |
+| Which tools run again after a crash | Those that say `replay: "safe"`. None of its own tools does | Those whose `can_repeat` says so, which is only `read` |
+| A command that runs when its process is killed | Its specification has no rule | Stops at once, because a watcher beside it hears that attnx is gone |
+| What stops with a command | Its process group | Also what the group started in groups of its own, as `timeout` does |
+| A program that a command leaves running | Its output belongs to the command until it is silent for 100 ms | It has 100 ms in all. If it still holds the output then, the model hears that this output is lost |
+| What the model hears of a command's output after a crash | The part that was stored | The same. It is at most a second old |
+| Where the machine and the network come from | The harness gives each tool an environment | Tools and providers bring their own, so the agent knows of neither |
+| `edit` when a text only matches loosely | Compares all edits loosely, and counts how often a text occurs loosely | The same, but a text that matches exactly is counted exactly |
+| `edit` in a file with mixed line ends | Gives all lines the first line's end | Changes only the lines that it touches |
+| `edit` in a file that is not UTF-8 | Replaces what it cannot read | Refuses |
+| A pipe or a device as a file | Is opened, which can wait for ever | Is refused |
+| Images for the model | Up to 2,000 px and 4.5 MiB, or what the model's entry in the catalog says | Up to 2,000 px and 4.5 MB for every model. A GIF becomes a still PNG, because OpenAI takes no other. A BMP is a file like any other |
