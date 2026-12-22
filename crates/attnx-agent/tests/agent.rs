@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use attnx_agent::*;
 use attnx_kernel::{
-    Clock, EntryId, EntryRecord, InputProgress, NewEntry, SessionError, SubmissionId,
+    Clock, Delivery, EntryId, EntryRecord, InputProgress, NewEntry, SessionError, SubmissionId,
     SubmissionProgress, Unanswered,
 };
 use attnx_models::*;
@@ -45,7 +45,7 @@ impl Lab {
         let model = Rc::new(Scripted::new(turns));
         let host = Host::default()
             .provider(model.clone())
-            .section(Section::new("instructions", |_| "Be brief.".into()))
+            .section(Section::new("style", |_| "Be brief.".into()))
             .telemetry(Telemetry::to({
                 let events = record.events.clone();
                 move |event| events.borrow_mut().push(event)
@@ -235,7 +235,7 @@ fn line(message: &Message) -> String {
     }
 }
 
-const SYSTEM: &str = "system instructions=Be brief. +echo +nap +look";
+const SYSTEM: &str = "system style=Be brief. +echo +nap +look";
 
 /// A tool whose arguments say what it does. `look` can run again after a crash.
 struct Bench {
@@ -426,6 +426,18 @@ fn a_call_that_failed_is_made_again_after_a_wait_that_doubles() {
 }
 
 #[test]
+fn an_answer_whose_calls_cannot_be_told_apart_is_made_again() {
+    let twins = nap("a", "one", 100).and_call("a", "nap", json!({}));
+    let lab = Lab::new([twins, Turn::say("Done.")]);
+    let id = lab.say("go");
+    let retry = lab.live().attempt.unwrap().retry.unwrap();
+    assert_eq!(retry.error, "the model gave two calls the ID a");
+    assert!(lab.live().tools.is_empty());
+    lab.pass(2000);
+    assert_eq!(lab.answer(id), "model Done.");
+}
+
+#[test]
 fn a_run_fails_when_no_retry_can_help() {
     let after = |retry_after| {
         let message = "no".into();
@@ -447,7 +459,7 @@ fn a_run_fails_when_no_retry_can_help() {
         too_often.pass(wait);
     }
     for (lab, id) in [hopeless, too_long, too_often].into_iter().zip(ids) {
-        assert_eq!(lab.why(id), ("model_error".into(), Some("no".into())));
+        assert_eq!(lab.why(id), ("modelError".into(), Some("no".into())));
         let failure = lab.live().failure.unwrap();
         assert_eq!(failure.reason, RunEnd::ModelError);
         assert_eq!(failure.detail.as_deref(), Some("no"));
@@ -477,7 +489,7 @@ fn a_run_needs_a_model_and_something_to_answer() {
     let lab = Lab::new([Turn::say("Hello.")]);
     lab.configure(|settings| settings.model = None);
     let id = lab.say("hi");
-    assert_eq!(lab.why(id).0, "no_model");
+    assert_eq!(lab.why(id).0, "noModel");
     lab.configure(|settings| settings.model = Some("nobody/two".parse().unwrap()));
     lab.machine.run(lab.chat().go_on()).unwrap();
     lab.machine.work();
@@ -786,6 +798,83 @@ fn a_fork_before_a_result_does_not_claim_that_the_call_did_nothing() {
     assert_eq!(lab.seen()[3], unknown);
 }
 
+/// A lab where only `look` runs without a person's word. The model calls `nap` and `look`.
+fn careful(turns: impl IntoIterator<Item = Turn>) -> (Lab, SubmissionId) {
+    let both = nap("a", "one", 100).and_call("b", "look", json!({"text": "two"}));
+    let lab = Lab::new([both].into_iter().chain(turns));
+    lab.configure(|settings| settings.free_tools = Some(vec!["look".into()]));
+    let id = lab.say("go");
+    assert_eq!(*lab.record.tools.borrow(), ["two began"]);
+    (lab, id)
+}
+
+fn decide(lab: &Lab, decision: Decision) -> Delivery {
+    let call = lab.live().tools[0].task;
+    let delivery = lab.machine.run(lab.chat().decide(call, decision));
+    lab.machine.work();
+    delivery.unwrap()
+}
+
+#[test]
+fn a_call_waits_for_a_persons_word_also_over_a_crash() {
+    let (lab, id) = careful([]);
+    let lab = lab.crash([Turn::say("Both.")]);
+    lab.pass(1_000_000);
+    assert_eq!(lab.live().tools[0].status, SlotStatus::Asking);
+    assert_eq!(decide(&lab, Decision::Allow), Delivery::Delivered);
+    assert_eq!(lab.live().tools[0].status, SlotStatus::Running);
+    let words = "Too late.".into();
+    let late = decide(&lab, Decision::Refuse { words });
+    assert_eq!(late, Delivery::Duplicate);
+    lab.pass(100);
+    assert_eq!(lab.answer(id), "model Both.");
+    let calls = "model nap#a look#b";
+    assert_eq!(lab.seen()[2..], [calls, "tool#a one", "tool#b two"]);
+}
+
+#[test]
+fn a_decision_that_a_crash_follows_still_counts() {
+    let (lab, _) = careful([]);
+    let call = lab.live().tools[0].task;
+    let chat = lab.chat();
+    lab.machine.run(chat.decide(call, Decision::Allow)).unwrap();
+    let lab = lab.crash([]);
+    assert_eq!(*lab.record.tools.borrow(), ["two began", "one began"]);
+}
+
+#[test]
+fn a_model_hears_why_its_call_was_refused() {
+    let (lab, id) = careful([Turn::say("I see.")]);
+    lab.events();
+    let words = "Not on a Friday.".into();
+    decide(&lab, Decision::Refuse { words });
+    assert_eq!(lab.answer(id), "model I see.");
+    assert_eq!(
+        lab.seen()[3..],
+        ["tool#a error Not on a Friday.", "tool#b two"]
+    );
+    let refused = Event::ToolCalled {
+        conversation: lab.chat().id(),
+        tool: Some("nap".into()),
+        end: ToolCallEnd::Refused,
+        milliseconds: 0,
+        output_bytes: 16,
+    };
+    assert_eq!(lab.events()[0], refused);
+    assert_eq!(*lab.record.tools.borrow(), ["two began"]);
+}
+
+#[test]
+fn an_abort_ends_a_call_that_waits_for_a_persons_word() {
+    let (lab, id) = careful([]);
+    lab.machine.run(lab.chat().abort()).unwrap();
+    lab.machine.work();
+    assert_eq!(lab.why(id).0, "aborted");
+    let last = lab.transcript().pop().unwrap();
+    assert_eq!(last, "tool#a error nap was aborted before it began.");
+    assert_eq!(lab.live().run, None);
+}
+
 #[test]
 fn telemetry_tells_what_happened_and_none_of_what_was_said() {
     const SECRET: &str = "MARKER";
@@ -869,7 +958,7 @@ fn telemetry_tells_how_each_run_ended() {
     });
     sent.unwrap();
     lab.machine.work();
-    let ends = ["model_error", "answered", "answered", "aborted", "answered"];
+    let ends = ["modelError", "answered", "answered", "aborted", "answered"];
     assert_eq!(runs(&lab), ends.map(|end| ["started", end]).concat());
 }
 

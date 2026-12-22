@@ -4,11 +4,11 @@ use attnx_kernel::{
     ConversationId, EntryId, NewEntry, SessionError, Settlement, SubmissionId, TaskOwner, Tx,
     Unanswered,
 };
-use attnx_models::{AssistantMessage, Message, StopReason, UserMessage};
-use attnx_telemetry::{Event, RunEnd};
+use attnx_models::{AssistantMessage, Message, StopReason, Usage, UserMessage};
+use attnx_telemetry::RunEnd;
 use serde_json::json;
 
-use crate::documents::{Inbox, Live, LiveRun, Mode, Queued, RunFailure, Totals};
+use crate::documents::{Inbox, Live, LiveRun, Mode, Note, Queued, RunFailure, RunReport, Totals};
 use crate::generation::{Generation, GenerationInput};
 
 /// When a run takes in messages that wait.
@@ -18,24 +18,6 @@ pub(crate) enum Boundary {
     AfterTools,
     /// The run is over, or none goes on.
     AfterRun,
-}
-
-/// A run that has ended.
-pub(crate) struct Ended {
-    end: RunEnd,
-    rounds: u32,
-    milliseconds: u64,
-}
-
-impl Ended {
-    pub fn event(self, conversation: ConversationId) -> Event {
-        Event::RunEnded {
-            conversation,
-            end: self.end,
-            rounds: self.rounds,
-            milliseconds: self.milliseconds,
-        }
-    }
 }
 
 pub(crate) enum Outcome {
@@ -57,9 +39,16 @@ pub(crate) async fn place(
         placed.push(inbox.items.remove(0));
     }
     let mut inputs = Vec::new();
-    for Queued { id, content, .. } in placed {
+    for Queued {
+        id,
+        request_id,
+        content,
+        ..
+    } in placed
+    {
         let message = Message::User(UserMessage { content, timestamp });
-        let entry = append(tx, conversation, "user", &message).await?;
+        let note = Note::Input { request_id };
+        let entry = append(tx, conversation, "user", &message, Some(note)).await?;
         tx.place_submission(id, entry).await?;
         inputs.push(id);
     }
@@ -79,6 +68,8 @@ pub(crate) async fn start(
         inputs,
         rounds: 0,
         started_at: tx.now(),
+        usage: Usage::default(),
+        context: Usage::default(),
     };
     let live = Live {
         run: Some(run),
@@ -106,28 +97,45 @@ pub(crate) async fn end(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
     outcome: Outcome,
-) -> Result<Option<Ended>, SessionError> {
+) -> Result<Option<RunReport>, SessionError> {
     let now = tx.now();
     let live = tx.doc(conversation, Live::default).await?;
     let Some(run) = std::mem::take(live).run else {
         return Ok(None);
     };
-    let (end, settlement) = match outcome {
-        Outcome::Answered(entry) => (RunEnd::Answered, Settlement::Answered(entry)),
+    let (end, detail, settlement) = match outcome {
+        Outcome::Answered(entry) => (RunEnd::Answered, None, Settlement::Answered(entry)),
         Outcome::Failed(reason, detail) => {
             let settlement = unanswered(&name(reason), detail.as_deref());
-            live.failure = Some(RunFailure { reason, detail });
-            (reason, settlement)
+            live.failure = Some(RunFailure {
+                reason,
+                detail: detail.clone(),
+            });
+            (reason, detail, settlement)
         }
     };
     for input in run.inputs {
         tx.settle_submission(input, settlement.clone()).await?;
     }
-    Ok(Some(Ended {
+    let report = RunReport {
         end,
+        detail,
         rounds: run.rounds,
         milliseconds: now.saturating_sub(run.started_at),
-    }))
+        usage: run.usage,
+        context: run.context,
+    };
+    let note = Note::RunEnd {
+        generation: run.task,
+        report: report.clone(),
+    };
+    let entry = NewEntry {
+        kind: "run-end".into(),
+        data: Some(note.json()),
+        ..NewEntry::default()
+    };
+    tx.append_entry(conversation, entry).await?;
+    Ok(Some(report))
 }
 
 fn name(end: RunEnd) -> String {
@@ -148,10 +156,12 @@ pub(crate) async fn append(
     conversation: ConversationId,
     kind: &str,
     message: &Message,
+    note: Option<Note>,
 ) -> Result<EntryId, SessionError> {
     let entry = NewEntry {
         kind: kind.into(),
         model: Some(vec![json!(message)]),
+        data: note.map(|note| note.json()),
         ..NewEntry::default()
     };
     tx.append_entry(conversation, entry).await
@@ -166,7 +176,21 @@ pub(crate) async fn append_answer(
     let model = format!("{}/{}", message.provider, message.model);
     let totals = tx.doc(conversation, Totals::default).await?;
     *totals.models.entry(model).or_default() += message.usage;
-    append(tx, conversation, "assistant", &Message::Assistant(message)).await
+    let live = tx.doc(conversation, Live::default).await?;
+    let note = live.run.as_mut().map(|run| {
+        run.usage += message.usage;
+        run.context = message.usage;
+        let generation = run.task;
+        Note::Answer { generation }
+    });
+    append(
+        tx,
+        conversation,
+        "assistant",
+        &Message::Assistant(message),
+        note,
+    )
+    .await
 }
 
 /// Keeps what the model had said when it was cut off. The model does not see it again.

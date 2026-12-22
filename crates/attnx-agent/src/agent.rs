@@ -1,17 +1,17 @@
 use std::rc::Rc;
 
 use attnx_kernel::{
-    Clock, ContinueProgress, ConversationId, EntryId, EntryRecord, InputProgress, NewSubmission,
-    ROOT_CONVERSATION, Runner, Session, SessionError, Storage, SubmissionId, SubmissionProgress,
-    SubmissionRecord, Tasks, Tx, Watch,
+    Clock, ContinueProgress, ConversationId, Delivery, EntryId, EntryRecord, InputProgress,
+    NewSubmission, ROOT_CONVERSATION, Runner, Session, SessionError, Storage, SubmissionId,
+    SubmissionProgress, SubmissionRecord, TaskId, Tasks, Tx, Watch,
 };
 use attnx_models::Part;
 use attnx_telemetry::Event;
 
 use crate::context;
-use crate::documents::{Inbox, Live, Mode, Queued, Settings, Totals};
+use crate::documents::{Decision, Inbox, Live, Mode, Queued, Settings, Totals};
 use crate::generation::Generation;
-use crate::host::Host;
+use crate::host::{Host, Offer};
 use crate::runs::{self, Boundary};
 use crate::tool::ToolTask;
 
@@ -88,6 +88,11 @@ impl Agent {
         &self.runner
     }
 
+    /// The models that a person can choose from.
+    pub fn models(&self) -> Vec<Offer> {
+        self.host.models()
+    }
+
     /// The conversation that every session has.
     pub fn root(&self) -> Conversation {
         self.conversation(ROOT_CONVERSATION)
@@ -140,13 +145,18 @@ impl Conversation {
             }
             let submission = NewSubmission {
                 conversation: self.id,
-                request_id,
+                request_id: request_id.clone(),
                 notify: None,
                 progress: SubmissionProgress::Input(InputProgress::Queued),
             };
             let id = tx.create_submission(submission).await?;
             let inbox = tx.doc(self.id, Inbox::default).await?;
-            inbox.items.push(Queued { id, mode, content });
+            inbox.items.push(Queued {
+                id,
+                request_id,
+                mode,
+                content,
+            });
             if !self.busy(tx).await? {
                 started = runs::start_next(tx, self.id).await?;
             }
@@ -191,6 +201,14 @@ impl Conversation {
         Ok(withdrawn.await?.pop())
     }
 
+    /// Decides whether a call runs that waits for it. The slot in `Live::tools` names its task. Only
+    /// the first decision counts, also after a crash.
+    pub async fn decide(&self, call: TaskId, decision: Decision) -> Result<Delivery, SessionError> {
+        self.session()
+            .commit(async |tx| tx.signal(call, Decision::KEY, &decision).await)
+            .await
+    }
+
     /// Stops the run and everything below it, and returns the messages that waited, which no run
     /// takes any more. The run has ended once `wait_until_idle` returns.
     pub async fn abort(&self) -> Result<Vec<Queued>, SessionError> {
@@ -199,6 +217,16 @@ impl Conversation {
                 tx.abort_conversation(self.id, false);
                 self.withdraw_from(tx, "aborted", |_| true).await
             })
+            .await
+    }
+
+    /// What became of the input with this request ID. None when it never came.
+    pub async fn submission(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<SubmissionRecord>, SessionError> {
+        self.session()
+            .commit(async |tx| tx.submission_by_request(self.id, request_id).await)
             .await
     }
 
@@ -231,7 +259,7 @@ impl Conversation {
         Ok(totals.unwrap_or_default())
     }
 
-    fn session(&self) -> &Session {
+    pub fn session(&self) -> &Session {
         &self.agent.session
     }
 

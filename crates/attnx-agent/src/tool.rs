@@ -1,18 +1,20 @@
 use std::rc::Rc;
 
 use attnx_kernel::{
-    ConversationId, EntryId, Run, SessionError, Step, Task, TaskError, TaskRecord, Tx,
+    ConversationId, EntryId, Run, SessionError, Signal, Signalled, Step, Task, TaskError,
+    TaskRecord, Tx,
 };
 use attnx_models::{Growing, Message, Part, ToolCall, ToolResultMessage, ToolSpec};
 use attnx_telemetry::{Event, Resumed, ToolCallEnd};
 use futures::future::LocalBoxFuture;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use crate::documents::{Live, ResultData, Settings, SlotStatus};
+use crate::documents::{Decision, Live, Note, Settings, SlotStatus};
 use crate::host::Host;
 use crate::progress::show_while;
+use crate::runs;
 use crate::tail::Tail;
 
 /// Something that a model can do.
@@ -126,6 +128,8 @@ pub(crate) struct ToolInput {
 #[serde(tag = "phase", rename_all = "camelCase")]
 pub(crate) enum At {
     Call,
+    /// A person decides whether the tool runs.
+    Decide,
     /// The tool runs. A task that starts here was cut off.
     Execute,
 }
@@ -145,27 +149,39 @@ impl Task for ToolTask {
         let asked = asked(run).await?;
         let tool = self.0.tool_named(&asked.name);
         match (at, tool) {
-            (At::Call, None) => {
-                let unavailable = format!("There is no tool {}.", asked.name);
-                let output = failure(unavailable);
-                self.settle(run, &asked, output, ToolCallEnd::Unavailable, 0)
-                    .await
-            }
+            (At::Call, None) => self.unavailable(run, &asked).await,
             (At::Call, Some(tool)) => {
                 if let Some(why) = &asked.arguments_error {
                     let end = ToolCallEnd::InvalidArguments;
                     return self.settle(run, &asked, failure(why), end, 0).await;
                 }
-                run.commit(async |tx| {
-                    let live: &mut Live = tx.doc(run.conversation(), Live::default).await?;
-                    if let Some(slot) = live.slot(run.id()) {
-                        slot.status = SlotStatus::Running;
-                    }
-                    Ok::<_, SessionError>(Step::Go(At::Execute))
-                })
-                .await?;
+                let settings = run.session().snapshot::<Settings>(run.conversation());
+                let free = settings.await?.and_then(|settings| settings.free_tools);
+                if free.is_some_and(|free| !free.contains(&asked.name)) {
+                    let ask = Step::Sleep {
+                        then: At::Decide,
+                        until: None,
+                        signals: vec![Decision::key(Decision::KEY)],
+                    };
+                    return enter(run, SlotStatus::Asking, ask).await;
+                }
+                enter(run, SlotStatus::Running, Step::Go(At::Execute)).await?;
                 self.execute(run, &asked, &**tool).await
             }
+            (At::Decide, tool) => match (run.signal(Decision::KEY).await?, tool) {
+                (Some(Signalled::Value(Decision::Allow)), Some(tool)) => {
+                    enter(run, SlotStatus::Running, Step::Go(At::Execute)).await?;
+                    self.execute(run, &asked, &**tool).await
+                }
+                (Some(Signalled::Value(Decision::Refuse { words })), _) => {
+                    let end = ToolCallEnd::Refused;
+                    self.settle(run, &asked, failure(words), end, 0).await
+                }
+                (_, None) => self.unavailable(run, &asked).await,
+                (None | Some(Signalled::Expired), _) => {
+                    Err(TaskError::new("nobody decided whether the call runs"))
+                }
+            },
             (At::Execute, tool) => {
                 self.0.telemetry.emit(|| Event::Resumed {
                     conversation: run.conversation(),
@@ -184,7 +200,7 @@ impl Task for ToolTask {
         let end = ToolCallEnd::Aborted;
         match at {
             At::Execute => self.cut_off(run, &asked, end).await,
-            At::Call => {
+            At::Call | At::Decide => {
                 let output = failure(format!("{} was aborted before it began.", asked.name));
                 self.settle(run, &asked, output, end, 0).await
             }
@@ -219,6 +235,12 @@ impl Task for ToolTask {
 }
 
 impl ToolTask {
+    async fn unavailable(&self, run: &Run<Self>, asked: &ToolCall) -> Result<(), TaskError> {
+        let output = failure(format!("There is no tool {}.", asked.name));
+        self.settle(run, asked, output, ToolCallEnd::Unavailable, 0)
+            .await
+    }
+
     async fn execute(
         &self,
         run: &Run<Self>,
@@ -320,6 +342,23 @@ impl ToolTask {
     }
 }
 
+/// Takes the next step, and shows what the call does now.
+async fn enter(
+    run: &Run<ToolTask>,
+    status: SlotStatus,
+    step: Step<ToolTask>,
+) -> Result<(), TaskError> {
+    run.commit(async |tx| {
+        let live: &mut Live = tx.doc(run.conversation(), Live::default).await?;
+        if let Some(slot) = live.slot(run.id()) {
+            slot.status = status;
+        }
+        Ok::<_, SessionError>(step)
+    })
+    .await?;
+    Ok(())
+}
+
 fn failure(why: impl Into<String>) -> ToolOutput {
     ToolOutput {
         is_error: true,
@@ -376,14 +415,15 @@ async fn append(
         is_error: output.is_error,
         timestamp: tx.now(),
     });
-    let entry = attnx_kernel::NewEntry {
-        kind: "tool-result".into(),
-        model: Some(vec![json!(message)]),
-        data: Some(ResultData { end }.json()),
-        ..Default::default()
-    };
-    let entry = tx.append_entry(task.conversation_id, entry).await?;
-    let live = tx.doc(task.conversation_id, Live::default).await?;
+    let live = tx.existing_doc::<Live>(task.conversation_id).await?;
+    let run = live.and_then(|live| live.run.as_ref());
+    let note = run.map(|run| Note::Result {
+        generation: run.task,
+        end,
+    });
+    let conversation = task.conversation_id;
+    let entry = runs::append(tx, conversation, "tool-result", &message, note).await?;
+    let live = tx.doc(conversation, Live::default).await?;
     if let Some(slot) = live.slot(task.id) {
         slot.status = SlotStatus::Done;
         slot.output = None;

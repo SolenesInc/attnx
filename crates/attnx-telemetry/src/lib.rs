@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// What happened in an agent. It holds numbers, closed lists and names that the host chose, so no
 /// text of a conversation has a place to go. Keep it so.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "event",
     rename_all = "camelCase",
@@ -55,7 +55,7 @@ pub enum Event {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "camelCase")]
 pub enum RunEnd {
     Answered,
     /// The model's provider failed, after every retry that could help.
@@ -72,14 +72,14 @@ pub enum RunEnd {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "camelCase")]
 pub enum ModelCallEnd {
     Answered,
     Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "camelCase")]
 pub enum ToolCallEnd {
     Done,
     /// The tool reported an error.
@@ -90,10 +90,12 @@ pub enum ToolCallEnd {
     /// A crash cut the call off. It may have done a part of its work.
     Interrupted,
     Aborted,
+    /// A person said that it must not run.
+    Refused,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Resumed {
     ModelCall,
     ToolCall,

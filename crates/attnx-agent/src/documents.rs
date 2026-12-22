@@ -5,11 +5,11 @@ use std::str::FromStr;
 
 use attnx_kernel::delta::Op;
 use attnx_kernel::{
-    ConversationId, Document, EntryId, History, LatestFork, Place, RewindableFork, SubmissionId,
-    TaskId,
+    ConversationId, Document, EntryId, EntryRecord, History, LatestFork, Place, RewindableFork,
+    Signal, SubmissionId, TaskId,
 };
 use attnx_models::{AssistantMessage, Part, Usage};
-use attnx_telemetry::RunEnd;
+use attnx_telemetry::{RunEnd, ToolCallEnd};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -32,6 +32,12 @@ pub struct Settings {
     /// Where the tools work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// The tools that run without a person's word. None means that every tool does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_tools: Option<Vec<String>>,
+    /// What the model is told beside the host's sections. It can change at any time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     /// Names the conversation to the provider's cache. Forks share it, because they start with the
     /// same messages.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -88,6 +94,8 @@ pub struct Inbox {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Queued {
     pub id: SubmissionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub mode: Mode,
     pub content: Vec<Part>,
 }
@@ -145,6 +153,11 @@ pub struct LiveRun {
     /// How many times the model called tools.
     pub rounds: u32,
     pub started_at: u64,
+    /// The tokens of the model calls so far, and those of the last one.
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default)]
+    pub context: Usage,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -187,6 +200,8 @@ pub struct Slot {
 #[serde(rename_all = "camelCase")]
 pub enum SlotStatus {
     Pending,
+    /// The call waits until `Conversation::decide` says whether it runs.
+    Asking,
     Running,
     Done,
 }
@@ -240,14 +255,79 @@ impl Document for Totals {
     }
 }
 
-/// The data of a tool result's entry.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct ResultData {
-    pub end: attnx_telemetry::ToolCallEnd,
+/// Whether a call runs that waits for a person's word.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "camelCase")]
+pub enum Decision {
+    Allow,
+    /// The model gets these words as the result of its call.
+    Refuse {
+        words: String,
+    },
 }
 
-impl ResultData {
-    pub fn json(self) -> Value {
-        serde_json::to_value(self).expect("a name is plain JSON")
+impl Decision {
+    /// Each call asks once.
+    pub(crate) const KEY: &str = "call";
+}
+
+impl Signal for Decision {
+    const NAME: &'static str = "decision";
+    const VERSION: u32 = 1;
+}
+
+/// What an entry says beside its messages, for those who show the conversation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Note {
+    /// A message that joined the conversation.
+    Input {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+    /// The model answered, or began to. Attempts of one generation follow each other until one is
+    /// whole.
+    Answer { generation: TaskId },
+    /// A call of the generation's answer ended.
+    Result {
+        generation: TaskId,
+        end: ToolCallEnd,
+    },
+    RunEnd {
+        /// The last one of the run.
+        generation: TaskId,
+        #[serde(flatten)]
+        report: RunReport,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunReport {
+    pub end: RunEnd,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// How many times the model called tools.
+    pub rounds: u32,
+    pub milliseconds: u64,
+    /// The tokens of all model calls.
+    pub usage: Usage,
+    /// The tokens of the last model call, which are what the conversation takes up in the model's
+    /// context.
+    pub context: Usage,
+}
+
+impl Note {
+    /// What the entry of an agent's conversation says. None for an entry of another author.
+    pub fn of(entry: &EntryRecord) -> Option<Self> {
+        serde_json::from_value(entry.data.clone()?).ok()
+    }
+
+    pub(crate) fn json(&self) -> Value {
+        serde_json::to_value(self).expect("names and numbers are plain JSON")
     }
 }

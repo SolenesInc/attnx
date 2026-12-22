@@ -9,6 +9,6 @@ mod setup;
 pub use growing::Growing;
 pub use message::*;
 pub use openai::OpenAi;
-pub use provider::{Answer, CallError, Http, HttpRequest, HttpResponse, Provider, Request};
+pub use provider::{Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Request};
 pub use scripted::{Scripted, Turn};
 pub use setup::Setup;

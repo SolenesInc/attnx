@@ -11,7 +11,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::events::Events;
-use crate::provider::{Answer, CallError, Http, HttpRequest, HttpResponse, Provider, Request};
+use crate::provider::{
+    Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Request,
+};
 use crate::setup::Setup;
 
 /// Codes of errors that the same request would meet again.
@@ -23,6 +25,19 @@ const LASTING: [&str; 6] = [
     "invalid_prompt",
     "cyber_policy",
 ];
+
+/// As https://developers.openai.com/api/docs/models has them on 2026-12-22. OpenAI's list of models
+/// for programs has only their IDs.
+const MODELS: [(&str, &str, &[&str]); 4] = [
+    ("gpt-6.3-astra", "GPT-6.3 Astra", &ALWAYS_THINKS),
+    ("gpt-6.2-sol", "GPT-6.2 Sol", &ALWAYS_THINKS),
+    ("gpt-6.1-terra", "GPT-6.1 Terra", &CAN_SKIP_THINKING),
+    ("gpt-6-luna", "GPT-6 Luna", &CAN_SKIP_THINKING),
+];
+const ALWAYS_THINKS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+const CAN_SKIP_THINKING: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+/// The same for each of them.
+const CONTEXT_WINDOW: u64 = 1_050_000;
 
 #[derive(Clone)]
 pub struct OpenAi {
@@ -81,6 +96,16 @@ impl OpenAi {
 impl Provider for OpenAi {
     fn name(&self) -> &str {
         Self::NAME
+    }
+
+    fn models(&self) -> Vec<Model> {
+        let models = MODELS.iter().map(|(id, name, efforts)| Model {
+            id: (*id).into(),
+            name: (*name).into(),
+            context_window: CONTEXT_WINDOW,
+            efforts: efforts.iter().copied().map(Into::into).collect(),
+        });
+        models.collect()
     }
 
     fn answer<'a>(

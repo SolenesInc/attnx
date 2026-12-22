@@ -2,6 +2,7 @@ use std::rc::Rc;
 
 use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
+use serde::{Deserialize, Serialize};
 
 use crate::growing::Growing;
 use crate::message::{AssistantMessage, Message};
@@ -10,6 +11,9 @@ use crate::message::{AssistantMessage, Message};
 pub trait Provider {
     /// Names the provider in stored messages, so it can never change.
     fn name(&self) -> &str;
+
+    /// The models that a person can choose from. A request can name another one.
+    fn models(&self) -> Vec<Model>;
 
     /// Writes the model's answer into `answer` while it streams in, and returns once it is whole.
     /// Dropping the future ends the call.
@@ -25,6 +29,10 @@ impl<P: Provider + ?Sized> Provider for Rc<P> {
         (**self).name()
     }
 
+    fn models(&self) -> Vec<Model> {
+        (**self).models()
+    }
+
     fn answer<'a>(
         &'a self,
         request: Request,
@@ -32,6 +40,17 @@ impl<P: Provider + ?Sized> Provider for Rc<P> {
     ) -> LocalBoxFuture<'a, Result<(), CallError>> {
         (**self).answer(request, answer)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    /// The most tokens that a request and its answer have together.
+    pub context_window: u64,
+    /// How hard the model can think, from the least to the most, in the provider's own words.
+    pub efforts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

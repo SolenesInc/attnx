@@ -7,7 +7,7 @@ use futures::future::LocalBoxFuture;
 use serde_json::Value;
 
 use crate::message::{Block, ToolCall, Usage};
-use crate::provider::{Answer, CallError, Provider, Request};
+use crate::provider::{Answer, CallError, Model, Provider, Request};
 
 /// A provider for tests that answers from a list.
 #[derive(Default)]
@@ -116,6 +116,15 @@ impl Turn {
 impl Provider for Scripted {
     fn name(&self) -> &str {
         Self::NAME
+    }
+
+    fn models(&self) -> Vec<Model> {
+        vec![Model {
+            id: "one".into(),
+            name: "One".into(),
+            context_window: 1000,
+            efforts: vec!["low".into(), "high".into()],
+        }]
     }
 
     fn answer<'a>(

@@ -1,19 +1,20 @@
 use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use attnx_kernel::{
     ConversationId, JoinPolicy, Run, SessionError, Step, Task, TaskError, TaskId, TaskOwner,
     TaskRecord, Tx,
 };
-use attnx_models::{Answer, AssistantMessage, Message, Request, Setup, StopReason};
+use attnx_models::{Answer, AssistantMessage, CallError, Message, Request, Setup, StopReason};
 use attnx_telemetry::{Event, ModelCallEnd, Resumed, RunEnd};
 use serde::{Deserialize, Serialize};
 
 use crate::context;
-use crate::documents::{Attempt, Live, ModelRef, Retry, Settings, Slot, SlotStatus};
+use crate::documents::{Attempt, Live, ModelRef, Retry, RunReport, Settings, Slot, SlotStatus};
 use crate::host::Host;
 use crate::progress::show_while;
-use crate::runs::{self, Boundary, Ended, Outcome};
+use crate::runs::{self, Boundary, Outcome};
 use crate::tool::{ToolInput, ToolTask};
 
 /// How often a failed answer is tried again, and how long the first wait is. Each wait doubles.
@@ -127,7 +128,7 @@ impl Generation {
         let change = change.map(Message::System);
         run.commit(async |tx| {
             if let Some(change) = &change {
-                runs::append(tx, conversation, "system", change).await?;
+                runs::append(tx, conversation, "system", change, None).await?;
             }
             tx.doc(conversation, Live::default).await?.attempt = Some(Attempt {
                 number: attempt,
@@ -162,7 +163,7 @@ impl Generation {
         if !message.content.is_empty() {
             first_piece.get_or_init(|| now);
         }
-        let retry_after = match called {
+        let retry_after = match called.and_then(|()| check_ids(&message)) {
             Ok(()) => None,
             Err(error) => {
                 message.stop_reason = StopReason::Error;
@@ -361,10 +362,15 @@ impl Generation {
         Ok(())
     }
 
-    fn report(&self, conversation: ConversationId, ended: Option<Ended>, started: bool) {
+    fn report(&self, conversation: ConversationId, ended: Option<RunReport>, started: bool) {
         let telemetry = &self.0.telemetry;
         if let Some(ended) = ended {
-            telemetry.emit(|| ended.event(conversation));
+            telemetry.emit(|| Event::RunEnded {
+                conversation,
+                end: ended.end,
+                rounds: ended.rounds,
+                milliseconds: ended.milliseconds,
+            });
         }
         if started {
             telemetry.emit(|| Event::RunStarted { conversation });
@@ -384,4 +390,15 @@ async fn keep(
             .map(drop),
         None => runs::keep_partial(tx, conversation).await,
     }
+}
+
+/// A person who allows a call must be able to tell it from the others, and so must the model that
+/// reads its result.
+fn check_ids(answer: &AssistantMessage) -> Result<(), CallError> {
+    let mut ids = HashSet::new();
+    let again = answer.tool_calls().find(|call| !ids.insert(&call.id));
+    again.map_or(Ok(()), |call| {
+        let why = format!("the model gave two calls the ID {}", call.id);
+        Err(CallError::passing(why))
+    })
 }

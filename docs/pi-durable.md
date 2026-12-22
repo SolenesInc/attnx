@@ -77,6 +77,9 @@ The agent:
 | Messages that wait when a run ends | The first that steers and the first that follows up share the next run | Those that steer share the next run, and those that follow up get a run each after it |
 | A message sent after an abort, while the run still ends | Waits until another message comes | Starts the next run |
 | Why an input has no answer, when a person took it back or the run was cut off too often | `aborted`, `restart_limit` | `withdrawn`, `faulted` |
+| Asking a person before a tool runs | A hook of an extension, `beforeTool`, which runs again each time its task wakes | A setting that names the tools which run without asking. The task of any other call waits for a signal with the decision |
+| An answer with two calls that share an ID | Its specification has no rule | Counts as a call that failed, and the model is asked again. A person who allows one of them could not tell which |
+| How a program hears how a run ended | Hooks, `afterRun` and `onRunEnd` | An entry at the end of each run, so a program that was away reads it later. The model does not see it |
 | Which tools run again after a crash | Those that say `replay: "safe"`. None of its own tools does | Those whose `can_repeat` says so, which is only `read` |
 | A command that runs when its process is killed | Its specification has no rule | Stops at once, because a watcher beside it hears that attnx is gone |
 | What stops with a command | Its process group | Also what the group started in groups of its own, as `timeout` does |

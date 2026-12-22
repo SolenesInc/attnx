@@ -1,8 +1,9 @@
 use std::rc::Rc;
 
-use attnx_models::{Provider, Setup, ToolSpec};
+use attnx_models::{Model, Provider, Setup, ToolSpec};
 use attnx_telemetry::Telemetry;
 use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
 
 use crate::documents::Settings;
 use crate::tool::Tool;
@@ -16,8 +17,16 @@ pub struct Host {
     pub(crate) telemetry: Telemetry,
 }
 
+/// A model, and who offers it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    pub provider: String,
+    #[serde(flatten)]
+    pub model: Model,
+}
+
 /// A named part of what the model is told. It is written for each model call, and the model hears
-/// of it when it has changed.
+/// of it when it has changed. An empty text is none.
 pub struct Section {
     name: String,
     text: Box<dyn Fn(&Settings) -> String>,
@@ -55,9 +64,25 @@ impl Host {
         Host { telemetry, ..self }
     }
 
+    /// The models that a person can choose from.
+    pub fn models(&self) -> Vec<Offer> {
+        let of = |provider: &Rc<dyn Provider>| {
+            let name = provider.name().to_owned();
+            let models = provider.models().into_iter();
+            models.map(move |model| Offer {
+                provider: name.clone(),
+                model,
+            })
+        };
+        self.providers.iter().flat_map(of).collect()
+    }
+
     pub(crate) fn setup(&self, settings: &Settings) -> Setup {
         let sections = self.sections.iter();
         let sections = sections.map(|section| (section.name.clone(), (section.text)(settings)));
+        let instructions = settings.instructions.clone().unwrap_or_default();
+        let sections = sections.chain([("instructions".into(), instructions)]);
+        let sections = sections.filter(|(_, text)| !text.is_empty());
         let tools = self.tools.iter();
         Setup {
             sections: sections.collect(),
