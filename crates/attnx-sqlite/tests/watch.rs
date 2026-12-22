@@ -100,7 +100,7 @@ fn next<T: Document>(host: &Host, mut watch: Watch<T>) -> Running<(Answer<T>, Wa
 
 /// The text of the document in the next process.
 fn stored(host: &Host) -> Option<Partial> {
-    host.run(host.open().snapshot::<Partial>(ROOT)).unwrap()
+    host.run(host.peek().snapshot::<Partial>(ROOT)).unwrap()
 }
 
 #[test]

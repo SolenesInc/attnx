@@ -7,7 +7,7 @@ use std::future::{Future, poll_fn};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use attnx_kernel::{Clock, Session, SessionError, Sql, SqlValue, SqliteStorage};
+use attnx_kernel::{Clock, Session, SessionError, Sql, SqlValue, SqliteStorage, Storage};
 use attnx_sqlite::File;
 use futures::FutureExt;
 use futures::executor::LocalPool;
@@ -17,6 +17,8 @@ use tempfile::TempDir;
 
 pub struct Host {
     folder: TempDir,
+    copies: RefCell<Vec<TempDir>>,
+    opened: RefCell<Opened>,
     disk: Rc<Disk>,
     time: Rc<Time>,
     pool: RefCell<LocalPool>,
@@ -33,7 +35,10 @@ struct Disk {
     waiting: RefCell<Vec<Waker>>,
 }
 
-struct SlowFile(File, Rc<Disk>);
+/// The file, until its process is gone.
+type Opened = Rc<RefCell<Option<File>>>;
+
+struct SlowFile(Opened, Rc<Disk>);
 
 #[derive(Default)]
 struct Time {
@@ -42,6 +47,8 @@ struct Time {
 }
 
 struct TestClock(Rc<Time>);
+
+const GONE: &str = "the disk is gone";
 
 /// A call that the host works on beside the test.
 pub struct Running<T>(Option<RemoteHandle<T>>);
@@ -64,6 +71,8 @@ impl Host {
     pub fn new() -> Self {
         Host {
             folder: tempfile::tempdir().unwrap(),
+            copies: RefCell::default(),
+            opened: RefCell::default(),
             disk: Rc::default(),
             time: Rc::default(),
             pool: RefCell::default(),
@@ -76,9 +85,38 @@ impl Host {
     }
 
     pub fn try_open(&self) -> Result<Session, SessionError> {
-        let file = File::open(self.folder.path().join("session.db")).unwrap();
-        let storage = SqliteStorage::open(SlowFile(file, self.disk.clone())).unwrap();
-        self.run(Session::open(storage, TestClock(self.time.clone())))
+        self.run(Session::open(self.storage(), self.clock()))
+    }
+
+    /// The process that had the file before is gone.
+    pub fn storage(&self) -> impl Storage + 'static {
+        self.opened.take().take();
+        *self.opened.borrow_mut() = self.file_in(&self.folder);
+        self.storage_on(self.opened.borrow().clone())
+    }
+
+    /// Opens a copy of what the disk holds now. The process that has the file lives on.
+    pub fn peek(&self) -> Session {
+        let copy = tempfile::tempdir().unwrap();
+        for name in ["session.db", "session.db-wal"] {
+            std::fs::copy(self.folder.path().join(name), copy.path().join(name)).unwrap();
+        }
+        let storage = self.storage_on(self.file_in(&copy));
+        self.copies.borrow_mut().push(copy);
+        self.run(Session::open(storage, self.clock())).unwrap()
+    }
+
+    fn file_in(&self, folder: &TempDir) -> Opened {
+        let file = File::open(folder.path().join("session.db")).unwrap();
+        Rc::new(RefCell::new(Some(file)))
+    }
+
+    fn storage_on(&self, file: Opened) -> impl Storage + 'static {
+        SqliteStorage::open(SlowFile(file, self.disk.clone())).unwrap()
+    }
+
+    pub fn clock(&self) -> impl Clock + 'static {
+        TestClock(self.time.clone())
     }
 
     /// Everything that runs is gone, as after a kill. What the disk holds stays.
@@ -164,11 +202,13 @@ impl Sql for SlowFile {
         if self.1.unreadable.get() {
             return Err("the disk cannot be read".into());
         }
-        self.0.query(sql, values)
+        let file = self.0.borrow();
+        file.as_ref().ok_or(GONE)?.query(sql, values)
     }
 
     fn transaction(&self, work: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
-        self.0.transaction(work)
+        let file = self.0.borrow();
+        file.as_ref().ok_or(GONE)?.transaction(work)
     }
 
     fn sync(&self) -> LocalBoxFuture<'_, Result<(), String>> {
@@ -177,7 +217,7 @@ impl Sql for SlowFile {
         disk.syncs.set(sync);
         poll_fn(move |context| {
             if disk.broken.get() {
-                return Poll::Ready(Err("the disk is gone".into()));
+                return Poll::Ready(Err(GONE.into()));
             }
             if !disk.held.get() || sync <= disk.finished.get() {
                 return Poll::Ready(Ok(()));

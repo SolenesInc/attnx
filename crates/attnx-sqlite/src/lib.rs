@@ -1,28 +1,35 @@
 use std::path::Path;
+use std::time::Duration;
 
 use attnx_kernel::{Sql, SqlValue, SqliteStorage, StorageError};
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, ready};
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, params_from_iter};
+use rusqlite::{Connection, ErrorCode, params_from_iter};
 
-/// Opens the session in the file, and creates both when they do not exist.
+/// Opens the session in the file, and creates both when they do not exist. No other process can open
+/// it until this one closes it or ends.
 pub fn open(path: impl AsRef<Path>) -> Result<SqliteStorage<File>, StorageError> {
     SqliteStorage::open(File::open(path)?)
 }
 
 fn failed(error: rusqlite::Error) -> StorageError {
-    StorageError::Failed(error.to_string())
+    StorageError::Failed(match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy) => "another process works on it".into(),
+        _ => error.to_string(),
+    })
 }
 
-/// A SQLite file whose transactions are on disk when they end.
+/// A SQLite file whose transactions are on disk when they end. It has one connection at a time.
 pub struct File(Connection);
 
 impl File {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let connection = Connection::open(path).map_err(failed)?;
+        connection.busy_timeout(Duration::ZERO).map_err(failed)?;
         // On Apple systems only `fullfsync` also empties the drive's own cache.
         for (pragma, value) in [
+            ("locking_mode", "EXCLUSIVE"),
             ("journal_mode", "WAL"),
             ("synchronous", "FULL"),
             ("fullfsync", "ON"),

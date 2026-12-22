@@ -14,7 +14,7 @@ use crate::ids::{ConversationId, ROOT_CONVERSATION, RawId, SubmissionId, TaskId}
 use crate::line::Line;
 use crate::records::{
     ConversationRecord, DocumentAddress, History, LatestFork, Lifetime, NewDocument, Point, Scope,
-    SubmissionRecord, TaskOutcome, TaskRecord, TaskState,
+    SubmissionRecord, SubmissionStatus, TaskOutcome, TaskRecord, TaskState,
 };
 use crate::storage::{Call, Records, Storage, StorageError, Stored};
 use crate::transaction::{Staged, Tx};
@@ -33,6 +33,13 @@ pub trait Clock {
 
     /// Resolves once `now` reaches the time, or later.
     fn sleep_until(&self, time: u64) -> LocalBoxFuture<'static, ()>;
+}
+
+/// How long storage took to store the commits that had gathered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageCall {
+    pub commits: usize,
+    pub milliseconds: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -55,7 +62,7 @@ pub struct Session(pub(crate) Rc<Inner>);
 
 pub(crate) struct Inner {
     storage: Rc<dyn Storage>,
-    clock: Box<dyn Clock>,
+    clock: Rc<dyn Clock>,
     line: Line,
     /// Lets one drive of the tasks at a time through.
     pub driving: Line,
@@ -99,6 +106,7 @@ struct Writer {
     stored: u64,
     flight: Option<Flight>,
     pending: Vec<Batch>,
+    hear: Option<Rc<dyn Fn(StorageCall)>>,
     /// No new commit can join. Those that asked before still run.
     closing: bool,
     ended: Option<SessionError>,
@@ -121,7 +129,7 @@ impl Session {
     ) -> Result<Self, SessionError> {
         let session = Session(Rc::new(Inner {
             storage: Rc::new(storage),
-            clock: Box::new(clock),
+            clock: Rc::new(clock),
             line: Line::default(),
             driving: Line::default(),
             memory: RefCell::default(),
@@ -243,6 +251,40 @@ impl Session {
             Some(TaskState::Terminal { outcome }) => Ok(outcome),
             _ => Err(SessionError::Rejected(format!("task {id} does not exist"))),
         }
+    }
+
+    /// Waits until the submission is answered, or it is certain that it never will be.
+    pub async fn wait_for_submission(
+        &self,
+        id: SubmissionId,
+    ) -> Result<SubmissionRecord, SessionError> {
+        let session = &*self.0;
+        loop {
+            let seen = session.work().submissions;
+            let missing = || SessionError::Rejected(format!("submission {id} does not exist"));
+            let record = session.submission(id).await?.ok_or_else(missing)?;
+            if let SubmissionStatus::Done | SubmissionStatus::Unanswered = record.status() {
+                session.all_stored().await?;
+                return Ok(record);
+            }
+            let changed = |work: &Work| work.submissions != seen;
+            session.work_until(changed).await?;
+        }
+    }
+
+    /// The time on the host's clock, in milliseconds since 1970.
+    pub fn now(&self) -> u64 {
+        self.0.now()
+    }
+
+    /// Resolves once `now` reaches the time, or later.
+    pub fn sleep_until(&self, time: u64) -> LocalBoxFuture<'static, ()> {
+        self.0.sleep_until(time)
+    }
+
+    /// Hears of every call that storage answers, for a host that measures them.
+    pub fn on_storage_call(&self, hear: impl Fn(StorageCall) + 'static) {
+        self.0.writer.borrow_mut().hear = Some(Rc::new(hear));
     }
 
     /// Waits until no work is left inside the conversation, or in the whole session. Background
@@ -544,10 +586,19 @@ impl Inner {
                 before.iter().for_each(|known| known.watchers.wake());
             }
         }
+        let submissions = batch
+            .iter()
+            .any(|write| matches!(write, Write::Submission(_)));
         writer.pending.push(batch);
         writer.admitted += 1;
         let commit = writer.admitted;
-        self.work.borrow_mut().admit(commit, tasks, &documents);
+        let mut work = self.work.borrow_mut();
+        work.admit(commit, tasks, &documents);
+        if submissions {
+            work.submissions += 1;
+            work.watchers.wake();
+        }
+        drop(work);
         for (address, life) in documents {
             let remembered = Remembered {
                 life,
@@ -603,7 +654,7 @@ impl Inner {
                 }
                 match (&writer.flight, &writer.ended) {
                     (None, Some(ended)) => return Err(ended.clone()),
-                    _ => writer.fly(&self.storage),
+                    _ => writer.fly(&self.storage, &self.clock),
                 }
             };
             let outcome = flight.call.clone().await;
@@ -624,12 +675,24 @@ impl Writer {
         self.stored + flying as u64
     }
 
-    fn fly(&mut self, storage: &Rc<dyn Storage>) -> Flight {
-        let pending = &mut self.pending;
+    fn fly(&mut self, storage: &Rc<dyn Storage>, clock: &Rc<dyn Clock>) -> Flight {
+        let (pending, hear) = (&mut self.pending, &self.hear);
         let flight = self.flight.get_or_insert_with(|| {
             let batches = Rc::new(std::mem::take(pending));
             let (storage, sent) = (storage.clone(), batches.clone());
-            let call = async move { Rc::new(storage.commit(&sent).await) };
+            let hear = hear.clone().map(|hear| (hear, clock.clone()));
+            let call = async move {
+                let Some((hear, clock)) = hear else {
+                    return Rc::new(storage.commit(&sent).await);
+                };
+                let began = clock.now();
+                let outcome = storage.commit(&sent).await;
+                hear(StorageCall {
+                    commits: sent.len(),
+                    milliseconds: clock.now().saturating_sub(began),
+                });
+                Rc::new(outcome)
+            };
             Flight {
                 batches,
                 call: call.boxed_local().shared(),

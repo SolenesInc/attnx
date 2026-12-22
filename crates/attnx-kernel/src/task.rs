@@ -53,6 +53,19 @@ pub trait Task: 'static + Sized {
         at: Self::Checkpoint,
     ) -> impl Future<Output = Result<(), TaskError>>;
 
+    /// Settles what the task leaves behind, in the commit that ends it as faulted. That happens
+    /// after an error, and after a crash cut it off too often. An older definition may have written
+    /// `task`. When this fails, the task ends without it.
+    fn faulted(
+        &self,
+        tx: &mut Tx<'_>,
+        task: &TaskRecord,
+        error: &TaskError,
+    ) -> impl Future<Output = Result<(), SessionError>> {
+        let _ = (tx, task, error);
+        async { Ok(()) }
+    }
+
     fn migrate(
         input: Value,
         checkpoint: Value,
@@ -182,6 +195,12 @@ impl<T: Task> Run<T> {
         &self.input
     }
 
+    /// The session that the task is part of. Commit with `Run::commit` instead, which stops once
+    /// the task is aborted.
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
     /// Why the task runs after a wait or a sleep.
     pub fn wake(&self) -> Option<&WakeReason> {
         match &self.record.state {
@@ -303,6 +322,12 @@ pub(crate) trait AnyTask {
         session: Session,
         record: Rc<TaskRecord>,
     ) -> LocalBoxFuture<'static, Result<(), TaskError>>;
+    fn faulted<'a>(
+        &'a self,
+        tx: &'a mut Tx<'_>,
+        task: &'a TaskRecord,
+        error: &'a TaskError,
+    ) -> LocalBoxFuture<'a, Result<(), SessionError>>;
 }
 
 struct Defined<T: Task>(T, PhantomData<T>);
@@ -353,6 +378,15 @@ impl<T: Task> AnyTask for Defined<T> {
             }
         }
         .boxed_local()
+    }
+
+    fn faulted<'a>(
+        &'a self,
+        tx: &'a mut Tx<'_>,
+        task: &'a TaskRecord,
+        error: &'a TaskError,
+    ) -> LocalBoxFuture<'a, Result<(), SessionError>> {
+        self.0.faulted(tx, task, error).boxed_local()
     }
 }
 

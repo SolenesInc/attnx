@@ -184,12 +184,6 @@ impl Host {
             let Some((task, ready)) = tx.ready(id) else {
                 return Ok(None);
             };
-            if task.restarts.is_some_and(|times| times >= RESTART_LIMIT) {
-                let message = format!("it was cut off {RESTART_LIMIT} times in a row");
-                let detail = Some(json!({"reason": "restart_limit"}));
-                tx.end_task(id, faulted(TaskError { message, detail }));
-                return Ok(None);
-            }
             match self.definition(&task) {
                 Ok(definition) => {
                     tx.start_task(id, ready);
@@ -204,6 +198,14 @@ impl Host {
         let Some((definition, task)) = start.await? else {
             return Ok(None);
         };
+        if task.restarts.is_some_and(|times| times >= RESTART_LIMIT) {
+            let error = TaskError {
+                message: format!("it was cut off {RESTART_LIMIT} times in a row"),
+                detail: Some(json!({"reason": "restart_limit"})),
+            };
+            self.end_faulted(&definition, &task, error).await?;
+            return Ok(None);
+        }
         let migrated = match definition.read(&task) {
             Ok(None) => return Ok(Some((definition, task))),
             Ok(Some(migrated)) => Ok(migrated),
@@ -283,15 +285,32 @@ impl Host {
                     continue;
                 }
             };
-            return self
-                .session
-                .commit(async |tx| {
-                    if tx.act_for(&task).is_ok() {
-                        tx.end_task(id, faulted(fault));
-                    }
-                    Ok(())
-                })
-                .await;
+            return self.end_faulted(definition, &task, fault).await;
+        }
+    }
+
+    async fn end_faulted(
+        &self,
+        definition: &Rc<dyn AnyTask>,
+        task: &TaskRecord,
+        error: TaskError,
+    ) -> Result<(), SessionError> {
+        let end = async |tx: &mut Tx<'_>, settle: bool| {
+            if tx.act_for(task).is_err() {
+                return Ok(());
+            }
+            if settle {
+                definition.faulted(tx, task, &error).await?;
+            }
+            let error = error.clone();
+            tx.end_task(task.id, TaskOutcome::Faulted { error });
+            Ok(())
+        };
+        match self.session.commit(async |tx| end(tx, true).await).await {
+            Err(SessionError::Rejected(_)) => {
+                self.session.commit(async |tx| end(tx, false).await).await
+            }
+            ended => ended,
         }
     }
 }
@@ -308,8 +327,4 @@ async fn give_way() {
         Poll::Pending
     })
     .await;
-}
-
-fn faulted(error: TaskError) -> TaskOutcome {
-    TaskOutcome::Faulted { error }
 }

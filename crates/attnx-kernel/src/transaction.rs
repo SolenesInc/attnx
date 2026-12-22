@@ -99,6 +99,11 @@ impl<'s> Tx<'s> {
         }
     }
 
+    /// The time on the host's clock, in milliseconds since 1970.
+    pub fn now(&self) -> u64 {
+        self.session.now()
+    }
+
     pub async fn conversation(
         &self,
         id: ConversationId,

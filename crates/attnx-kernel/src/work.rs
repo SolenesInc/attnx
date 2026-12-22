@@ -21,6 +21,8 @@ pub(crate) struct Work {
     pub running: BTreeSet<TaskId>,
     /// Goes up with every commit that changes a task.
     pub version: u64,
+    /// Goes up with every commit that changes a submission.
+    pub submissions: u64,
     pub watchers: Watchers,
 }
 

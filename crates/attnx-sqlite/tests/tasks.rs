@@ -2086,3 +2086,74 @@ fn the_documents_of_a_task_end_with_it() {
     assert_eq!(count(&session), None);
     assert_eq!(count(&host.open()), None);
 }
+
+/// Fails in the way that its input says, and tells of it when it can.
+struct Fragile;
+
+impl Task for Fragile {
+    const KIND: &'static str = "fragile";
+    const VERSION: u32 = 1;
+    type Input = String;
+    type Checkpoint = ();
+    type Output = ();
+
+    fn start(_: &String) {}
+
+    async fn run(&self, run: &Run<Self>, (): ()) -> Ended {
+        match run.input().as_str() {
+            "hangs" => pending().await,
+            _ => Err(TaskError::new("it broke")),
+        }
+    }
+
+    async fn abort(&self, _: &Run<Self>, (): ()) -> Ended {
+        Ok(())
+    }
+
+    async fn faulted(
+        &self,
+        tx: &mut Tx<'_>,
+        task: &TaskRecord,
+        error: &TaskError,
+    ) -> Result<(), SessionError> {
+        say(tx, &error.message).await?;
+        match task.input == json!("cannot tell") {
+            true => Err(SessionError::Rejected("no".into())),
+            false => Ok(()),
+        }
+    }
+}
+
+#[test]
+fn a_task_settles_what_it_leaves_in_the_commit_that_faults_it() {
+    let host = Host::new();
+    let fragile = || Tasks::default().with(Fragile);
+    let mut session = host.boot_with(fragile());
+    let create = session.commit(async |tx| {
+        let root = TaskOwner::Conversation(ROOT);
+        let broken = tx.create_task::<Fragile>(root, "breaks".into()).await?;
+        let silent = tx
+            .create_task::<Fragile>(root, "cannot tell".into())
+            .await?;
+        let hangs = tx.create_task::<Fragile>(root, "hangs".into()).await?;
+        Ok::<_, SessionError>([broken, silent, hangs])
+    });
+    let ids = host.run(create).unwrap();
+    host.work();
+    assert_eq!(host.said(&session), ["it broke"]);
+    for _ in 0..5 {
+        host.crash();
+        session = host.boot_with(fragile());
+    }
+    assert_eq!(
+        host.said(&session),
+        ["it broke", "it was cut off 5 times in a row"]
+    );
+    for id in ids {
+        let outcome = host.outcome(&session, id);
+        assert!(
+            matches!(outcome, Some(TaskOutcome::Faulted { .. })),
+            "{outcome:?}"
+        );
+    }
+}

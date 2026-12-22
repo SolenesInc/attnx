@@ -24,7 +24,7 @@ pub use ids::{
 pub use memory::MemoryStorage;
 pub use records::*;
 pub use runner::{Blocked, Next, Runner};
-pub use session::{Clock, Session, SessionError};
+pub use session::{Clock, Session, SessionError, StorageCall};
 pub use signal::{Delivery, Signal, Signalled, SubmissionSettled};
 pub use sqlite::{Sql, SqlValue, SqliteStorage};
 pub use storage::*;

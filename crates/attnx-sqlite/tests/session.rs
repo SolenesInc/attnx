@@ -1,14 +1,14 @@
 mod host;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use attnx_kernel::delta::Op;
 use attnx_kernel::{
     ConversationId, ConversationQuery, Document, DocumentQuery, EntryId, EntryQuery, History,
     InputProgress, LatestFork, NewEntry, NewSubmission, Place, Point, ROOT_CONVERSATION,
-    RewindableFork, Scope, Session, SessionError, Settlement, SubmissionProgress, SubmissionStatus,
-    Tx, Unanswered,
+    RewindableFork, Scope, Session, SessionError, Settlement, SubmissionId, SubmissionProgress,
+    SubmissionStatus, Tx, Unanswered,
 };
 use futures::channel::oneshot;
 use host::Host;
@@ -690,7 +690,8 @@ fn a_fork_starts_with_the_documents_that_their_definitions_ask_for() {
     let grandchild =
         host.run(session.commit(async |tx| tx.fork_conversation(fork, at, None).await));
     let grandchild = grandchild.unwrap();
-    for session in [session, host.open()] {
+    let peek = host.peek();
+    for session in [session, peek] {
         assert_eq!(said(&host, &session, fork), [json!("then")]);
         let notes = host.run(session.snapshot::<Notes>(fork)).unwrap();
         assert_eq!(notes.unwrap().text, "now");
@@ -900,4 +901,60 @@ fn a_submission_is_placed_and_settles_once() {
     let record = host.run(host.open().read(|records| records.submission(id)));
     let done = SubmissionProgress::Input(InputProgress::Done { entry, answer });
     assert_eq!(record.unwrap().unwrap().progress, done);
+}
+
+#[test]
+fn whoever_waits_for_a_submission_hears_of_its_end_once_that_is_stored() {
+    let host = Host::new();
+    let session = host.open();
+    let id = session.commit(async |tx| tx.create_submission(queued(ROOT, "r1")).await);
+    let id = host.run(id).unwrap();
+    let wait = |id| {
+        let session = session.clone();
+        host.start(async move { session.wait_for_submission(id).await })
+    };
+    let (mut waits, mut missing) = (wait(id), wait(SubmissionId(99)));
+    assert!(matches!(
+        missing.answer(),
+        Some(Err(SessionError::Rejected(_)))
+    ));
+    host.hold_disk();
+    let settle = host.start({
+        let session = session.clone();
+        async move {
+            let withdrawn = Settlement::Unanswered(Unanswered {
+                reason: "withdrawn".into(),
+                detail: None,
+            });
+            session
+                .commit(async |tx| tx.settle_submission(id, withdrawn).await)
+                .await
+        }
+    });
+    assert!(waits.answer().is_none());
+    host.release_disk();
+    let settled = waits.answer().unwrap().unwrap();
+    assert_eq!(settled.status(), SubmissionStatus::Unanswered);
+    settle.drop_it();
+}
+
+#[test]
+fn a_host_hears_how_long_storage_took() {
+    let host = Host::new();
+    let session = host.open();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    session.on_storage_call({
+        let calls = calls.clone();
+        move |call| calls.borrow_mut().push((call.commits, call.milliseconds))
+    });
+    host.hold_disk();
+    let first = host.start(say(session.clone(), "one"));
+    let second = host.start(say(session.clone(), "two"));
+    let third = host.start(say(session.clone(), "three"));
+    host.pass(7);
+    host.release_disk();
+    assert_eq!(calls.take(), [(1, 7), (2, 0)]);
+    [first, second, third]
+        .into_iter()
+        .for_each(host::Running::drop_it);
 }

@@ -104,7 +104,9 @@ fn a_file_of_a_newer_schema_is_refused_unchanged() {
              DROP INDEX tasks_by_kind;",
         )
         .unwrap();
+    drop(connection);
     let schema = || {
+        let connection = rusqlite::Connection::open(&path).unwrap();
         let mut names = connection
             .prepare("SELECT group_concat(name || ifnull(sql, '')) FROM sqlite_master")
             .unwrap();
@@ -114,6 +116,17 @@ fn a_file_of_a_newer_schema_is_refused_unchanged() {
     let refused = attnx_sqlite::open(&path).err();
     assert!(matches!(refused, Some(StorageError::Failed(message)) if message.contains("1000")));
     assert_eq!(schema(), before);
+}
+
+#[test]
+fn a_session_is_open_only_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("session.db");
+    let first = attnx_sqlite::open(&path).unwrap();
+    let busy = StorageError::Failed("another process works on it".into());
+    assert_eq!(attnx_sqlite::open(&path).err(), Some(busy));
+    drop(first);
+    assert!(attnx_sqlite::open(&path).is_ok());
 }
 
 #[test]
