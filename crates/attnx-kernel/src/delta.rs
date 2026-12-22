@@ -1,4 +1,5 @@
-//! Changes to a JSON document, in the tuple form that Chord stores.
+//! Changes to a JSON document, in the tuple form that Chord stores. The keys of an object have no
+//! order: a change can move them.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use serde_json::{Value, json};
@@ -18,16 +19,12 @@ pub enum Op {
     Set(Path, Value),
     Delete(Path),
     Append(Path, String),
-    /// Removes this many UTF-16 code units from the front of a string.
-    Trim(Path, usize),
     Splice {
         path: Path,
         index: usize,
         remove: usize,
         items: Vec<Value>,
     },
-    /// `new[i] = old[permutation[i]]`
-    Permute(Path, Vec<usize>),
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -41,14 +38,12 @@ impl Serialize for Op {
             Op::Set(path, value) => ("s", path, value).serialize(serializer),
             Op::Delete(path) => ("d", path).serialize(serializer),
             Op::Append(path, text) => ("a", path, text).serialize(serializer),
-            Op::Trim(path, count) => ("t", path, count).serialize(serializer),
             Op::Splice {
                 path,
                 index,
                 remove,
                 items,
             } => ("p", path, index, remove, items).serialize(serializer),
-            Op::Permute(path, permutation) => ("m", path, permutation).serialize(serializer),
         }
     }
 }
@@ -83,10 +78,6 @@ impl<'de> Deserialize<'de> for Op {
                 let (path, text) = read(fields)?;
                 Op::Append(path, text)
             }
-            "t" => {
-                let (path, count) = read(fields)?;
-                Op::Trim(path, count)
-            }
             "p" => {
                 let (path, index, remove, items) = read(fields)?;
                 Op::Splice {
@@ -95,10 +86,6 @@ impl<'de> Deserialize<'de> for Op {
                     remove,
                     items,
                 }
-            }
-            "m" => {
-                let (path, permutation) = read(fields)?;
-                Op::Permute(path, permutation)
             }
             other => return Err(D::Error::custom(format!("unknown change {other:?}"))),
         })
@@ -131,7 +118,7 @@ fn apply_one(root: &mut Value, op: Op) -> Result<(), Misfit> {
             let (parent, last) = parent(root, &path)?;
             match (parent, last) {
                 (Value::Object(object), Segment::Key(key)) => {
-                    object.shift_remove(key);
+                    object.swap_remove(key);
                 }
                 (Value::Array(array), Segment::Index(index)) if *index < array.len() => {
                     array.remove(*index);
@@ -141,13 +128,6 @@ fn apply_one(root: &mut Value, op: Op) -> Result<(), Misfit> {
         }
         Op::Append(path, text) => match at(root, &path)? {
             Value::String(current) => current.push_str(&text),
-            _ => return Err(misfit(&path)),
-        },
-        Op::Trim(path, count) => match at(root, &path)? {
-            Value::String(current) => {
-                let end = utf16_boundary(current, count).ok_or_else(|| misfit(&path))?;
-                current.drain(..end);
-            }
             _ => return Err(misfit(&path)),
         },
         Op::Splice {
@@ -163,18 +143,83 @@ fn apply_one(root: &mut Value, op: Op) -> Result<(), Misfit> {
             }
             _ => return Err(misfit(&path)),
         },
-        Op::Permute(path, permutation) => match at(root, &path)? {
-            Value::Array(array) if array.len() == permutation.len() => {
-                let reordered: Option<Vec<_>> = permutation
-                    .iter()
-                    .map(|from| array.get(*from).cloned())
-                    .collect();
-                *array = reordered.ok_or_else(|| misfit(&path))?;
-            }
-            _ => return Err(misfit(&path)),
-        },
     }
     Ok(())
+}
+
+/// The changes that turn `old` into `new`. They carry what changed and not what stayed, for text
+/// that grows at its end and for arrays that change in one place.
+pub fn diff(old: &Value, new: &Value) -> Vec<Op> {
+    let mut ops = Vec::new();
+    compare(&mut Vec::new(), old, new, &mut ops);
+    ops
+}
+
+fn compare(path: &mut Path, old: &Value, new: &Value, ops: &mut Vec<Op>) {
+    match (old, new) {
+        (Value::Object(old), Value::Object(new)) => {
+            for key in old.keys().filter(|key| !new.contains_key(*key)) {
+                ops.push(Op::Delete(below(path, Segment::Key(key.clone()))));
+            }
+            for (key, value) in new {
+                let segment = Segment::Key(key.clone());
+                match old.get(key) {
+                    Some(before) => compare_below(path, segment, before, value, ops),
+                    None => ops.push(Op::Set(below(path, segment), value.clone())),
+                }
+            }
+        }
+        (Value::Array(old), Value::Array(new)) => compare_arrays(path, old, new, ops),
+        (Value::String(old), Value::String(new))
+            if new.len() > old.len() && new.starts_with(old) =>
+        {
+            ops.push(Op::Append(path.clone(), new[old.len()..].to_owned()));
+        }
+        _ if old == new => {}
+        _ if path.is_empty() => ops.push(Op::Replace(new.clone())),
+        _ => ops.push(Op::Set(path.clone(), new.clone())),
+    }
+}
+
+fn compare_arrays(path: &mut Path, old: &[Value], new: &[Value], ops: &mut Vec<Op>) {
+    let same = |(old, new): &(&Value, &Value)| old == new;
+    let start = old.iter().zip(new).take_while(same).count();
+    let (old, new) = (&old[start..], &new[start..]);
+    let end = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(same)
+        .count();
+    let (old, new) = (&old[..old.len() - end], &new[..new.len() - end]);
+    let grown_at_its_end = end == 0 && old.len() < new.len();
+    let pairs = match old.len() == new.len() || grown_at_its_end {
+        true => old.len(),
+        false => 0,
+    };
+    for (offset, (old, new)) in old.iter().zip(new).take(pairs).enumerate() {
+        compare_below(path, Segment::Index(start + offset), old, new, ops);
+    }
+    if old.len() > pairs || new.len() > pairs {
+        ops.push(Op::Splice {
+            path: path.clone(),
+            index: start + pairs,
+            remove: old.len() - pairs,
+            items: new[pairs..].to_vec(),
+        });
+    }
+}
+
+fn compare_below(path: &mut Path, segment: Segment, old: &Value, new: &Value, ops: &mut Vec<Op>) {
+    path.push(segment);
+    compare(path, old, new, ops);
+    path.pop();
+}
+
+fn below(path: &Path, segment: Segment) -> Path {
+    let mut path = path.clone();
+    path.push(segment);
+    path
 }
 
 fn at<'a>(root: &'a mut Value, path: &[Segment]) -> Result<&'a mut Value, Misfit> {
@@ -195,24 +240,14 @@ fn parent<'a, 'p>(
     Ok((at(root, above)?, last))
 }
 
-/// The byte offset after `units` UTF-16 code units, or none inside a surrogate pair.
-fn utf16_boundary(text: &str, units: usize) -> Option<usize> {
-    let mut left = units;
-    for (offset, character) in text.char_indices() {
-        if left == 0 {
-            return Some(offset);
-        }
-        left = left.checked_sub(character.len_utf16())?;
-    }
-    Some(text.len())
-}
-
 fn misfit(path: &[Segment]) -> Misfit {
     Misfit(json!(path).to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn changed(value: Value, ops: Value) -> Result<Value, Misfit> {
@@ -222,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn each_change_gives_the_value_chord_gives() {
+    fn each_change_gives_the_value_that_chord_gives() {
         let cases = [
             (json!({"a": 1}), json!([["r", {"b": 2}]]), json!({"b": 2})),
             (
@@ -251,29 +286,14 @@ mod tests {
                 json!({"a": "hey"}),
             ),
             (
-                json!({"a": "😀bc"}),
-                json!([["t", ["a"], 2]]),
-                json!({"a": "bc"}),
-            ),
-            (
-                json!({"a": "bc"}),
-                json!([["t", ["a"], 9]]),
-                json!({"a": ""}),
-            ),
-            (
                 json!([1, 2, 3]),
                 json!([["p", [], 1, 1, [8, 9]]]),
                 json!([1, 8, 9, 3]),
             ),
-            (
-                json!(["x", "y", "z"]),
-                json!([["m", [], [2, 0, 1]]]),
-                json!(["z", "x", "y"]),
-            ),
         ];
         for (before, ops, after) in cases {
             let result = changed(before, ops.clone()).unwrap();
-            assert_eq!(result.to_string(), after.to_string(), "{ops}");
+            assert_eq!(result, after, "{ops}");
         }
     }
 
@@ -284,8 +304,6 @@ mod tests {
             (json!([1]), json!([["s", [2], 1]])),
             (json!([1]), json!([["d", [1]]])),
             (json!({"a": 1}), json!([["a", ["a"], "x"]])),
-            (json!({"a": "😀"}), json!([["t", ["a"], 1]])),
-            (json!([1, 2]), json!([["m", [], [0]]])),
         ];
         for (before, ops) in cases {
             assert!(changed(before, ops.clone()).is_err(), "{ops}");
@@ -299,11 +317,68 @@ mod tests {
             ["s", ["a", 0], 1],
             ["d", ["a"]],
             ["a", ["a"], "x"],
-            ["t", ["a"], 1],
-            ["p", [], 0, 1, [2]],
-            ["m", [], [1, 0]]
+            ["p", [], 0, 1, [2]]
         ]);
         let ops: Vec<Op> = serde_json::from_value(stored.clone()).unwrap();
         assert_eq!(json!(ops), stored);
+    }
+
+    #[test]
+    fn a_diff_carries_only_what_changed() {
+        let cases = [
+            (
+                json!({"a": "he"}),
+                json!({"a": "hey"}),
+                json!([["a", ["a"], "y"]]),
+            ),
+            (
+                json!({"a": 1, "b": {"c": 2}}),
+                json!({"b": {"c": 3}, "d": 4}),
+                json!([["d", ["a"]], ["s", ["b", "c"], 3], ["s", ["d"], 4]]),
+            ),
+            (
+                json!([1, 2, 3, 4]),
+                json!([1, 9, 4]),
+                json!([["p", [], 1, 2, [9]]]),
+            ),
+            (
+                json!([{"text": "a"}, {"text": "b"}]),
+                json!([{"text": "a"}, {"text": "bc"}, {"text": "d"}]),
+                json!([["a", [1, "text"], "c"], ["p", [], 2, 0, [{"text": "d"}]]]),
+            ),
+            (json!([1]), json!({}), json!([["r", {}]])),
+            (json!({"a": [1, "x"]}), json!({"a": [1, "x"]}), json!([])),
+        ];
+        for (old, new, ops) in cases {
+            assert_eq!(json!(diff(&old, &new)), ops);
+        }
+    }
+
+    fn json_value() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            (0..4).prop_map(Value::from),
+            "[aé🙂]{0,3}".prop_map(Value::from),
+        ];
+        leaf.prop_recursive(4, 32, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..5).prop_map(Value::from),
+                prop::collection::btree_map("[abc]", inner, 0..4)
+                    .prop_map(|fields| Value::Object(fields.into_iter().collect())),
+            ]
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn a_diff_applied_to_the_old_value_gives_the_new_one(
+            old in json_value(),
+            new in json_value(),
+        ) {
+            let mut value = old.clone();
+            apply(&mut value, diff(&old, &new)).unwrap();
+            prop_assert_eq!(value, new);
+        }
     }
 }

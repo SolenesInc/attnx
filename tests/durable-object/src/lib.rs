@@ -1,6 +1,6 @@
 use attnx_kernel::{
-    ConversationId, EntryId, EntryQuery, ROOT_CONVERSATION, ScanOrder, SqliteStorage, Storage,
-    Write,
+    ConversationId, EntryId, EntryQuery, ROOT_CONVERSATION, Records, ScanOrder, SqliteStorage,
+    Storage, Write,
 };
 use attnx_storage_tests::{CASES, check_sql};
 use serde_json::{Value, json};

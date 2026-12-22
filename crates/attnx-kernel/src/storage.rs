@@ -30,19 +30,9 @@ pub struct Stored {
     pub refused: Option<Refusal>,
 }
 
-/// Where a session keeps its records. The session is the only writer and calls `commit` one at a time.
-///
-/// Storage trusts the session to write records that make sense together. It enforces that a batch
-/// is atomic, that an ID belongs to one record, and that a document has one current life.
-pub trait Storage {
-    /// Stores each batch as its own atomic commit, in order, in as few round trips as possible.
-    /// Each is checked against what the ones before it left, and the first refusal ends the call.
-    /// Every batch holds at least one write.
-    fn commit<'a>(&'a self, batches: &'a [Batch]) -> Call<'a, Stored>;
-
-    /// An ID above every one minted since the storage was opened and every one stored.
-    fn mint_id(&self) -> Call<'_, RawId>;
-
+/// Everything that a storage can be asked. It answers with what is stored, and never waits for a
+/// commit that is on the way.
+pub trait Records {
     fn conversation(&self, id: ConversationId) -> Call<'_, Option<ConversationRecord>>;
     fn scan_conversations(
         &self,
@@ -106,8 +96,24 @@ pub trait Storage {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Call<'_, Page<DocumentRecord>>;
+}
 
-    /// Frees what the storage holds, such as a file, which is complete afterwards.
+/// Where a session keeps its records. The session is the only writer and calls `commit` one at a time.
+///
+/// Storage trusts the session to write records that make sense together. It enforces that a batch
+/// is atomic, that an ID belongs to one record, and that a document has one current life.
+pub trait Storage: Records {
+    /// Stores each batch as its own atomic commit, in order, in as few round trips as possible.
+    /// Each is checked against what the ones before it left, and the first refusal ends the call.
+    /// Every batch holds at least one write.
+    fn commit<'a>(&'a self, batches: &'a [Batch]) -> Call<'a, Stored>;
+
+    /// An ID above every one minted since the storage was opened and every one stored. It never
+    /// waits for a commit that is on the way.
+    fn mint_id(&self) -> Call<'_, RawId>;
+
+    /// Frees what the storage holds, such as a file, which is complete afterwards. No commit is on
+    /// the way. A read may be, and can fail.
     fn close(&self) -> Call<'_, ()>;
 }
 

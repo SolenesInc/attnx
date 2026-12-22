@@ -16,8 +16,9 @@ use crate::records::{
     SubmissionRecord, TaskRecord,
 };
 use crate::storage::{
-    Call, ConversationQuery, Cursor, DocumentQuery, EntryQuery, Page, ScanOrder, ScanStart,
-    Storage, StorageError, Stored, StoredDocument, StoredEntry, SubmissionQuery, TaskQuery,
+    Call, ConversationQuery, Cursor, DocumentQuery, EntryQuery, Page, Records, ScanOrder,
+    ScanStart, Storage, StorageError, Stored, StoredDocument, StoredEntry, SubmissionQuery,
+    TaskQuery,
 };
 
 /// Keeps a session in memory. Nothing survives it.
@@ -106,6 +107,13 @@ impl Storage for MemoryStorage {
         .boxed_local()
     }
 
+    fn close(&self) -> Call<'_, ()> {
+        self.0.borrow_mut().take();
+        ready(Ok(())).boxed_local()
+    }
+}
+
+impl Records for MemoryStorage {
     fn conversation(&self, id: ConversationId) -> Call<'_, Option<ConversationRecord>> {
         self.read(|state| Ok(state.conversations.get(&id).cloned()))
     }
@@ -299,11 +307,6 @@ impl Storage for MemoryStorage {
                 record.document.id.into()
             }))
         })
-    }
-
-    fn close(&self) -> Call<'_, ()> {
-        self.0.borrow_mut().take();
-        ready(Ok(())).boxed_local()
     }
 }
 

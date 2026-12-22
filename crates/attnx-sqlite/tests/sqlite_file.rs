@@ -1,5 +1,5 @@
 use attnx_kernel::{
-    Base, Content, ConversationId, DocumentId, EntryId, Point, ROOT_CONVERSATION, Storage,
+    Base, Content, ConversationId, DocumentId, EntryId, Point, ROOT_CONVERSATION, Records, Storage,
     StorageError, Write,
 };
 use attnx_storage_tests::{CASES, check_sql};

@@ -10,12 +10,13 @@ attnx is experimental. The formats it stores can still change without a migratio
 
 ## What works today
 
-The storage layer: records, versioned documents that change by small operations, and commits that
-store many batches in order.
+A session with one line of atomic commits over conversations, entries, submissions and versioned
+documents. A conversation can fork at any entry. Commits that gather while storage is busy are
+stored in one call.
 
 | Crate | What it holds |
 | --- | --- |
-| `attnx-kernel` | The records, the storage contract, storage in memory, and storage in any SQLite that a host has |
+| `attnx-kernel` | The session, its records, the storage contract, storage in memory, and storage in any SQLite that a host has |
 | `attnx-sqlite` | The SQLite file for native hosts |
 | `attnx-storage-tests` | The cases that every storage passes, which also run inside a Durable Object |
 

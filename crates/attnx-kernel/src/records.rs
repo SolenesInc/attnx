@@ -159,6 +159,53 @@ pub enum SubmissionStatus {
     Unanswered,
 }
 
+/// How a submission ends.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Settlement {
+    Answered(EntryId),
+    Unanswered(Unanswered),
+}
+
+impl SubmissionProgress {
+    /// The entry of a queued submission joined the conversation.
+    pub(crate) fn placed(&self, entry: EntryId) -> Option<Self> {
+        match self {
+            Self::Input(InputProgress::Queued) => {
+                Some(Self::Input(InputProgress::Placed { entry }))
+            }
+            Self::Write(WriteProgress::Queued) => Some(Self::Write(WriteProgress::Done { entry })),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn settled(&self, settlement: Settlement) -> Option<Self> {
+        use Settlement::{Answered, Unanswered};
+        match (self, settlement) {
+            (Self::Input(InputProgress::Placed { entry }), Answered(answer)) => {
+                let entry = *entry;
+                Some(Self::Input(InputProgress::Done { entry, answer }))
+            }
+            (Self::Continue(ContinueProgress::Placed), Answered(answer)) => {
+                Some(Self::Continue(ContinueProgress::Done { answer }))
+            }
+            (Self::Input(InputProgress::Queued), Unanswered(why)) => {
+                Some(Self::Input(InputProgress::Unanswered { entry: None, why }))
+            }
+            (Self::Input(InputProgress::Placed { entry }), Unanswered(why)) => {
+                let entry = Some(*entry);
+                Some(Self::Input(InputProgress::Unanswered { entry, why }))
+            }
+            (Self::Write(WriteProgress::Queued), Unanswered(why)) => {
+                Some(Self::Write(WriteProgress::Unanswered(why)))
+            }
+            (Self::Continue(ContinueProgress::Placed), Unanswered(why)) => {
+                Some(Self::Continue(ContinueProgress::Unanswered(why)))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl SubmissionRecord {
     pub fn status(&self) -> SubmissionStatus {
         use SubmissionProgress::{Continue, Input, Write};

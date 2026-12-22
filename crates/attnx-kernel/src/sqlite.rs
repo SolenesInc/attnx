@@ -19,8 +19,9 @@ use crate::records::{
     SubmissionRecord, TaskRecord,
 };
 use crate::storage::{
-    Call, ConversationQuery, Cursor, DocumentQuery, EntryQuery, Page, ScanOrder, ScanStart,
-    Storage, StorageError, Stored, StoredDocument, StoredEntry, SubmissionQuery, TaskQuery,
+    Call, ConversationQuery, Cursor, DocumentQuery, EntryQuery, Page, Records, ScanOrder,
+    ScanStart, Storage, StorageError, Stored, StoredDocument, StoredEntry, SubmissionQuery,
+    TaskQuery,
 };
 
 const SCHEMA: i64 = 1;
@@ -538,6 +539,13 @@ impl<D: Sql> Storage for SqliteStorage<D> {
         })
     }
 
+    fn close(&self) -> Call<'_, ()> {
+        self.tables.borrow_mut().take();
+        ready(Ok(())).boxed_local()
+    }
+}
+
+impl<D: Sql> Records for SqliteStorage<D> {
     fn conversation(&self, id: ConversationId) -> Call<'_, Option<ConversationRecord>> {
         let sql = "SELECT record FROM conversations WHERE id = ?";
         self.read(|tables| tables.record(sql, &[id.into()]))
@@ -709,11 +717,6 @@ impl<D: Sql> Storage for SqliteStorage<D> {
                 |record: &DocumentRecord| record.document.id.into(),
             )
         })
-    }
-
-    fn close(&self) -> Call<'_, ()> {
-        self.tables.borrow_mut().take();
-        ready(Ok(())).boxed_local()
     }
 }
 

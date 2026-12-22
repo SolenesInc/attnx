@@ -17,3 +17,4 @@ thiserror.workspace = true
 [dev-dependencies]
 attnx-storage-tests.workspace = true
 futures = { workspace = true, features = ["executor"] }
+proptest = "1.12.0"

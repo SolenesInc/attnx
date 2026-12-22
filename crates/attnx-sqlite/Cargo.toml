@@ -15,5 +15,6 @@ rusqlite.workspace = true
 [dev-dependencies]
 attnx-storage-tests.workspace = true
 futures = { workspace = true, features = ["executor"] }
+serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
