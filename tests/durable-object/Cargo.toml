@@ -11,7 +11,10 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+attnx-agent.workspace = true
+attnx-codemode.workspace = true
 attnx-kernel.workspace = true
+attnx-models.workspace = true
 attnx-storage-tests.workspace = true
 console_error_panic_hook = "0.1"
 futures.workspace = true

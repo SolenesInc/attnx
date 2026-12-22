@@ -423,9 +423,9 @@ async fn bash_tells_what_a_command_put_out_and_how_it_ended() {
     );
     assert_eq!(results[1].details, Some(json!({"exitCode": 3})));
     assert!(results[1].is_error);
-    assert_eq!(texts(&results[2]), ["The command put nothing out."]);
+    assert_eq!(texts(&results[2]), ["The call put nothing out."]);
     assert!(!results[2].is_error);
-    assert_eq!(texts(&results[3]), ["The command put nothing out."]);
+    assert_eq!(texts(&results[3]), ["The call put nothing out."]);
     assert_eq!(
         texts(&results[4]),
         ["The command ended with exit code 137."]

@@ -11,7 +11,7 @@ use attnx_telemetry::{Event, ModelCallEnd, Resumed, RunEnd};
 use serde::{Deserialize, Serialize};
 
 use crate::context;
-use crate::documents::{Attempt, Live, ModelRef, Retry, RunReport, Settings, Slot, SlotStatus};
+use crate::documents::{Attempt, Live, ModelRef, Retry, RunReport, Settings, Slot};
 use crate::host::Host;
 use crate::progress::show_while;
 use crate::runs::{self, Boundary, Outcome};
@@ -296,19 +296,13 @@ impl Generation {
             let answer = runs::append_answer(tx, conversation, message).await?;
             let mut slots = Vec::new();
             for (call, name) in calls {
-                let input = ToolInput {
+                let input = ToolInput::Answered {
                     answer,
                     call: call.clone(),
                 };
                 let owner = TaskOwner::Task(run.id());
-                slots.push(Slot {
-                    task: tx.create_task::<ToolTask>(owner, input).await?,
-                    call,
-                    name,
-                    status: SlotStatus::Pending,
-                    output: None,
-                    entry: None,
-                });
+                let task = tx.create_task::<ToolTask>(owner, input).await?;
+                slots.push(Slot::pending(task, call, name, None));
             }
             let tools: Vec<TaskId> = slots.iter().map(|slot| slot.task).collect();
             let live = tx.doc(conversation, Live::default).await?;

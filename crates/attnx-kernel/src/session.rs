@@ -255,6 +255,22 @@ impl Session {
         }
     }
 
+    /// Waits until none of the tasks goes on by itself: each sleeps, waits or has ended.
+    pub async fn wait_until_at_rest(&self, tasks: &[TaskId]) -> Result<(), SessionError> {
+        let rests = |live: &Live| {
+            let state = &live.record.state;
+            matches!(
+                state,
+                TaskState::Sleeping { .. } | TaskState::Waiting { .. }
+            )
+        };
+        let rest = |work: &Work| {
+            let mut live = tasks.iter().filter_map(|id| work.live().get(id));
+            live.all(rests)
+        };
+        self.0.work_until(rest).await
+    }
+
     /// Waits until the submission is answered, or it is certain that it never will be.
     pub async fn wait_for_submission(
         &self,

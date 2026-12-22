@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::future::pending;
 use std::pin::pin;
 
-use attnx_agent::{Conversation, Live, Note, Retry as Retrying, RunReport, Slot, SlotStatus};
+use attnx_agent::{
+    Conversation, Live, NestedCall, Note, Retry as Retrying, RunReport, Slot, SlotStatus,
+};
 use attnx_kernel::{EntryId, EntryRecord, SessionError, TaskId, Watch};
 use attnx_models::{AssistantMessage, Block, Message as Said, Part, StopReason, ToolCall};
 use futures::future::{Either, select};
@@ -20,8 +22,7 @@ const OUTPUT_EVERY: u64 = 1000;
 pub(crate) struct View {
     chat: Conversation,
     watch: Watch<Live>,
-    live: Live,
-    /// When `live` is worth another look, though it is the same.
+    /// When the live state is worth another look, though it is the same.
     look_at: Option<u64>,
     after: Option<EntryId>,
     /// The items that can still change, as the client has them.
@@ -31,7 +32,8 @@ pub(crate) struct View {
     /// Nothing is shown yet, and a client that comes back can have a part of an attempt that nothing
     /// holds any more.
     is_first_look: bool,
-    /// The calls of the last answer, by the IDs of their items.
+    /// The calls of the last answer, and those that go on which one of them made, by the IDs of their
+    /// items.
     calls: HashMap<String, ToolCall>,
     /// When the client got the output of a running tool.
     output_at: HashMap<String, u64>,
@@ -51,7 +53,6 @@ impl View {
     pub async fn open(chat: Conversation, after: Option<EntryId>) -> Result<Self, SessionError> {
         let mut view = View {
             watch: chat.watch(),
-            live: Live::default(),
             look_at: None,
             chat,
             after: None,
@@ -65,7 +66,7 @@ impl View {
         if let Some(after) = after {
             let entries = view.chat.entries(None).await?.into_iter();
             for entry in entries.take_while(|entry| entry.id <= after) {
-                view.entry(entry, &mut Lines::new())?;
+                view.entry(entry, None, &mut Lines::new())?;
             }
         }
         Ok(view)
@@ -87,22 +88,33 @@ impl View {
                 }
             };
             let changed = match select(pin!(self.watch.next()), pin!(due)).await {
-                Either::Left((live, _)) => Some(live?.unwrap_or_default()),
+                Either::Left((live, _)) => Some(live?),
                 Either::Right(_) => None,
             };
-            if let Some(live) = changed {
-                self.live = live;
-            }
             // Stays until the live state is shown.
             self.look_at = Some(0);
+            let live = match changed {
+                Some(live) => live,
+                // One from before could be older than the entries that the client has.
+                None => self.chat.watch().next().await?,
+            };
+            let live = live.unwrap_or_default();
             let entries = self.chat.entries(self.after).await?;
             let mut lines = Lines::new();
             if entries.is_empty() {
-                self.look(&mut lines);
+                self.learn_nested(&live).await?;
+                self.look(&live, &mut lines);
             } else {
+                let mut nested = HashMap::new();
+                for entry in &entries {
+                    if let Some(Note::Nested { task, .. }) = Note::of(entry) {
+                        nested.insert(entry.id, self.chat.nested(task).await?);
+                    }
+                }
                 // They can be newer than the live state, which waits for the next look.
                 for entry in entries {
-                    self.entry(entry, &mut lines)?;
+                    let nested = nested.remove(&entry.id);
+                    self.entry(entry, nested, &mut lines)?;
                 }
                 let position = self.after.map(|after| Message::Position { after });
                 lines.extend(position);
@@ -113,21 +125,35 @@ impl View {
         }
     }
 
+    /// Finds out what the calls are that others made.
+    async fn learn_nested(&mut self, live: &Live) -> Result<(), SessionError> {
+        let Some(run) = &live.run else {
+            return Ok(());
+        };
+        for slot in live.tools.iter().filter(|slot| slot.by.is_some()) {
+            let id = call_id(run.task, &slot.call);
+            if !self.calls.contains_key(&id) {
+                let nested = self.chat.nested(slot.task).await?;
+                self.calls.insert(id, nested.call);
+            }
+        }
+        Ok(())
+    }
+
     /// Shows the live state, when the client has every entry that came before it.
-    fn look(&mut self, lines: &mut Lines) {
+    fn look(&mut self, live: &Live, lines: &mut Lines) {
         self.look_at = None;
-        let live = self.live.clone();
         if let Some(run) = &live.run {
             if self.is_first_look {
                 self.go_back(run.task, lines);
             }
-            self.attempt(run.task, &live, lines);
+            self.attempt(run.task, live, lines);
             for slot in &live.tools {
                 self.slot(run.task, slot, lines);
             }
         }
         self.is_first_look = false;
-        let retry = live.attempt.and_then(|attempt| attempt.retry);
+        let retry = live.attempt.as_ref().and_then(|now| now.retry.clone());
         let retry = retry.map(|Retrying { at, error, .. }| Retry { at, error });
         let working = live.run.is_some();
         let status = Message::Status { working, retry };
@@ -151,9 +177,17 @@ impl View {
         lines.push(Message::Answer { answer, texts });
     }
 
-    fn entry(&mut self, entry: EntryRecord, lines: &mut Lines) -> Result<(), SessionError> {
+    fn entry(
+        &mut self,
+        entry: EntryRecord,
+        nested: Option<NestedCall>,
+        lines: &mut Lines,
+    ) -> Result<(), SessionError> {
         self.after = Some(entry.id);
         let note = Note::of(&entry);
+        if let (Some(Note::Nested { generation, .. }), Some(nested)) = (&note, nested) {
+            self.nested(*generation, nested, lines);
+        }
         if let Some(Note::RunEnd { generation, report }) = note {
             if self.is_first_look {
                 self.go_back(generation, lines);
@@ -191,6 +225,7 @@ impl View {
                     if let Some(call) = self.calls.get(&id) {
                         let (text, images) = parts(&result.content);
                         let item = Item::Call {
+                            by: None,
                             tool: call.name.clone(),
                             arguments: call.arguments.clone(),
                             status: SlotStatus::Done,
@@ -208,6 +243,31 @@ impl View {
         Ok(())
     }
 
+    /// Shows how a call ended that another call made. The item does not change any more.
+    fn nested(&mut self, generation: TaskId, nested: NestedCall, lines: &mut Lines) {
+        let NestedCall { by, call, found } = nested;
+        let id = call_id(generation, &call.id);
+        self.shown.shift_remove(&id);
+        self.calls.remove(&id);
+        self.output_at.remove(&id);
+        let Some(found) = found else {
+            return;
+        };
+        let details = found.output.details.clone();
+        let (text, images) = parts(&found.output.into_parts());
+        let item = Item::Call {
+            by: Some(call_id(generation, &by)),
+            tool: call.name,
+            arguments: call.arguments,
+            status: SlotStatus::Done,
+            end: Some(found.end),
+            text,
+            images,
+            details,
+        };
+        lines.push(Message::Item { id, item });
+    }
+
     fn end(&mut self, id: EntryId, report: RunReport, lines: &mut Lines) {
         let item = Item::End(report);
         let id = id.to_string();
@@ -221,7 +281,7 @@ impl View {
         self.calls.clear();
         for call in answer.tool_calls() {
             let id = call_id(generation, &call.id);
-            self.show(id.clone(), item_of(call, SlotStatus::Pending), lines);
+            self.show(id.clone(), item_of(call, None, SlotStatus::Pending), lines);
             self.calls.insert(id, call.clone());
         }
     }
@@ -271,7 +331,8 @@ impl View {
         if slot.status == SlotStatus::Done {
             return;
         }
-        let mut item = item_of(call, slot.status);
+        let by = slot.by.as_ref().map(|by| call_id(generation, by));
+        let mut item = item_of(call, by, slot.status);
         if let (Some(output), Some(text)) = (&slot.output, item.text()) {
             *text = end_of(output.text()).into();
         }
@@ -288,7 +349,10 @@ impl View {
             self.look_at = Some(at + OUTPUT_EVERY);
             return;
         }
-        self.output_at.insert(id.clone(), now);
+        // The first output shows at once.
+        if slot.output.is_some() {
+            self.output_at.insert(id.clone(), now);
+        }
         self.show(id, item, lines);
     }
 
@@ -330,8 +394,9 @@ fn call_id(generation: TaskId, call: &str) -> String {
     format!("{generation}/{call}")
 }
 
-fn item_of(call: &ToolCall, status: SlotStatus) -> Item {
+fn item_of(call: &ToolCall, by: Option<String>, status: SlotStatus) -> Item {
     Item::Call {
+        by,
         tool: call.name.clone(),
         arguments: call.arguments.clone(),
         status,

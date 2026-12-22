@@ -72,7 +72,8 @@ and gets, among others:
 {"type": "text", "id": "13.0", "at": 9, "text": " 3 files."}
 ```
 
-The program shows the items as a list. A tool that is not in `freeTools` waits for `decide`. After a
+The program shows the items as a list. A tool that is not in `freeTools` waits for `decide`. A call that
+`codemode` made has the ID of the `codemode` call as `by`, and waits for `decide` as any other. After a
 crash, the program starts attnx again, opens the session after the last position that it stored, and
 sends again each message that it is not sure of, because one `request` counts once. When the session
 does not hold that position, attnx says `lost` and ends, and the program starts it again and opens the
@@ -82,8 +83,8 @@ session from its beginning.
 ## What works today
 
 A session with one line of atomic commits over conversations, entries, submissions and versioned
-documents. A conversation can fork at any entry. Commits that gather while storage is busy are
-stored in one call.
+documents. A conversation can fork at any entry. Commits that come at the same time, or while storage
+is busy, are stored in one call.
 
 Tasks that a crash cannot stop. A task goes on from the last step it committed. It can own other
 tasks and wait for them, sleep, and take signals from outside. An abort ends the work below it first
@@ -95,6 +96,12 @@ hears that the command was interrupted, and decides. A tool can wait until a per
 message can wait for the end of a run or join it after the tools that run now. A host can listen to
 what happens, and gets numbers and names but no text of a conversation.
 
+Code mode, for work that takes many calls. The model writes a program in JavaScript or TypeScript, and
+`codemode` runs it. The program calls the other tools, and the model gets only what it returns or logs.
+It has no files, network or timers of its own. After a crash it goes on where it was: it runs again
+from its start, gets the results that it had, at the same times and with the same random numbers, and no
+call runs twice. Limits on steps, time and memory stop a program that never ends.
+
 | Crate | What it holds |
 | --- | --- |
 | `attnx-kernel` | The session, its tasks and their scheduler, its records, the storage contract, storage in memory, and storage in any SQLite that a host has |
@@ -102,6 +109,7 @@ what happens, and gets numbers and names but no text of a conversation.
 | `attnx-telemetry` | The events that a host can listen to |
 | `attnx-agent` | Runs, tool calls, the messages that wait, and the interface for tools |
 | `attnx-tools` | The tools read, write, edit and bash, on the files and the shell that a host gives |
+| `attnx-codemode` | The tool codemode, which runs programs that call the other tools |
 | `attnx-protocol` | The commands and messages of `attnx serve`, for any connection that carries lines |
 | `attnx` | Files, shell, HTTP, clock and MCP servers of a machine, and the program `attnx` |
 | `attnx-sqlite` | The SQLite file for native hosts |

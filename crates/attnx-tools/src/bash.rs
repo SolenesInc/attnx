@@ -80,9 +80,6 @@ impl Tool for Bash {
                 );
             }
             match ended {
-                Some(Exit { code: 0, .. }) if output.text().is_empty() => {
-                    notes.push("The command put nothing out.".into());
-                }
                 Some(Exit { code: 0, .. }) => {}
                 Some(Exit { code, .. }) => {
                     notes.push(format!("The command ended with exit code {code}."));
@@ -92,10 +89,10 @@ impl Tool for Bash {
                     timeout.unwrap_or_default()
                 )),
             }
-            let parts = [output.text(), &notes.join("\n")];
-            let parts = parts.into_iter().filter(|part| !part.is_empty());
+            let text = Some(output.text()).filter(|text| !text.is_empty());
             Ok(ToolOutput {
-                content: parts.map(Part::text).collect(),
+                content: text.map(Part::text).into_iter().collect(),
+                notes,
                 details: ended.map(|exit| json!({"exitCode": exit.code})),
                 is_error: ended.is_none_or(|exit| exit.code != 0),
             })

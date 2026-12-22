@@ -13,6 +13,7 @@ use worker::{
 };
 
 mod clock;
+mod program;
 mod sql;
 
 #[durable_object]
@@ -30,7 +31,7 @@ impl DurableObject for SessionObject {
         }
     }
 
-    async fn fetch(&self, request: Request) -> Result<Response> {
+    async fn fetch(&self, mut request: Request) -> Result<Response> {
         match request.path().as_str() {
             "/case" => {
                 let name = object_name(&request)?;
@@ -47,6 +48,8 @@ impl DurableObject for SessionObject {
             "/said" => answer(self.said().await),
             "/walk" => answer(self.walk().await),
             "/stop" => answer(self.stop().await),
+            "/program" => answer(program::run(self.sql.clone(), request.text().await?).await),
+            "/marks" => Response::from_json(&program::marks(&self.sql)?),
             _ => Response::error("no such path", 404),
         }
     }

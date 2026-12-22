@@ -5,6 +5,7 @@
 mod machine;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use attnx_agent::*;
@@ -31,6 +32,8 @@ struct Client {
     items: Vec<(String, Item)>,
     after: Option<EntryId>,
     positions: Vec<EntryId>,
+    /// The calls whose end came since the client opened the conversation.
+    ended: HashSet<String>,
     /// All that is no item.
     heard: Vec<Value>,
     /// The type of each message that is no event.
@@ -45,7 +48,15 @@ impl Client {
         self.types.extend((kind != "event").then_some(kind));
         match message {
             Message::Item { id, item } => match self.place(&id) {
-                Some(at) => self.items[at].1 = item,
+                Some(at) => {
+                    let before = std::mem::replace(&mut self.items[at].1, item);
+                    if self.ended.contains(&id) {
+                        assert_eq!(self.items[at].1, before, "{id} had ended");
+                    }
+                    if let Item::Call { end: Some(_), .. } = self.items[at].1 {
+                        self.ended.insert(id);
+                    }
+                }
                 None => self.items.push((id, item)),
             },
             Message::Text { id, at, text } => {
@@ -87,6 +98,35 @@ impl Client {
     fn shown(&self) -> Vec<String> {
         self.items.iter().map(|(_, item)| line(item)).collect()
     }
+
+    /// The same, but the calls that a call made follow it in the order in which it made them.
+    fn in_order(&self) -> Vec<String> {
+        let place = |(id, item): &(String, Item)| match maker(id, item) {
+            Some((by, number)) => (self.top_level(&by), number + 1),
+            None => (self.top_level(id), 0),
+        };
+        let mut items: Vec<_> = self.items.iter().collect();
+        items.sort_by_key(|item| place(item));
+        items.into_iter().map(|(_, item)| line(item)).collect()
+    }
+
+    /// Which of the items this one is that no call made.
+    fn top_level(&self, id: &str) -> Option<usize> {
+        let mut items = self
+            .items
+            .iter()
+            .filter(|(id, item)| maker(id, item).is_none());
+        items.position(|(known, _)| known == id)
+    }
+}
+
+/// The call that made this one, and which of its calls it is.
+fn maker(id: &str, item: &Item) -> Option<(String, usize)> {
+    let Item::Call { by: Some(by), .. } = item else {
+        return None;
+    };
+    let number = id.rsplit('/').next().unwrap();
+    Some((by.clone(), number.parse().unwrap()))
 }
 
 fn text_of(item: &mut Item) -> &mut String {
@@ -134,6 +174,7 @@ impl Lab {
         client: Rc<RefCell<Client>>,
         turns: impl IntoIterator<Item = Turn>,
     ) -> Self {
+        client.borrow_mut().ended.clear();
         let after = client.borrow().after;
         let lab = Lab::start(machine, client, turns);
         lab.send(json!({
@@ -171,6 +212,7 @@ impl Lab {
         let host = Host::default()
             .provider(Scripted::new(turns))
             .tool(Nap(clock))
+            .tool(Each)
             .telemetry(telemetry);
         let agent = machine.run(Agent::open(machine.storage(), machine.clock(), host));
         let (commands, lines) = unbounded();
@@ -195,7 +237,7 @@ impl Lab {
     /// Decides on every call that waits for it.
     fn decide(&self, is_allowed: bool) {
         let asking =
-            |(id, item): &(String, Item)| line(item).starts_with("nap asking").then(|| id.clone());
+            |(id, item): &(String, Item)| line(item).contains(" asking ").then(|| id.clone());
         let calls: Vec<String> = {
             let client = self.client.borrow();
             client.items.iter().filter_map(asking).collect()
@@ -248,10 +290,10 @@ impl Lab {
 
     /// Checks that a client that comes now sees the same as the one that was there all the time.
     fn done(self) {
-        let shown = self.shown();
+        let shown = self.client.borrow().in_order();
         self.machine.crash();
         let late = Lab::open(self.machine, Rc::default(), []);
-        assert_eq!(late.shown(), shown);
+        assert_eq!(late.client.borrow().in_order(), shown);
     }
 }
 
@@ -282,6 +324,47 @@ impl Tool for Nap {
         }
         .boxed_local()
     }
+}
+
+/// Lets others nap, all at once.
+struct Each;
+
+#[derive(serde::Deserialize)]
+struct Naps {
+    naps: Vec<Value>,
+}
+
+impl Tool for Each {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "each".into(),
+            description: "Lets others nap.".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    fn can_repeat(&self) -> bool {
+        true
+    }
+
+    fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
+        async move {
+            let mut calls = call.calls().await?;
+            for steps in call.arguments::<Naps>()?.naps {
+                let arguments = json!({"steps": steps}).as_object().unwrap().clone();
+                calls.make("nap", arguments);
+            }
+            while let Some(heard) = calls.hear().await? {
+                call.put_out(&format!("{} is up\n", heard.number));
+            }
+            Ok(ToolOutput::text("all are up"))
+        }
+        .boxed_local()
+    }
+}
+
+fn each(id: &str, naps: &[&[u64]]) -> Turn {
+    Turn::call(id, "each", json!({"naps": naps}))
 }
 
 struct IndexSteps(Vec<u64>);
@@ -559,6 +642,80 @@ fn a_client_that_names_no_free_tools_decides_on_each_call() {
 }
 
 #[test]
+fn a_client_sees_the_calls_that_a_call_makes() {
+    let lab = Lab::new([each("a", &[&[5000], &[100, 100]]), Turn::say("Done.")]);
+    lab.send(json!({"type": "configure", "setup": setup(&["each", "nap"])}));
+    lab.ask("r1", "go");
+    let calls = ["each running ", "nap running 5000\n", "nap running 100\n"];
+    assert_eq!(lab.shown()[1..], calls);
+    let by = |lab: &Lab| -> Vec<Option<String>> {
+        let client = lab.client.borrow();
+        let calls = client.items.iter().filter_map(|(_, item)| match item {
+            Item::Call { by, .. } => Some(by.clone()),
+            _ => None,
+        });
+        calls.collect()
+    };
+    let each = lab.client.borrow().items[1].0.clone();
+    let made = [None, Some(each.clone()), Some(each)];
+    assert_eq!(by(&lab), made);
+    lab.pass(100);
+    lab.pass(100);
+    lab.pass(1000);
+    let calls = [
+        "each running 1 is up\n",
+        "nap running 5000\n",
+        "nap done slept",
+    ];
+    assert_eq!(lab.shown()[1..], calls);
+    lab.pass(3800);
+    assert_eq!(by(&lab), made);
+    let end = [
+        "each done all are up",
+        "nap done slept",
+        "nap done slept",
+        "model says Done.",
+        "answered after 1",
+    ];
+    assert_eq!(lab.shown()[1..], end);
+    lab.done();
+}
+
+#[test]
+fn a_client_decides_on_a_call_that_a_call_made() {
+    let lab = Lab::new([each("a", &[&[]])]);
+    lab.send(json!({"type": "configure", "setup": setup(&["each"])}));
+    lab.ask("r1", "go");
+    assert_eq!(lab.shown()[1..], ["each running ", "nap asking "]);
+    let lab = lab.crash([Turn::say("I see.")]);
+    assert_eq!(lab.shown()[1..], ["each running ", "nap asking "]);
+    lab.decide(false);
+    let end = [
+        "each done all are up",
+        "nap refused No.",
+        "model says I see.",
+    ];
+    assert_eq!(lab.shown()[1..4], end);
+}
+
+#[test]
+fn a_call_that_ended_stays_ended_for_a_client() {
+    let naps: Vec<Vec<u64>> = (1..=12).map(|nap| vec![nap % 4]).collect();
+    let naps: Vec<&[u64]> = naps.iter().map(Vec::as_slice).collect();
+    let lab = Lab::new([each("a", &naps), Turn::say("They slept.")]);
+    lab.send(json!({"type": "configure", "setup": setup(&["nap", "each"])}));
+    lab.machine.hold_disk();
+    lab.ask("r1", "go");
+    for _ in 0..200 {
+        lab.pass(1);
+        lab.machine.finish_one_sync();
+    }
+    assert_eq!(lab.shown().last().unwrap(), "answered after 1");
+    lab.machine.release_disk();
+    lab.done();
+}
+
+#[test]
 fn a_client_can_let_every_tool_run() {
     let lab = Lab::new([nap("a", &[]), Turn::say("I slept.")]);
     lab.send(json!({"type": "configure", "setup": {"freeTools": ["*"]}}));
@@ -621,7 +778,7 @@ fn a_client_never_differs_from_a_new_one() {
         let script = |pick: &mut dyn FnMut(u64) -> u64| {
             let turns = (0..12).map(|turn| {
                 let id = format!("call{}", pick(2));
-                match pick(8) {
+                match pick(9) {
                     0 => Turn::think("No.").and_say("One.").and_hang(),
                     1 => Turn::think("Hm.")
                         .and_say("Two")
@@ -634,6 +791,7 @@ fn a_client_never_differs_from_a_new_one() {
                     3 => nap(&id, &[50, 2500]),
                     4 => nap(&id, &[]).and_call("other", "nap", json!({"steps": [700]})),
                     5 => Turn::say("Four").and_fail(CallError::lasting("no")),
+                    6 => each(&id, &[&[800], &[], &[50, 2500]]),
                     _ => Turn::think("So.").and_say(&format!("Five, {turn}.")),
                 }
             });
@@ -652,7 +810,7 @@ fn a_client_never_differs_from_a_new_one() {
                 }
                 3 => lab.send(json!({"type": "stop"})),
                 4 => lab.send(json!({"type": "configure", "setup": setup(&[])})),
-                5 => lab.send(json!({"type": "configure", "setup": setup(&["nap"])})),
+                5 => lab.send(json!({"type": "configure", "setup": setup(&["nap", "each"])})),
                 6 => lab.decide(pick(2) == 0),
                 7 => {
                     let after = pick(6) as usize;

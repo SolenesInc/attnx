@@ -1,16 +1,18 @@
+use std::pin::pin;
 use std::rc::Rc;
 
 use attnx_kernel::{
-    ConversationId, EntryId, Run, SessionError, Signal, Signalled, Step, Task, TaskError,
-    TaskRecord, Tx,
+    ConversationId, EntryId, NewEntry, Run, Session, SessionError, Signal, Signalled, Step, Task,
+    TaskError, TaskId, TaskOutcome, TaskRecord, TaskState, Tx,
 };
 use attnx_models::{Growing, Message, Part, ToolCall, ToolResultMessage, ToolSpec};
 use attnx_telemetry::{Event, Resumed, ToolCallEnd};
-use futures::future::LocalBoxFuture;
+use futures::future::{Either, LocalBoxFuture, select};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::calls::{Calls, stop_calls_of};
 use crate::documents::{Decision, Live, Note, Settings, SlotStatus};
 use crate::host::Host;
 use crate::progress::show_while;
@@ -48,17 +50,25 @@ impl<T: Tool + ?Sized> Tool for Rc<T> {
 
 /// One call of a tool.
 pub struct Call<'a> {
-    run: &'a Run<ToolTask>,
-    asked: &'a ToolCall,
+    pub(crate) run: &'a Run<ToolTask>,
+    pub(crate) asked: &'a ToolCall,
+    host: &'a Host,
     cwd: Option<String>,
     output: Growing<Tail>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolOutput {
+    /// What the tool found. A program that calls the tool works with it, so it holds nothing else.
     pub content: Vec<Part>,
+    /// What the model must know about the content, such as that a part of it is missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// For people and programs. The model does not see it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    #[serde(default)]
     pub is_error: bool,
 }
 
@@ -77,6 +87,23 @@ impl ToolOutput {
             ..ToolOutput::default()
         }
     }
+
+    pub fn note(mut self, note: impl Into<String>) -> Self {
+        self.notes.push(note.into());
+        self
+    }
+
+    /// The result of a call as the model sees it.
+    pub fn into_parts(self) -> Vec<Part> {
+        let mut parts = self.content;
+        if !self.notes.is_empty() {
+            parts.push(Part::text(self.notes.join("\n")));
+        }
+        if parts.is_empty() {
+            parts.push(Part::text("The call put nothing out."));
+        }
+        parts
+    }
 }
 
 impl From<SessionError> for ToolError {
@@ -85,7 +112,28 @@ impl From<SessionError> for ToolError {
     }
 }
 
-impl Call<'_> {
+impl<'a> Call<'a> {
+    /// The other tools of the agent.
+    pub fn tools(&self) -> impl Iterator<Item = &ToolSpec> {
+        let specs = self.host.tools.values().map(|(spec, _)| spec);
+        specs.filter(|spec| spec.name != self.asked.name)
+    }
+
+    /// The calls that the tool makes itself, which it can do in one place only.
+    pub async fn calls(&'a self) -> Result<Calls<'a>, ToolError> {
+        let tool = self.host.tool_named(&self.asked.name);
+        if !tool.is_some_and(|tool| tool.can_repeat()) {
+            let why = "a tool that cannot repeat makes no calls";
+            return Err(ToolError::Failed(why.into()));
+        }
+        Ok(Calls::of(self).await?)
+    }
+
+    /// Tells the call from every other one of the session.
+    pub fn number(&self) -> u64 {
+        self.run.id().0
+    }
+
     pub fn arguments<T: DeserializeOwned>(&self) -> Result<T, ToolError> {
         let arguments = Value::Object(self.asked.arguments.clone());
         serde_json::from_value(arguments).map_err(|error| ToolError::Arguments(error.to_string()))
@@ -109,19 +157,29 @@ impl Call<'_> {
 
     /// The end of all that was put out, within the limits.
     pub fn output(&self) -> Tail {
-        let mut output = self.output.now().clone();
+        let mut output = self.output_now();
         output.cut();
         output
+    }
+
+    pub(crate) fn output_now(&self) -> Tail {
+        self.output.now().clone()
     }
 }
 
 pub(crate) struct ToolTask(pub Rc<Host>);
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct ToolInput {
-    /// The entry of the answer that made the call.
-    pub answer: EntryId,
-    pub call: String,
+#[serde(untagged)]
+pub(crate) enum ToolInput {
+    /// The model made the call, in the answer that this entry holds.
+    Answered { answer: EntryId, call: String },
+    /// Another call made it.
+    Nested {
+        /// The ID of that call.
+        by: String,
+        call: ToolCall,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,7 +189,65 @@ pub(crate) enum At {
     /// A person decides whether the tool runs.
     Decide,
     /// The tool runs. A task that starts here was cut off.
-    Execute,
+    Execute {
+        /// How many calls it has made itself. A tool that gets further each time is not given up,
+        /// however often it is cut off.
+        #[serde(default)]
+        calls: usize,
+    },
+    /// All calls that the tool made sleep, and so does it.
+    Rest {
+        calls: usize,
+    },
+}
+
+/// A call that another call made.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NestedCall {
+    /// The ID of the call that made it.
+    pub by: String,
+    pub call: ToolCall,
+    /// What it found. None until it has ended.
+    pub found: Option<Found>,
+}
+
+/// The end of a call, and what it found.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Found {
+    pub end: ToolCallEnd,
+    #[serde(flatten)]
+    pub output: ToolOutput,
+}
+
+impl NestedCall {
+    pub(crate) async fn read(session: &Session, task: TaskId) -> Result<Self, SessionError> {
+        let record = session.read(move |records| records.task(task)).await?;
+        let missing = || SessionError::Rejected(format!("task {task} is no nested call"));
+        let record = record.ok_or_else(missing)?;
+        let Ok(ToolInput::Nested { by, call }) = serde_json::from_value(record.input) else {
+            return Err(missing());
+        };
+        let (TaskState::Completing { outcome } | TaskState::Terminal { outcome }) = record.state
+        else {
+            let found = None;
+            return Ok(NestedCall { by, call, found });
+        };
+        let found = match outcome {
+            TaskOutcome::Completed { result } => Ok(result),
+            TaskOutcome::Failed { error, result } => result.ok_or(error.message),
+            TaskOutcome::Aborted { result, .. } => result.ok_or_else(|| "it was aborted".into()),
+            TaskOutcome::Faulted { error } => Err(error.message),
+            TaskOutcome::Orphaned { reason } => Err(reason),
+        };
+        let found = found
+            .and_then(|found| serde_json::from_value(found).map_err(|error| error.to_string()));
+        let found = found.unwrap_or_else(|why| Found {
+            end: ToolCallEnd::Failed,
+            output: faulted(&call, &why),
+        });
+        let found = Some(found);
+        Ok(NestedCall { by, call, found })
+    }
 }
 
 impl Task for ToolTask {
@@ -139,7 +255,8 @@ impl Task for ToolTask {
     const VERSION: u32 = 1;
     type Input = ToolInput;
     type Checkpoint = At;
-    type Output = ();
+    /// What a nested call found. The result of any other one is an entry.
+    type Output = Option<Found>;
 
     fn start(_: &ToolInput) -> At {
         At::Call
@@ -165,12 +282,12 @@ impl Task for ToolTask {
                     };
                     return enter(run, SlotStatus::Asking, ask).await;
                 }
-                enter(run, SlotStatus::Running, Step::Go(At::Execute)).await?;
+                enter(run, SlotStatus::Running, Step::Go(At::Execute { calls: 0 })).await?;
                 self.execute(run, &asked, &**tool).await
             }
             (At::Decide, tool) => match (run.signal(Decision::KEY).await?, tool) {
                 (Some(Signalled::Value(Decision::Allow)), Some(tool)) => {
-                    enter(run, SlotStatus::Running, Step::Go(At::Execute)).await?;
+                    enter(run, SlotStatus::Running, Step::Go(At::Execute { calls: 0 })).await?;
                     self.execute(run, &asked, &**tool).await
                 }
                 (Some(Signalled::Value(Decision::Refuse { words })), _) => {
@@ -182,15 +299,16 @@ impl Task for ToolTask {
                     Err(TaskError::new("nobody decided whether the call runs"))
                 }
             },
-            (At::Execute, tool) => {
+            (At::Execute { .. }, _) => {
                 self.0.telemetry.emit(|| Event::Resumed {
                     conversation: run.conversation(),
                     what: Resumed::ToolCall,
                 });
-                match tool {
-                    Some(tool) if tool.can_repeat() => self.execute(run, &asked, &**tool).await,
-                    _ => self.cut_off(run, &asked, ToolCallEnd::Interrupted).await,
-                }
+                self.go_on(run, &asked).await
+            }
+            (At::Rest { calls }, _) => {
+                enter(run, SlotStatus::Running, Step::Go(At::Execute { calls })).await?;
+                self.go_on(run, &asked).await
             }
         }
     }
@@ -199,7 +317,7 @@ impl Task for ToolTask {
         let asked = asked(run).await?;
         let end = ToolCallEnd::Aborted;
         match at {
-            At::Execute => self.cut_off(run, &asked, end).await,
+            At::Execute { .. } | At::Rest { .. } => self.cut_off(run, &asked, end).await,
             At::Call | At::Decide => {
                 let output = failure(format!("{} was aborted before it began.", asked.name));
                 self.settle(run, &asked, output, end, 0).await
@@ -215,13 +333,14 @@ impl Task for ToolTask {
     ) -> Result<(), SessionError> {
         let unreadable = |error: serde_json::Error| SessionError::Rejected(error.to_string());
         let input: ToolInput = serde_json::from_value(task.input.clone()).map_err(unreadable)?;
-        let Some(asked) = call_in(tx.entry(input.answer).await?, &input.call) else {
+        let asked = match &input {
+            ToolInput::Answered { answer, call } => call_in(tx.entry(*answer).await?, call),
+            ToolInput::Nested { call, .. } => Some(call.clone()),
+        };
+        let Some(asked) = asked else {
             return Ok(());
         };
-        let output = failure(format!(
-            "attnx failed to run {}: {}",
-            asked.name, error.message
-        ));
+        let output = faulted(&asked, &error.message);
         self.report(
             task.conversation_id,
             &asked,
@@ -229,7 +348,7 @@ impl Task for ToolTask {
             ToolCallEnd::Failed,
             0,
         );
-        append(tx, task, &asked, output, ToolCallEnd::Failed).await?;
+        store(tx, task, &input, &asked, output, ToolCallEnd::Failed).await?;
         Ok(())
     }
 }
@@ -241,6 +360,17 @@ impl ToolTask {
             .await
     }
 
+    /// Runs a tool again that had begun, when it can repeat.
+    async fn go_on(&self, run: &Run<Self>, asked: &ToolCall) -> Result<(), TaskError> {
+        match self.0.tool_named(&asked.name) {
+            Some(tool) if tool.can_repeat() => self.execute(run, asked, &**tool).await,
+            _ => {
+                stop_calls_of(run).await?;
+                self.cut_off(run, asked, ToolCallEnd::Interrupted).await
+            }
+        }
+    }
+
     async fn execute(
         &self,
         run: &Run<Self>,
@@ -248,14 +378,27 @@ impl ToolTask {
         tool: &dyn Tool,
     ) -> Result<(), TaskError> {
         let began = run.session().now();
-        let call = call(run, asked).await?;
+        let settings = run.session().snapshot::<Settings>(run.conversation());
+        let call = Call {
+            run,
+            asked,
+            host: &self.0,
+            cwd: settings.await?.and_then(|settings| settings.cwd),
+            output: Growing::default(),
+        };
         let work = tool.run(&call);
         let show = |live: &mut Live| {
             if let Some(slot) = live.slot(run.id()) {
                 slot.output = Some(call.output.now().clone());
             }
         };
-        let ran = show_while(run, work, || call.output.changed(), show).await?;
+        let work = show_while(run, work, || call.output.changed(), show);
+        let task = [run.id()];
+        let sleeps = run.session().wait_until_at_rest(&task);
+        let ran = match select(pin!(work), pin!(sleeps)).await {
+            Either::Left((ran, _)) => ran?,
+            Either::Right((slept, _)) => return Ok(slept?),
+        };
         let (output, end) = match ran {
             Ok(output) if output.is_error => (output, ToolCallEnd::Failed),
             Ok(output) => (output, ToolCallEnd::Done),
@@ -290,13 +433,13 @@ impl ToolTask {
                  a part of its work, or all of it, and it does not run again by itself."
             ),
         };
-        let mut result = failure(note);
-        let parts = [Some(output.text().into()), output.missing()];
-        let parts = parts
-            .into_iter()
-            .flatten()
-            .filter(|part: &String| !part.is_empty());
-        result.content.splice(0..0, parts.map(Part::text));
+        let text = Some(output.text()).filter(|text| !text.is_empty());
+        let result = ToolOutput {
+            content: text.map(Part::text).into_iter().collect(),
+            notes: output.missing().into_iter().chain([note]).collect(),
+            details: None,
+            is_error: true,
+        };
         self.settle(run, asked, result, end, 0).await
     }
 
@@ -310,13 +453,13 @@ impl ToolTask {
     ) -> Result<(), TaskError> {
         let stored = output.clone();
         run.commit(async |tx| {
-            append(tx, run.record(), asked, stored, end).await?;
+            let result = store(tx, run.record(), run.input(), asked, stored, end).await?;
             Ok::<_, SessionError>(match end {
                 ToolCallEnd::Aborted => Step::Aborted {
                     reason: None,
-                    result: None,
+                    result: Some(result),
                 },
-                _ => Step::Done(()),
+                _ => Step::Done(result),
             })
         })
         .await?;
@@ -337,7 +480,7 @@ impl ToolTask {
             tool: (self.0.tool_named(&asked.name)).map(|_| asked.name.clone()),
             end,
             milliseconds,
-            output_bytes: output.content.iter().map(size).sum(),
+            output_bytes: output.clone().into_parts().iter().map(size).sum(),
         });
     }
 }
@@ -362,8 +505,12 @@ async fn enter(
 fn failure(why: impl Into<String>) -> ToolOutput {
     ToolOutput {
         is_error: true,
-        ..ToolOutput::text(why)
+        ..ToolOutput::default().note(why)
     }
+}
+
+fn faulted(asked: &ToolCall, why: &str) -> ToolOutput {
+    failure(format!("attnx failed to run {}: {why}", asked.name))
 }
 
 fn size(part: &Part) -> usize {
@@ -373,20 +520,12 @@ fn size(part: &Part) -> usize {
     }
 }
 
-async fn call<'a>(run: &'a Run<ToolTask>, asked: &'a ToolCall) -> Result<Call<'a>, SessionError> {
-    let settings = run.session().snapshot::<Settings>(run.conversation());
-    Ok(Call {
-        run,
-        asked,
-        cwd: settings.await?.and_then(|settings| settings.cwd),
-        output: Growing::default(),
-    })
-}
-
-/// What the model asked for.
+/// What the model or another call asked for.
 async fn asked(run: &Run<ToolTask>) -> Result<ToolCall, SessionError> {
-    let ToolInput { answer, call } = run.input();
-    let id = *answer;
+    let (id, call) = match run.input() {
+        ToolInput::Answered { answer, call } => (*answer, call),
+        ToolInput::Nested { call, .. } => return Ok(call.clone()),
+    };
     let entry = run.session().read(move |records| records.entry(id)).await?;
     let missing = || SessionError::Rejected(format!("entry {id} has no tool call {call}"));
     call_in(entry.map(|stored| stored.entry), call).ok_or_else(missing)
@@ -400,28 +539,40 @@ fn call_in(entry: Option<attnx_kernel::EntryRecord>, id: &str) -> Option<ToolCal
     }
 }
 
-async fn append(
+/// Stores what the call found, and returns it when it must stay with the task.
+async fn store(
     tx: &mut Tx<'_>,
     task: &TaskRecord,
+    input: &ToolInput,
     asked: &ToolCall,
     output: ToolOutput,
     end: ToolCallEnd,
-) -> Result<EntryId, SessionError> {
+) -> Result<Option<Found>, SessionError> {
+    let conversation = task.conversation_id;
+    let live = tx.existing_doc::<Live>(conversation).await?;
+    let generation = live.and_then(|live| live.run.as_ref()).map(|run| run.task);
+    if let ToolInput::Nested { .. } = input {
+        let task = task.id;
+        let note = generation.map(|generation| Note::Nested { generation, task });
+        let entry = NewEntry {
+            kind: "nested-call".into(),
+            data: note.map(|note| note.json()),
+            ..NewEntry::default()
+        };
+        tx.append_entry(conversation, entry).await?;
+        let live = tx.doc(conversation, Live::default).await?;
+        live.tools.retain(|slot| slot.task != task);
+        return Ok(Some(Found { end, output }));
+    }
     let message = Message::ToolResult(ToolResultMessage {
         tool_call_id: asked.id.clone(),
         tool_name: asked.name.clone(),
-        content: output.content,
-        details: output.details,
+        details: output.details.clone(),
         is_error: output.is_error,
+        content: output.into_parts(),
         timestamp: tx.now(),
     });
-    let live = tx.existing_doc::<Live>(task.conversation_id).await?;
-    let run = live.and_then(|live| live.run.as_ref());
-    let note = run.map(|run| Note::Result {
-        generation: run.task,
-        end,
-    });
-    let conversation = task.conversation_id;
+    let note = generation.map(|generation| Note::Result { generation, end });
     let entry = runs::append(tx, conversation, "tool-result", &message, note).await?;
     let live = tx.doc(conversation, Live::default).await?;
     if let Some(slot) = live.slot(task.id) {
@@ -429,5 +580,5 @@ async fn append(
         slot.output = None;
         slot.entry = Some(entry);
     }
-    Ok(entry)
+    Ok(None)
 }

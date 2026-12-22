@@ -147,6 +147,11 @@ pub enum Item {
     /// What the model thinks before it says or does something.
     Thinking { text: String },
     Call {
+        /// The ID of the item of the call that made this one, as a program does. None when the model
+        /// made it. The calls of one maker come in any order. The number at the end of the ID says
+        /// which of them this is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
         tool: String,
         arguments: Map<String, Value>,
         status: SlotStatus,

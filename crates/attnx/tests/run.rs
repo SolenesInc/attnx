@@ -252,6 +252,37 @@ fn a_kill_while_a_command_runs_stops_the_command_and_tells_the_model() {
 }
 
 #[test]
+fn a_program_goes_on_after_a_kill_and_repeats_no_call() {
+    let place = Place::new();
+    let pulse = place.pipe();
+    let code = r#"
+        const run = (command) => tools.bash({ command });
+        const chance = Math.random();
+        const one = await run(`echo one >>log; echo ${chance}`);
+        const two = await run("echo two >>log; exec 3>pulse; echo ready >&3; sleep 1000")
+            .catch((error) => error.message);
+        await run("echo three >>log");
+        return [Number(one) === chance, two];
+    "#;
+    let service = Service::new([whole([called("a", "codemode", json!({"code": code}))])]);
+    let mut attnx = place.attnx(&service, Some("go")).spawn().unwrap();
+    let pulse = Pulse::felt(pulse);
+    attnx.kill().unwrap();
+    attnx.wait().unwrap();
+    pulse.ended();
+    let service = Service::new([whole([said("Done.")])]);
+    let output = place.run(&service, None);
+    let shown = text(&output.stderr);
+    assert!(output.status.success(), "{shown}");
+    assert!(shown.contains(">> bash echo three"), "{shown}");
+    let log = fs::read_to_string(place.path("log")).unwrap();
+    assert_eq!(log, "one\ntwo\nthree\n");
+    let result = &results(&service.requests.recv().unwrap())[0];
+    assert!(result.contains("true"), "{result}");
+    assert!(result.contains("bash was interrupted"), "{result}");
+}
+
+#[test]
 fn a_signal_stops_the_command_and_the_session_can_go_on() {
     for name in ["-INT", "-TERM", "-HUP"] {
         let place = Place::new();

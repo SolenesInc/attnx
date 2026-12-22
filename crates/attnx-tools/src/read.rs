@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use attnx_agent::{Call, MAX_BYTES, MAX_LINES, Tool, ToolError, ToolOutput};
-use attnx_models::{Part, ToolSpec};
+use attnx_models::ToolSpec;
 use futures::future::LocalBoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use serde::Deserialize;
@@ -126,7 +126,7 @@ impl Lines {
         let first = self.first;
         let total = self.line - 1 + u64::from(self.line_has_begun);
         if total == 0 {
-            return Ok(ToolOutput::text("The file is empty."));
+            return Ok(ToolOutput::default().note("The file is empty."));
         }
         if first > total {
             return Err(format!(
@@ -145,27 +145,16 @@ impl Lines {
                 "Line {first} is longer than {} KB, and this is its start. Get the rest with bash.",
                 MAX_BYTES / 1024
             );
-            return Ok(with_note(start, note));
+            return Ok(ToolOutput::text(start).note(note));
         };
         let shown = &text[..end];
         let last = first + (shown.lines().count() as u64).max(1) - 1;
         Ok(match last < total {
-            true => with_note(
-                shown,
-                format!(
-                    "These are lines {first} to {last} of {total}. Go on with offset {}.",
-                    last + 1
-                ),
-            ),
+            true => ToolOutput::text(shown).note(format!(
+                "These are lines {first} to {last} of {total}. Go on with offset {}.",
+                last + 1
+            )),
             false => ToolOutput::text(shown),
         })
-    }
-}
-
-fn with_note(text: &str, note: String) -> ToolOutput {
-    let content = vec![Part::text(text), Part::text(note)];
-    ToolOutput {
-        content,
-        ..ToolOutput::default()
     }
 }

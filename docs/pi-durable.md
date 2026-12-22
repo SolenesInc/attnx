@@ -26,7 +26,8 @@ Nothing in attnx needs these yet:
 | Extensions and the hooks of a run: `onYield`, `afterTools`, `afterRun` (`§8`) | A host wants to change what a run does, not only to give it tools and instructions |
 | Compaction, `reset`, handoff, and edits of the context | A conversation outgrows a model's context. Until then the run ends with the provider's error |
 | Writes, which are entries that wait for the end of a run, and entries that only people see | A host has something to add that is not a message |
-| Tools that call tools, tools that end later than their call, and rounds that run one call after the other | Code mode, for the first of them |
+| Tools that end later than their call, and rounds that run one call after the other | A host has such a tool |
+| In code mode: a tool search, namespaces, results with a structure, images and long output in files, a store between programs, and model calls from a program | A model needs one of them for a task that it does today |
 | `maxTurns` | A host wants to limit a run by its number of model calls |
 | A cost for each model call | A host needs it here. The events and the totals hold the tokens |
 
@@ -91,3 +92,30 @@ The agent:
 | `edit` in a file that is not UTF-8 | Replaces what it cannot read | Refuses |
 | A pipe or a device as a file | Is opened, which can wait for ever | Is refused |
 | Images for the model | Up to 2,000 px and 4.5 MiB, or what the model's entry in the catalog says | Up to 2,000 px and 4.5 MB for every model. A GIF becomes a still PNG, because OpenAI takes no other. A BMP is a file like any other |
+
+Code mode (`§7.6`):
+
+| What | pi-durable | attnx |
+| --- | --- | --- |
+| The engine | QuickJS, in a sandbox that the host gives, one for Node and one for Cloudflare | PsychoScript, on the thread of the session and the same everywhere. While it computes, nothing else in the session goes on |
+| How a program goes on after a crash | From its start, with a journal of every value that it got from outside, and a check that host and engine are the same | From its start, with the results that it had heard, in the order and at the times at which it had heard them. Nothing else reaches it |
+| A program that makes other calls after a crash than before | Fails | The same. The model hears of the calls that were made |
+| A program whose calls all wait for a person | Is stopped at once, and starts again when one has ended | The same after a second, so a program that decides for the person costs no start |
+| Limits | Those of the sandbox, and a time after which the program itself wants to be stopped | On steps, time and memory between two calls, on 10,000 calls in all, on 16 at once, and on 16 MB of arguments of calls that have no result yet |
+| Arguments that a tool cannot take | Its specification has no rule | Text that was cut in the middle of a character is repaired. For anything else the call throws |
+| A command that ends with an exit code other than 0 | Returns its output and the exit code | Throws an error with both as its message |
+| What the program gets when an output was cut | The part, and the model hears that it was cut | The same. The model also hears of the other remarks that tools make on their output |
+| The tools in the prompt | Declared in TypeScript | Listed once, as the tools that the model can also call itself |
+
+The engine looks at the clock and at the memory only between the turns of a loop, and at the clock only
+after 20,000 of them. It collects garbage by the number of values and not by their size. So some
+programs outrun the limits:
+
+| Program | What it did |
+| --- | --- |
+| `/(a\|a)*b/` on 26 letters | Computed for 5 seconds. Each letter more doubles that |
+| `text.replace(/\s+$/, '')` on 200,000 spaces | Computed for 104 seconds |
+| A loop without an end that copies a text of 50 KB | Stopped after 5 seconds, with 3 GB |
+| The same with a text of 1 MB | Had 16 GB after 18 seconds, and was not stopped |
+
+When the host stops such a process, the program is given up after five attempts, as any task.

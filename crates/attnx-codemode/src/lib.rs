@@ -1,0 +1,215 @@
+//! Code mode: the model writes a program that calls the tools, instead of one call at a time.
+
+mod machine;
+
+use attnx_agent::{Call, Calls, MAX_BYTES, MAX_LINES, NestedCall, Tool, ToolError, ToolOutput};
+use attnx_models::{Part, ToolCall, ToolSpec};
+use attnx_telemetry::ToolCallEnd;
+use futures::FutureExt;
+use futures::future::LocalBoxFuture;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::machine::Machine;
+
+/// How many calls and notes the model hears of at the end.
+const TOLD: usize = 20;
+/// How many bytes of a call the model sees there.
+const CALL: usize = 100;
+/// How many bytes of a note, or of why a call failed. The longest that attnx writes itself has 150.
+const NOTE: usize = 500;
+
+/// Runs a program that calls the other tools of the agent. After a crash it goes on where it was.
+pub struct CodeMode;
+
+#[derive(Deserialize)]
+struct Arguments {
+    code: String,
+}
+
+impl Tool for CodeMode {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "codemode".into(),
+            description: format!(
+                "Run a program that calls your other tools. Use it for work that takes many calls, \
+                 or when you need only a part of what the calls return. The code is the body of an \
+                 async function, in JavaScript or in TypeScript with types that can be erased. \
+                 Call a tool as `await tools.read({{path: \"a.txt\"}})`, with the arguments that it \
+                 has as your tool. That returns the output as a string, without images, and throws \
+                 an Error when the call fails, also when a command ends with an exit code other \
+                 than 0. Make calls at the same time with `Promise.all`. You get what the program \
+                 returns, and what it writes with console.log: at most the last {MAX_LINES} lines \
+                 or {} KB. The program has no modules, network, files or timers of its own.",
+                MAX_BYTES / 1024
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "required": ["code"],
+                "additionalProperties": false,
+            }),
+        }
+    }
+
+    /// The program does nothing but compute and make calls, and those never run twice.
+    fn can_repeat(&self) -> bool {
+        true
+    }
+
+    fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
+        async move {
+            let Arguments { code } = call.arguments()?;
+            let tools: Vec<&str> = call.tools().map(|tool| tool.name.as_str()).collect();
+            let mut calls = call.calls().await?;
+            // Two programs that begin at the same time get different numbers.
+            let seed = (calls.began_at() << 20) ^ call.number();
+            let mut notes = Vec::new();
+            let end = match Machine::new(&code, &tools, calls.began_at(), seed) {
+                Ok(machine) => follow(machine, call, &mut calls, &mut notes).await,
+                Err(why) => Err(why),
+            };
+            calls.stop().await?;
+            result(end, call, &calls, notes).await
+        }
+        .boxed_local()
+    }
+}
+
+/// Runs the program to its end, and collects what the tools say about their output.
+async fn follow(
+    mut machine: Machine,
+    call: &Call<'_>,
+    calls: &mut Calls<'_>,
+    notes: &mut Vec<String>,
+) -> Result<Option<String>, String> {
+    let mut stretch = machine.start();
+    loop {
+        for line in stretch.lines {
+            call.put_out(&(line + "\n"));
+        }
+        for (tool, arguments) in stretch.calls {
+            calls.make(tool, arguments);
+        }
+        if let Some(end) = stretch.end {
+            return end;
+        }
+        let heard = calls.hear().await.map_err(|error| match error {
+            ToolError::Failed(why) | ToolError::Arguments(why) => why,
+        })?;
+        let Some(heard) = heard else {
+            return Err("It waited for something that no call brings.".into());
+        };
+        let output = heard.found.output;
+        let result = match output.is_error {
+            true => Err(text(output.into_parts())),
+            false => {
+                let what = line(&heard.call);
+                let said = output.notes.iter();
+                notes.extend(said.map(|note| format!("{what}: {}", start_of(note, NOTE))));
+                Ok(text(output.content))
+            }
+        };
+        stretch = machine.hear(heard.number, heard.at, result);
+    }
+}
+
+/// What the model gets.
+async fn result(
+    end: Result<Option<String>, String>,
+    call: &Call<'_>,
+    calls: &Calls<'_>,
+    said: Vec<String>,
+) -> Result<ToolOutput, ToolError> {
+    let is_error = end.is_err();
+    let mut notes = Vec::new();
+    let (title, count, told) = match end {
+        Ok(returned) => {
+            call.put_out(&returned.unwrap_or_default());
+            let mut unheard = calls.unheard().await?;
+            unheard.retain(|call| end_of(call).is_some());
+            let first = unheard.len().saturating_sub(TOLD);
+            let title = "It did not wait for these calls:";
+            (title, unheard.len(), unheard.split_off(first))
+        }
+        Err(why) => {
+            notes.push(format!("The program failed: {}", both_ends(&why)));
+            let title = "It had made these calls, and nothing undoes them:";
+            (title, calls.begun(), calls.last(TOLD).await?)
+        }
+    };
+    let output = call.output();
+    notes.extend(output.missing());
+    let first = said.len().saturating_sub(TOLD);
+    let about = "About the output of its calls:";
+    notes.extend(list(about, said.len(), &said[first..]));
+    let told: Vec<String> = told
+        .iter()
+        .map(|call| {
+            let end = end_of(call).unwrap_or("done");
+            format!("{}: {}", line(&call.call), start_of(end, NOTE))
+        })
+        .collect();
+    notes.extend(list(title, count, &told));
+    let text = Some(output.text()).filter(|text| !text.is_empty());
+    Ok(ToolOutput {
+        content: text.map(Part::text).into_iter().collect(),
+        notes,
+        is_error,
+        details: None,
+    })
+}
+
+/// Why a call did not do what it should. None when it did.
+fn end_of(call: &NestedCall) -> Option<&str> {
+    let Some(found) = &call.found else {
+        return Some("it never began");
+    };
+    if found.end == ToolCallEnd::Done {
+        return None;
+    }
+    let why = found.output.notes.last().and_then(|why| why.lines().next());
+    Some(why.unwrap_or("failed"))
+}
+
+/// A call as one short line.
+fn line(call: &ToolCall) -> String {
+    let arguments = Value::Object(call.arguments.clone()).to_string();
+    format!("{} {}", call.name, start_of(&arguments, CALL))
+}
+
+fn start_of(text: &str, most: usize) -> String {
+    let end = text.floor_char_boundary(most);
+    let more = if end < text.len() { "…" } else { "" };
+    format!("{}{more}", &text[..end])
+}
+
+/// The last lines of so many, under a title. None when there are no lines.
+fn list(title: &str, count: usize, last: &[String]) -> Option<String> {
+    let mut list = title.to_owned();
+    if count > last.len() {
+        list += &format!("\n- {} others before these", count - last.len());
+    }
+    for line in last {
+        list += &format!("\n- {line}");
+    }
+    (!last.is_empty()).then_some(list)
+}
+
+/// As much of a text as a tool result holds: its start, which says what it is about, and its end.
+fn both_ends(text: &str) -> String {
+    if text.len() <= MAX_BYTES {
+        return text.into();
+    }
+    let start = text.floor_char_boundary(MAX_BYTES / 2);
+    let end = text.ceil_char_boundary(text.len() - MAX_BYTES / 2);
+    format!("{}…\n…{}", &text[..start], &text[end..])
+}
+
+fn text(parts: Vec<Part>) -> String {
+    let texts = parts.into_iter().filter_map(|part| match part {
+        Part::Text { text } => Some(text),
+        Part::Image { .. } => None,
+    });
+    texts.collect::<Vec<_>>().join("\n")
+}

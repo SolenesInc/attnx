@@ -1,0 +1,423 @@
+//! What a model can rely on when it writes a program that calls the tools.
+
+#[path = "../../attnx-agent/tests/lab/mod.rs"]
+mod lab;
+
+use attnx_agent::*;
+use attnx_codemode::CodeMode;
+use attnx_kernel::{Delivery, SubmissionId};
+use attnx_models::*;
+use futures::FutureExt;
+use futures::future::LocalBoxFuture;
+use lab::*;
+use serde_json::json;
+
+fn with_code_mode(host: Host) -> Host {
+    host.tool(CodeMode)
+}
+
+/// The model writes the program, and then says that it is done.
+fn start(code: &str) -> (Lab, SubmissionId) {
+    let program = Turn::call("p", "codemode", json!({"code": code}));
+    let lab = Lab::with(with_code_mode, [program, Turn::say("Done.")]);
+    let id = lab.say("go");
+    (lab, id)
+}
+
+/// The process is killed while the program runs.
+fn crash(lab: Lab) -> Lab {
+    lab.crash([Turn::say("Done.")])
+}
+
+/// What the model gets of the program.
+fn result(lab: &Lab, id: SubmissionId) -> String {
+    assert_eq!(lab.answer(id), "model Done.");
+    let mut lines = lab.transcript().into_iter();
+    lines.find(|line| line.starts_with("tool#p")).unwrap()
+}
+
+fn result_of(code: &str) -> String {
+    let (lab, id) = start(code);
+    result(&lab, id)
+}
+
+fn log(lab: &Lab) -> Vec<String> {
+    lab.record.tools.borrow().clone()
+}
+
+#[test]
+fn a_program_calls_tools_and_the_model_gets_what_it_returns() {
+    let code = r#"
+        const texts: string[] = ["one", "two"];
+        const said = await Promise.all(texts.map((text) => tools.echo({ text })));
+        console.log("said", said.length);
+        return { said };
+    "#;
+    let returned = "tool#p said 2\n{\n  \"said\": [\n    \"one\",\n    \"two\"\n  ]\n}";
+    assert_eq!(result_of(code), returned);
+    assert_eq!(result_of("return 'as it is'"), "tool#p as it is");
+    assert_eq!(result_of("await 0"), "tool#p The call put nothing out.");
+}
+
+#[test]
+fn a_call_that_fails_throws_what_the_tool_said() {
+    let code = r#"
+        for (const text of ["bad", 1]) {
+            try { await tools.echo({ text }) } catch (error) { console.log(error.message) }
+        }
+        return "went on";
+    "#;
+    let wrong = "The arguments of echo are wrong: invalid type: integer `1`, expected a string";
+    let expected = format!("tool#p it broke\n{wrong}\nwent on");
+    assert_eq!(result_of(code), expected);
+}
+
+#[test]
+fn a_model_hears_why_its_program_failed_and_what_it_had_done() {
+    let code = "await tools.echo({text: 'one'});\nawait tools.echo({text: 'bad'});";
+    let expected = "tool#p error The program failed: Error: it broke\n\
+                    It had made these calls, and nothing undoes them:\n\
+                    - echo {\"text\":\"one\"}: done\n\
+                    - echo {\"text\":\"bad\"}: it broke";
+    assert_eq!(result_of(code), expected);
+    for (code, why) in [
+        ("const a = 1;\nconst b = ;", "at program:2:11"),
+        ("const a = {};\na.b.c;", "(program:2:1)"),
+        (
+            "await tools.echo('one')",
+            "takes its arguments as one object",
+        ),
+        (
+            "return fetch('https://example.com')",
+            "Unknown identifier 'fetch'",
+        ),
+        (
+            "await new Promise(() => {})",
+            "waited for something that no call brings",
+        ),
+    ] {
+        let result = result_of(code);
+        assert!(
+            result.starts_with("tool#p error The program failed: "),
+            "{result}"
+        );
+        assert!(result.contains(why), "{result}");
+    }
+    let lost = result_of("tools.echo({text: 'bad'}); return await tools.echo({text: 'one'})");
+    assert_eq!(
+        lost,
+        "tool#p Nothing caught this error: Error: it broke\none"
+    );
+}
+
+#[test]
+fn calls_that_a_program_does_not_wait_for_end_with_it() {
+    let (lab, id) =
+        start("tools.nap({text: 'long', takes: 100}); return await tools.echo({text: 'one'})");
+    let expected = "tool#p one + It did not wait for these calls:\n\
+                    - nap {\"text\":\"long\",\"takes\":100}: nap was aborted. It may have done a part \
+                    of its work.";
+    assert_eq!(result(&lab, id), expected);
+    assert_eq!(log(&lab), ["long began", "one began", "long stopped"]);
+}
+
+#[test]
+fn a_model_hears_of_the_calls_that_a_program_made_too_late() {
+    let code =
+        "['one', 'two'].forEach(async (text) => { await tools.echo({ text }) }); return 'all'";
+    let (lab, id) = start(code);
+    let expected = "tool#p all + It did not wait for these calls:\n\
+                    - echo {\"text\":\"one\"}: it never began\n\
+                    - echo {\"text\":\"two\"}: it never began";
+    assert_eq!(result(&lab, id), expected);
+    assert!(log(&lab).is_empty());
+}
+
+#[test]
+fn a_tool_gets_the_arguments_of_a_program_or_the_program_hears_why_not() {
+    let cut = "return await tools.echo({text: '😀 one'.slice(1)})";
+    assert_eq!(result_of(cut), "tool#p \u{fffd} one");
+    let deep = "let deep = []; for (let i = 0; i < 200; i++) deep = [deep];
+        try { await tools.echo({text: 'one', deep}) } catch (error) { return error.message }";
+    let result = result_of(deep);
+    let expected = "tool#p echo cannot take these arguments: recursion limit exceeded";
+    assert!(result.starts_with(expected), "{result}");
+}
+
+#[test]
+fn whatever_a_program_throws_the_model_gets_a_text_of_a_sane_size() {
+    for (code, why) in [
+        ("throw 1n", "Uncaught 1"),
+        ("throw undefined", "Uncaught undefined"),
+        ("throw { code: 7 }", "Uncaught {\n  \"code\": 7\n}"),
+        (
+            "throw { toJSON() { throw 1 } }",
+            "Uncaught, and what was thrown has no text",
+        ),
+        ("throw Object.assign(new Error('one'), { stack: 7 })", "7"),
+    ] {
+        let expected = format!("tool#p error The program failed: {why}");
+        assert_eq!(result_of(code), expected);
+    }
+    let long = result_of("throw new Error('x'.repeat(5_000_000) + ' the end')");
+    assert!(long.contains("failed: Error: xx") && long.contains("x the end\n"));
+    assert!(long.len() < MAX_BYTES + 100, "{}", long.len());
+}
+
+#[test]
+fn a_program_that_makes_many_calls_at_once_gets_every_result() {
+    let code = r#"
+        const naps = Array.from({ length: 40 }, (_, i) => tools.nap({ text: `${i}`, takes: 10 }));
+        return (await Promise.all(naps)).join(" ");
+    "#;
+    let (lab, id) = start(code);
+    let begun = log(&lab).len();
+    assert!(begun > 1 && begun < 40, "{begun}");
+    for _ in 0..40 {
+        lab.pass(10);
+    }
+    let all: Vec<String> = (0..40).map(|number| number.to_string()).collect();
+    assert_eq!(result(&lab, id), format!("tool#p {}", all.join(" ")));
+}
+
+/// Hears three results in another order than it asked for them, and makes calls that depend on that
+/// order, on chance and on the time.
+const TANGLED: &str = r#"
+    const heard = [];
+    const say = async (tool, text, takes) => {
+        try { return await tools[tool]({ text, takes }) } catch (error) { return `lost ${text}` }
+    };
+    const nap = async (text, takes) => heard.push(await say("nap", text, takes));
+    await Promise.all([nap("a", 30), nap("b", 20), nap("c", 10)]);
+    const order = heard.join(" ");
+    const first = await say("echo", order, 0);
+    const chance = `${Math.random()} ${Date.now()}`;
+    const second = await say("echo", chance, 0);
+    return [order, [order, `lost ${order}`].includes(first), [chance, `lost ${chance}`].includes(second)].join();
+"#;
+
+#[test]
+fn a_crash_at_any_moment_costs_no_call_that_had_ended_and_repeats_none() {
+    let mut lost = 3;
+    for steps in 0.. {
+        let (lab, id) = start(TANGLED);
+        lab.machine.hold_disk();
+        for step in 0..steps {
+            match step % 4 {
+                0 => lab.pass(10),
+                _ => lab.machine.finish_one_sync(),
+            }
+        }
+        if lab.chat().wait_for(id).now_or_never().is_some() {
+            break;
+        }
+        let lab = crash(lab);
+        lab.machine.release_disk();
+        for _ in 0..4 {
+            lab.pass(10);
+        }
+        // The model is asked again after a wait, when the crash cut its answer off.
+        lab.pass(2000);
+        let result = result(&lab, id);
+        assert!(result.ends_with(",true,true"), "{steps}: {result}");
+        let still_lost = result.matches("lost").count();
+        assert!(still_lost <= lost, "{steps}: {result}");
+        lost = still_lost;
+        let mut began = log(&lab);
+        began.sort();
+        let calls = began.len();
+        began.dedup();
+        assert_eq!(began.len(), calls, "{steps}: {began:?}");
+    }
+    assert_eq!(lost, 0);
+}
+
+/// The slow call has a result too, once it is stopped, but the program did not hear it first.
+#[test]
+fn what_a_program_heard_first_stays_first_after_a_crash() {
+    let code = r#"
+        const nap = (text, takes) => tools.nap({ text, takes });
+        try { return "won by " + await Promise.race([nap("slow", 1000), nap("fast", 10)]) }
+        catch { return await tools.echo({ text: "all lost" }) }
+    "#;
+    let mut crashes = 0;
+    for steps in 0.. {
+        let (lab, id) = start(code);
+        lab.pass(9);
+        lab.machine.hold_disk();
+        lab.pass(1);
+        for _ in 0..steps {
+            lab.machine.finish_one_sync();
+        }
+        if lab.chat().wait_for(id).now_or_never().is_some() {
+            break;
+        }
+        let fast_ended = steps > 0;
+        let lab = crash(lab);
+        lab.machine.release_disk();
+        lab.pass(2000);
+        let result = result(&lab, id);
+        if fast_ended {
+            assert!(
+                result.starts_with("tool#p won by fast"),
+                "{steps}: {result}"
+            );
+            assert!(!log(&lab).contains(&"all lost began".into()), "{steps}");
+        }
+        crashes += 1;
+    }
+    assert!(crashes > 3, "{crashes}");
+}
+
+#[test]
+fn a_program_that_gets_further_each_time_is_not_given_up() {
+    let code =
+        "for (let i = 0; i < 9; i++) await tools.look({text: `${i}`, takes: 10}); return 'all'";
+    let (mut lab, id) = start(code);
+    for _ in 0..9 {
+        lab = crash(lab);
+        lab.pass(10);
+    }
+    assert_eq!(result(&lab, id), "tool#p all");
+}
+
+/// Something that a newer host offers.
+struct New;
+
+impl Tool for New {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "new".into(),
+            description: "Is new.".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    fn run<'a>(&'a self, _: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
+        async { Ok(ToolOutput::text("new")) }.boxed_local()
+    }
+}
+
+#[test]
+fn a_program_that_does_something_else_after_a_crash_ends() {
+    let code = "return await tools[tools.new ? 'new' : 'nap']({text: 'one', takes: 10})";
+    let (lab, id) = start(code);
+    let newer = |host| with_code_mode(host).tool(New);
+    let lab = lab.upgrade(newer, [Turn::say("Done.")]);
+    let result = result(&lab, id);
+    assert!(
+        result.contains("it did not make the same calls again"),
+        "{result}"
+    );
+    assert!(result.contains("nap {\"text\":\"one\""), "{result}");
+}
+
+#[test]
+fn a_call_of_a_program_waits_for_a_persons_word_as_any_other() {
+    let code = r#"
+        const one = await tools.nap({ text: "one" });
+        try { await tools.nap({ text: "two" }) } catch (error) { return `${one}, but ${error.message}` }
+    "#;
+    let program = Turn::call("p", "codemode", json!({"code": code}));
+    let lab = Lab::with(with_code_mode, [program]);
+    lab.configure(|settings| settings.free_tools = Some(vec!["codemode".into()]));
+    let id = lab.say("go");
+    let lab = crash(lab);
+    assert!(log(&lab).is_empty());
+    assert_eq!(decide(&lab, Decision::Allow), Delivery::Delivered);
+    assert_eq!(log(&lab), ["one began"]);
+    let words = "Not twice.".into();
+    decide(&lab, Decision::Refuse { words });
+    assert_eq!(result(&lab, id), "tool#p one, but Not twice.");
+    assert_eq!(log(&lab), ["one began"]);
+}
+
+#[test]
+fn a_program_waits_for_a_person_as_long_as_it_takes() {
+    let code = "console.log('so far'); return await tools.nap({ text: 'one' })";
+    let program = Turn::call("p", "codemode", json!({"code": code}));
+    let mut lab = Lab::with(with_code_mode, [program]);
+    lab.configure(|settings| settings.free_tools = Some(vec!["codemode".into()]));
+    let id = lab.say("go");
+    for _ in 0..12 {
+        lab.pass(1000);
+        lab = crash(lab);
+    }
+    lab.pass(1000);
+    assert_eq!(decide(&lab, Decision::Allow), Delivery::Delivered);
+    assert_eq!(result(&lab, id), "tool#p so far\none");
+    assert_eq!(log(&lab), ["one began"]);
+}
+
+#[test]
+fn a_call_does_not_outlive_its_program_on_a_host_without_code_mode() {
+    let code = "return await tools.nap({ text: 'one' })";
+    let program = Turn::call("p", "codemode", json!({"code": code}));
+    for rests in [false, true] {
+        let lab = Lab::with(with_code_mode, [program.clone()]);
+        lab.configure(|settings| settings.free_tools = Some(vec!["codemode".into()]));
+        let id = lab.say("go");
+        lab.pass(if rests { 1000 } else { 0 });
+        let lab = lab.upgrade(|host| host, [Turn::say("Done.")]);
+        if rests {
+            // Until then, a host with code mode could still go on with it.
+            let words = "No.".into();
+            decide(&lab, Decision::Refuse { words });
+        }
+        let result = result(&lab, id);
+        assert!(result.contains("codemode was interrupted"), "{result}");
+        assert!(lab.live().tools.is_empty());
+        assert!(log(&lab).is_empty());
+    }
+}
+
+#[test]
+fn an_abort_stops_a_program_and_its_calls() {
+    let (lab, id) = start("console.log('so far'); await tools.nap({text: 'long', takes: 100})");
+    lab.machine.run(lab.chat().abort()).unwrap();
+    lab.machine.work();
+    assert_eq!(lab.why(id).0, "aborted");
+    assert_eq!(log(&lab), ["long began", "long stopped"]);
+    let last = lab.transcript().pop().unwrap();
+    assert!(
+        last.starts_with("tool#p error so far\n + codemode was aborted."),
+        "{last}"
+    );
+    assert_eq!(lab.live().run, None);
+}
+
+#[test]
+fn a_program_that_never_ends_is_stopped() {
+    let result = result_of("console.log('so far'); while (true) {}");
+    let expected = "tool#p error so far\n + The program failed: It computed for too long";
+    assert!(result.starts_with(expected), "{result}");
+}
+
+#[test]
+fn a_program_that_never_ends_is_stopped_also_when_it_awaits() {
+    let result = result_of("while (true) await 0");
+    assert!(result.contains("It computed for too long"), "{result}");
+}
+
+#[test]
+fn a_program_cannot_make_calls_that_hold_too_much() {
+    let code = r#"
+        const text = "x".repeat(1_000_000);
+        const calls = Array.from({ length: 1000 }, () => tools.echo({ text }));
+        const ended = await Promise.allSettled(calls);
+        const done = ended.filter((call) => call.status === "fulfilled").length;
+        const again = await tools.echo({ text: "again" });
+        return `${done} ${again} ${ended.at(-1).reason.message}`;
+    "#;
+    let result = result_of(code);
+    let expected = "tool#p 16 again The calls that have no result yet would hold more than 16 MB";
+    assert!(result.starts_with(expected), "{result}");
+}
+
+#[test]
+fn a_program_that_takes_all_memory_is_stopped() {
+    for one in ["'x'.repeat(1000) + all.length", "{number: all.length}"] {
+        let result = result_of(&format!("const all = []; while (true) all.push({one})"));
+        assert!(result.contains("It held more than 64 MB"), "{result}");
+    }
+}

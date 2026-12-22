@@ -1,180 +1,15 @@
 //! What a host can rely on: runs, tools, messages that wait, retries, crashes and aborts.
 
-#[path = "../../attnx-sqlite/tests/host/mod.rs"]
-mod machine;
+mod lab;
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use attnx_agent::*;
-use attnx_kernel::{
-    Clock, Delivery, EntryId, EntryRecord, InputProgress, NewEntry, SessionError, SubmissionId,
-    SubmissionProgress, Unanswered,
-};
+use attnx_kernel::{Delivery, EntryRecord, NewEntry, SessionError, SubmissionId};
 use attnx_models::*;
-use attnx_telemetry::{Event, ModelCallEnd, Resumed, RunEnd, Telemetry, ToolCallEnd};
-use futures::FutureExt;
-use futures::future::LocalBoxFuture;
-use machine::Host as Machine;
-use serde::Deserialize;
+use attnx_telemetry::{Event, ModelCallEnd, Resumed, RunEnd, ToolCallEnd};
+use lab::*;
 use serde_json::json;
-
-/// An agent on a machine whose disk and clock the test controls, with a scripted model.
-struct Lab {
-    machine: Machine,
-    agent: Agent,
-    model: Rc<Scripted>,
-    record: Record,
-}
-
-/// What the tools and the telemetry of all processes saw.
-#[derive(Clone, Default)]
-struct Record {
-    tools: Rc<RefCell<Vec<String>>>,
-    events: Rc<RefCell<Vec<Event>>>,
-}
-
-impl Lab {
-    fn new(turns: impl IntoIterator<Item = Turn>) -> Self {
-        let lab = Lab::open(Machine::new(), Record::default(), turns);
-        lab.configure(|settings| settings.model = Some("scripted/one".parse().unwrap()));
-        lab
-    }
-
-    fn open(machine: Machine, record: Record, turns: impl IntoIterator<Item = Turn>) -> Self {
-        let model = Rc::new(Scripted::new(turns));
-        let host = Host::default()
-            .provider(model.clone())
-            .section(Section::new("style", |_| "Be brief.".into()))
-            .telemetry(Telemetry::to({
-                let events = record.events.clone();
-                move |event| events.borrow_mut().push(event)
-            }));
-        let host = ["echo", "nap", "look"]
-            .into_iter()
-            .fold(host, |host, name| {
-                host.tool(Bench {
-                    name,
-                    clock: Rc::new(machine.clock()),
-                    log: record.tools.clone(),
-                })
-            });
-        let agent = Agent::open(machine.storage(), machine.clock(), host);
-        let agent = machine.run(agent).unwrap();
-        machine.spawn({
-            let runner = agent.runner().clone();
-            async move { drop(runner.serve().await) }
-        });
-        Lab {
-            machine,
-            agent,
-            model,
-            record,
-        }
-    }
-
-    /// The process is killed, and a new one starts with the rest of the script.
-    fn crash(self, turns: impl IntoIterator<Item = Turn>) -> Self {
-        let Lab {
-            machine, record, ..
-        } = self;
-        let said = record.tools.borrow().len();
-        machine.crash();
-        // What a future does when it is dropped, a killed process does not do.
-        record.tools.borrow_mut().truncate(said);
-        Lab::open(machine, record, turns)
-    }
-
-    fn chat(&self) -> Conversation {
-        self.agent.root()
-    }
-
-    fn configure(&self, change: impl FnOnce(&mut Settings)) {
-        self.machine.run(self.chat().configure(change)).unwrap();
-    }
-
-    fn send(&self, input: Input) -> SubmissionId {
-        let id = self.machine.run(self.chat().submit(input)).unwrap();
-        self.machine.work();
-        id
-    }
-
-    fn say(&self, text: &str) -> SubmissionId {
-        self.send(Input::text(text))
-    }
-
-    fn pass(&self, milliseconds: u64) {
-        self.machine.pass(milliseconds);
-    }
-
-    fn live(&self) -> Live {
-        let live = self.machine.run(self.chat().watch().next()).unwrap();
-        live.unwrap_or_default()
-    }
-
-    fn entries(&self) -> Vec<EntryRecord> {
-        self.machine.run(self.chat().entries(None)).unwrap()
-    }
-
-    fn fork(&self, at: EntryId) -> Conversation {
-        let parent = self.chat().id();
-        let session = self.agent.session();
-        let fork = session.commit(async |tx| tx.fork_conversation(parent, at, None).await);
-        let fork: Result<_, SessionError> = self.machine.run(fork);
-        self.agent.conversation(fork.unwrap())
-    }
-
-    /// The conversation as a person would read it.
-    fn transcript(&self) -> Vec<String> {
-        let entries = self.entries().into_iter();
-        let messages = entries.flat_map(|entry| entry.model.unwrap_or_default());
-        messages
-            .map(|message| line(&serde_json::from_value(message).unwrap()))
-            .collect()
-    }
-
-    /// What the model saw in its last request.
-    fn seen(&self) -> Vec<String> {
-        let requests = self.model.requests();
-        requests.last().unwrap().messages.iter().map(line).collect()
-    }
-
-    /// Why the submission has no answer.
-    fn why(&self, id: SubmissionId) -> (String, Option<String>) {
-        let waiting = self.chat().wait_for(id).now_or_never();
-        match waiting
-            .expect("the submission has settled")
-            .unwrap()
-            .progress
-        {
-            SubmissionProgress::Input(InputProgress::Unanswered {
-                why: Unanswered { reason, detail },
-                ..
-            }) => (reason, detail.map(|detail| detail.as_str().unwrap().into())),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    fn answer(&self, id: SubmissionId) -> String {
-        let waiting = self.chat().wait_for(id).now_or_never();
-        let SubmissionProgress::Input(InputProgress::Done { answer, .. }) = waiting
-            .expect("the submission has settled")
-            .unwrap()
-            .progress
-        else {
-            panic!("the submission has no answer");
-        };
-        let entry = self.entries().into_iter().find(|entry| entry.id == answer);
-        line(&serde_json::from_value(entry.unwrap().model.unwrap()[0].clone()).unwrap())
-    }
-
-    fn events(&self) -> Vec<Event> {
-        let events = self.record.events.take().into_iter();
-        events
-            .filter(|event| !matches!(event, Event::Stored { .. }))
-            .collect()
-    }
-}
 
 /// What the events say of the runs that began and ended.
 fn runs(lab: &Lab) -> Vec<String> {
@@ -185,119 +20,6 @@ fn runs(lab: &Lab) -> Vec<String> {
         _ => None,
     });
     runs.collect()
-}
-
-fn line(message: &Message) -> String {
-    let parts = |parts: &[Part]| {
-        let texts = parts.iter().map(|part| match part {
-            Part::Text { text } => text.as_str(),
-            Part::Image { .. } => "<image>",
-        });
-        texts.collect::<Vec<_>>().join(" + ")
-    };
-    match message {
-        Message::System(change) => {
-            let sections = change.sections.iter();
-            let sections = sections
-                .map(|(name, text)| format!("{name}={}", text.as_deref().unwrap_or("gone")));
-            let tools = change
-                .tools_added
-                .iter()
-                .map(|tool| format!("+{}", tool.name));
-            let gone = change
-                .tools_removed
-                .iter()
-                .map(|tool| format!("-{}", tool.name));
-            let all: Vec<String> = sections.chain(tools).chain(gone).collect();
-            format!("system {}", all.join(" "))
-        }
-        Message::User(user) => format!("user {}", parts(&user.content)),
-        Message::Assistant(answer) => {
-            let blocks = answer.content.iter().map(|block| match block {
-                Block::Text { text, .. } => text.clone(),
-                Block::Thinking { thinking, .. } => format!("({thinking})"),
-                Block::ToolCall(call) => format!("{}#{}", call.name, call.id),
-            });
-            let blocks = blocks.collect::<Vec<_>>().join(" ");
-            match answer.stop_reason {
-                StopReason::Stop | StopReason::ToolUse => format!("model {blocks}"),
-                other => format!("model {blocks} [{other:?}]"),
-            }
-        }
-        Message::ToolResult(result) => {
-            let error = if result.is_error { " error" } else { "" };
-            format!(
-                "tool#{}{error} {}",
-                result.tool_call_id,
-                parts(&result.content)
-            )
-        }
-    }
-}
-
-const SYSTEM: &str = "system style=Be brief. +echo +nap +look";
-
-/// A tool whose arguments say what it does. `look` can run again after a crash.
-struct Bench {
-    name: &'static str,
-    clock: Rc<dyn Clock>,
-    log: Rc<RefCell<Vec<String>>>,
-}
-
-#[derive(Deserialize)]
-struct Order {
-    text: String,
-    /// How long the tool takes.
-    #[serde(default)]
-    takes: u64,
-}
-
-struct Ending<'a>(&'a Bench, String);
-
-impl Drop for Ending<'_> {
-    fn drop(&mut self) {
-        self.0.log.borrow_mut().push(format!("{} stopped", self.1));
-    }
-}
-
-impl Tool for Bench {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: self.name.into(),
-            description: "Says something, after some time.".into(),
-            parameters: json!({"type": "object"}),
-        }
-    }
-
-    fn can_repeat(&self) -> bool {
-        self.name == "look"
-    }
-
-    fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
-        async move {
-            let Order { text, takes } = call.arguments()?;
-            let ending = Ending(self, text.clone());
-            self.log.borrow_mut().push(format!("{text} began"));
-            if takes > 0 {
-                call.put_out(&format!("{text} so far\n"));
-                self.clock.sleep_until(self.clock.now() + takes).await;
-            }
-            std::mem::forget(ending);
-            match text.as_str() {
-                "bad" => Err(ToolError::Failed("it broke".into())),
-                _ => Ok(ToolOutput::text(text)),
-            }
-        }
-        .boxed_local()
-    }
-}
-
-fn call(id: &str, text: &str) -> Turn {
-    Turn::call(id, "echo", json!({"text": text}))
-}
-
-fn nap(id: &str, text: &str, takes: u64) -> Turn {
-    Turn::call(id, "nap", json!({"text": text, "takes": takes}))
 }
 
 #[test]
@@ -808,13 +530,6 @@ fn careful(turns: impl IntoIterator<Item = Turn>) -> (Lab, SubmissionId) {
     (lab, id)
 }
 
-fn decide(lab: &Lab, decision: Decision) -> Delivery {
-    let call = lab.live().tools[0].task;
-    let delivery = lab.machine.run(lab.chat().decide(call, decision));
-    lab.machine.work();
-    delivery.unwrap()
-}
-
 #[test]
 fn a_call_waits_for_a_persons_word_also_over_a_crash() {
     let (lab, id) = careful([]);
@@ -879,8 +594,7 @@ fn an_abort_ends_a_call_that_waits_for_a_persons_word() {
 fn telemetry_tells_what_happened_and_none_of_what_was_said() {
     const SECRET: &str = "MARKER";
     let lab = Lab::new([
-        nap(SECRET, SECRET, 5000),
-        call("b", SECRET).and_call("c", SECRET, json!({})),
+        nap(SECRET, SECRET, 5000).and_call("b", SECRET, json!({})),
         Turn::say(SECRET).and_fail(CallError::passing(SECRET)),
         Turn::say(SECRET),
     ]);
@@ -919,16 +633,14 @@ fn telemetry_tells_what_happened_and_none_of_what_was_said() {
         [
             Event::RunStarted { conversation },
             model_call(1, ModelCallEnd::Answered),
-            tool_call(Some("nap"), ToolCallEnd::Done, 5000, 6),
-            model_call(1, ModelCallEnd::Answered),
-            tool_call(Some("echo"), ToolCallEnd::Done, 0, 6),
             tool_call(None, ToolCallEnd::Unavailable, 0, 24),
+            tool_call(Some("nap"), ToolCallEnd::Done, 5000, 6),
             model_call(1, ModelCallEnd::Failed),
             model_call(2, ModelCallEnd::Answered),
             Event::RunEnded {
                 conversation,
                 end: RunEnd::Answered,
-                rounds: 2,
+                rounds: 1,
                 milliseconds: 7000,
             },
         ]

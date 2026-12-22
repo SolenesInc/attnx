@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::io::{Write, stderr, stdout};
 
-use attnx_agent::{Conversation, Live, Retry};
+use attnx_agent::{Conversation, Live, Note, Retry};
 use attnx_kernel::EntryId;
 use attnx_models::{AssistantMessage, Message, Part, ToolCall};
 use serde_json::Value;
@@ -43,6 +43,13 @@ impl Printer {
     pub async fn show(&mut self, live: &Live) -> Shown {
         for entry in self.chat.entries(self.last).await? {
             self.last = Some(entry.id);
+            if let Some(Note::Nested { task, .. }) = Note::of(&entry) {
+                let nested = self.chat.nested(task).await?;
+                writeln!(stderr(), ">> {}", line(&nested.call))?;
+                if let Some(found) = nested.found.filter(|found| found.output.is_error) {
+                    failed(&nested.call.name, &found.output.into_parts())?;
+                }
+            }
             for message in entry.model.unwrap_or_default() {
                 match serde_json::from_value(message)? {
                     Message::Assistant(answer) => {
@@ -52,8 +59,7 @@ impl Printer {
                         }
                     }
                     Message::ToolResult(result) if result.is_error => {
-                        let why = result.content.last().map(first_line).unwrap_or_default();
-                        writeln!(stderr(), "! {}: {why}", result.tool_name)?;
+                        failed(&result.tool_name, &result.content)?;
                     }
                     _ => {}
                 }
@@ -95,8 +101,13 @@ impl Printer {
     }
 }
 
+fn failed(tool: &str, output: &[Part]) -> Shown {
+    let why = output.last().map(first_line).unwrap_or_default();
+    Ok(writeln!(stderr(), "! {tool}: {why}")?)
+}
+
 fn line(call: &ToolCall) -> String {
-    let what = ["command", "path"]
+    let what = ["command", "path", "code"]
         .iter()
         .find_map(|name| call.arguments.get(*name));
     let what = what.and_then(Value::as_str).unwrap_or_default();

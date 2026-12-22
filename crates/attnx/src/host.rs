@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use attnx::{Bash, Client, LocalFiles, McpProblem, McpServers, coding_sections};
 use attnx_agent::{Host, Offer};
+use attnx_codemode::CodeMode;
 use attnx_models::OpenAi;
 use attnx_tools::{bash, file_tools};
 
@@ -36,6 +37,7 @@ fn host_with(key: String) -> Result<Host, Box<dyn Error>> {
     for tool in file_tools(Rc::new(LocalFiles)) {
         host = host.tool(tool);
     }
+    host = host.tool(CodeMode);
     for section in coding_sections() {
         host = host.section(section);
     }

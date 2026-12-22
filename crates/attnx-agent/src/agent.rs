@@ -13,7 +13,7 @@ use crate::documents::{Decision, Inbox, Live, Mode, ModelRef, Queued, Settings, 
 use crate::generation::Generation;
 use crate::host::{Host, Offer};
 use crate::runs::{self, Boundary};
-use crate::tool::ToolTask;
+use crate::tool::{NestedCall, ToolTask};
 
 /// The conversations of one session, and what works on them. A clone is the same agent.
 #[derive(Clone)]
@@ -249,6 +249,11 @@ impl Conversation {
     /// The entries after `after`, oldest first.
     pub async fn entries(&self, after: Option<EntryId>) -> Result<Vec<EntryRecord>, SessionError> {
         context::entries(self.session(), self.id, after).await
+    }
+
+    /// A call that another call made, by its task.
+    pub async fn nested(&self, task: TaskId) -> Result<NestedCall, SessionError> {
+        NestedCall::read(self.session(), task).await
     }
 
     /// Shows what happens now, whenever it changes.

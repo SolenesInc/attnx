@@ -459,15 +459,15 @@ fn output(result: CallToolResult) -> ToolOutput {
     if let (Some(value), true) = (result.structured_content, content.parts.is_empty()) {
         content.text(&value.to_string());
     }
-    if content.missing > 0 {
-        let note = format!(
+    let missing = (content.missing > 0).then(|| {
+        format!(
             "The result was too long. {} bytes are missing at its end.",
             content.missing
-        );
-        content.parts.push(Part::text(note));
-    }
+        )
+    });
     ToolOutput {
         content: content.parts,
+        notes: missing.into_iter().collect(),
         is_error: result.is_error.unwrap_or_default(),
         ..ToolOutput::default()
     }

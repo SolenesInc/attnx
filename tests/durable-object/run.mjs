@@ -1,6 +1,7 @@
 // Runs the storage cases in a local Durable Object. Then kills the process while callers store
 // entries and a task walks on, and checks that the next process has every entry that a caller was
-// told is stored, and that the task goes on from its last step.
+// told is stored, and that the task goes on from its last step. At last it does the same with a
+// program that a model wrote, and lets such programs run into their limits.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -42,10 +43,11 @@ async function serve() {
       if (message.event === "listen") resolve(message.port);
     });
   });
-  server.get = async (target, object = "") => {
+  server.get = async (target, object = "", posted) => {
     const answer = async () => {
       const query = new URLSearchParams({ object });
-      const response = await fetch(`http://127.0.0.1:${port}${target}?${query}`);
+      const url = `http://127.0.0.1:${port}${target}?${query}`;
+      const response = await fetch(url, posted && { method: "POST", body: posted });
       const body = await response.text();
       assert.ok(response.ok, `${response.status} ${body}`);
       return body;
@@ -106,4 +108,41 @@ await server.get("/stop", session);
 const { result } = JSON.parse(await walk);
 assert.equal(result, (await stored()).steps.length, "the task ended after its last step");
 console.log(`the task ended after ${result} steps and ${KILLS} kills`);
+
+const CALLS = 300;
+const marks = async () => JSON.parse(await server.get("/marks", "program"));
+const program = async (code, object = "program") => {
+  const began = performance.now();
+  const result = JSON.parse(await server.get("/program", object, code));
+  return { result, seconds: ((performance.now() - began) / 1000).toFixed(1) };
+};
+const code = `
+  let lost = 0;
+  for (let number = 0; number < ${CALLS}; number++) {
+    await tools.mark({ number }).catch(() => (lost += 1));
+  }
+  return lost;
+`;
+await marks();
+for (const enough of [100, 200]) {
+  const running = program(code).catch(() => {});
+  while ((await marks()).length < enough);
+  await server.kill();
+  await running;
+  await serve();
+}
+const lost = Number((await program(code)).result);
+const marked = await marks();
+assert.deepEqual(marked, [...new Set(marked)].sort((a, b) => a - b), "each call ran once");
+assert.ok(marked.length >= CALLS - lost && lost <= 2, "each kill cost at most the call that ran");
+console.log(`a program made ${CALLS} calls over 2 kills, which cut off ${lost}`);
+
+for (const [name, code, why] of [
+  ["loops", "while (true) {}", "computed for too long"],
+  ["grows", "const all = []; while (true) all.push({ number: all.length })", "MB in memory"],
+]) {
+  const { result, seconds } = await program(code, name);
+  assert.ok(result.includes(why), result);
+  console.log(`a program that ${name} without an end was stopped after ${seconds} s`);
+}
 process.exit(0);

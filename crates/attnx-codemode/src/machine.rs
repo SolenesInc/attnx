@@ -1,0 +1,241 @@
+//! The engine that runs a program. Nothing outside this file knows which one it is.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use psychoscript::{
+    Clock, ClockProvider, CompileOptions, CompiledModule, Diagnostic, DiagnosticKind, HostCtx,
+    Limits, LiveSession, ProgramOptions, Root, Runtime, SeededRandom, Val,
+};
+use serde_json::{Map, Value};
+
+/// How many steps a program computes until its next call. The largest healthy one that was measured, a
+/// diff of 1,500 by 1,500 lines, takes 117 million. A loop without an end reaches the limit after
+/// 0.8 s, and in wasm after 6 s. There it can be the only limit on time, because Cloudflare stops the
+/// clock while a program computes.
+const STEPS: u64 = 250_000_000;
+/// How many milliseconds that can take, for steps that are long: 10 million of a loop that writes and
+/// parses JSON take 20 s. The healthy programs took up to 0.2 s. The engine looks at the clock only
+/// after 20,000 turns of a loop, so a loop that searched 1 MB of text ran for 5.2 s.
+const TIME: u64 = 5000;
+/// How many bytes a program holds. The largest healthy one, which counts what 100,000 lines of a log
+/// say, holds 29 MB. With this limit the process grew by 54 to 119 MB, and all that runs in an isolate
+/// on Cloudflare shares 128 MB.
+const MEMORY: u64 = 64 << 20;
+/// How many bytes the arguments of the calls hold that have no result yet. They are outside of
+/// `MEMORY`. A model rarely has a file of more than 1 MB to write, and so many of them fit at once as
+/// can run. Endless calls with 1 MB each made the process grow by 0.3 GB, and by 7.6 GB without this.
+const ARGUMENTS: usize = 16 << 20;
+
+const PRELUDE: &str = include_str!("prelude.js");
+
+/// A program that runs. What it does follows from its code, the tools, the time, the seed and what
+/// it hears, and from nothing else.
+pub(crate) struct Machine {
+    engine: LiveSession,
+    /// The functions of the prelude.
+    start: Root,
+    hear: Root,
+    time: Arc<AtomicU64>,
+    told: Told,
+    open: Rc<RefCell<Open>>,
+}
+
+/// The calls that have no result yet.
+#[derive(Default)]
+struct Open {
+    made: usize,
+    /// How many bytes the arguments of each call hold, by its number.
+    bytes: HashMap<usize, usize>,
+    all: usize,
+}
+
+/// What a program did until it waited or ended.
+#[derive(Debug, Default)]
+pub(crate) struct Stretch {
+    /// The calls that it made, each with its tool and arguments.
+    pub calls: Vec<(String, Map<String, Value>)>,
+    /// What it wrote to the console.
+    pub lines: Vec<String>,
+    /// What it returned, or why it failed.
+    pub end: Option<Result<Option<String>, String>>,
+}
+
+type Told = Rc<RefCell<Stretch>>;
+
+/// The time that a program sees. It stands still while the program computes.
+struct Time(Arc<AtomicU64>);
+
+impl ClockProvider for Time {
+    fn now_ms(&self) -> Result<f64, String> {
+        Ok(self.0.load(Ordering::Relaxed) as f64)
+    }
+}
+
+impl Machine {
+    /// Takes the body of an async function. Fails when that is no program.
+    pub fn new(code: &str, tools: &[&str], now: u64, seed: u64) -> Result<Self, String> {
+        let time = Arc::new(AtomicU64::new(now));
+        let limits = Limits {
+            max_steps: Some(STEPS),
+            timeout_ms: Some(TIME),
+            clock: Clock::ThreadCpu,
+            max_heap_bytes: Some(MEMORY),
+            ..Limits::default()
+        };
+        let runtime = Runtime::make()
+            .limits(limits)
+            .clock(Time(time.clone()))
+            .random(SeededRandom::new(seed));
+        let prelude = runtime.compile_module(PRELUDE, "attnx").map_err(why)?;
+        let program = format!("return async (tools) => {{\n{code}\n}};");
+        let options = CompileOptions::new().typescript(true).line_offset(1);
+        let program = runtime.compile_module_with(&program, "program", &options);
+        let program = program.map_err(why)?;
+        let (told, open) = (Told::default(), Rc::default());
+        let options = ProgramOptions::default();
+        let mut engine = LiveSession::start_boot_only(&runtime, &options).map_err(why)?;
+        let roots = engine.enter(|cx| {
+            let roots = set_up(cx, &prelude, &program, tools, (&told, &open));
+            roots.map_err(|error| cx.format_val(error))
+        });
+        let (start, hear) = roots.map_err(why)??;
+        Ok(Machine {
+            engine,
+            start,
+            hear,
+            time,
+            told,
+            open,
+        })
+    }
+
+    /// Runs the program until it waits or ends.
+    pub fn start(&mut self) -> Stretch {
+        self.run(self.start, |_| Vec::new())
+    }
+
+    /// Gives the program the result of its call, and runs it until it waits again or ends.
+    pub fn hear(&mut self, call: usize, at: u64, result: Result<String, String>) -> Stretch {
+        self.time.store(at, Ordering::Relaxed);
+        self.open.borrow_mut().end(call);
+        self.run(self.hear, |cx| {
+            let (is_error, text) = match result {
+                Ok(text) => (false, text),
+                Err(text) => (true, text),
+            };
+            let call = Val::num(call as f64);
+            vec![call, Val::bool(is_error), cx.string(&text)]
+        })
+    }
+
+    /// Calls a function of the prelude, and then runs the jobs that this leaves behind. The program
+    /// is always one of those jobs, because the engine frees no memory before the call has returned.
+    fn run(
+        &mut self,
+        function: Root,
+        arguments: impl for<'a> FnOnce(&mut HostCtx<'a>) -> Vec<Val<'a>>,
+    ) -> Stretch {
+        let ran = self.engine.enter(|cx| {
+            let arguments = arguments(cx);
+            let function = cx.get_root(function).unwrap_or(Val::undefined());
+            let returned = cx.call(function, Val::undefined(), &arguments);
+            returned.map(drop).map_err(|error| cx.format_val(error))
+        });
+        let mut stretch = self.told.take();
+        stretch.lines = self.engine.take_logs();
+        let unhandled = self.engine.take_unhandled_rejections().into_iter();
+        let unhandled = unhandled.map(|error| format!("Nothing caught this error: {error}"));
+        stretch.lines.extend(unhandled);
+        if let Err(error) = ran.map_err(why).flatten() {
+            stretch.end = Some(Err(error));
+        }
+        stretch
+    }
+}
+
+impl Open {
+    fn begin(&mut self, bytes: usize) -> Result<(), String> {
+        if self.all + bytes > ARGUMENTS {
+            return Err(format!(
+                "The calls that have no result yet would hold more than {} MB of arguments. Wait \
+                 for some of them before you make more.",
+                ARGUMENTS >> 20
+            ));
+        }
+        self.bytes.insert(self.made, bytes);
+        self.made += 1;
+        self.all += bytes;
+        Ok(())
+    }
+
+    fn end(&mut self, call: usize) {
+        self.all -= self.bytes.remove(&call).unwrap_or_default();
+    }
+}
+
+fn set_up<'a>(
+    cx: &mut HostCtx<'a>,
+    prelude: &CompiledModule,
+    program: &CompiledModule,
+    tools: &[&str],
+    (told, open): (&Told, &Rc<RefCell<Open>>),
+) -> Result<(Root, Root), Val<'a>> {
+    let names: Vec<Val> = tools.iter().map(|name| cx.string(name)).collect();
+    let names = cx.array(&names);
+    let (calls, open) = (told.clone(), open.clone());
+    let ask = cx.local_fn("ask", move |cx, args| {
+        let tool = text(cx, args.get(0)).unwrap_or_default();
+        let arguments = text(cx, args.get(1)).unwrap_or_default();
+        let read = serde_json::from_str(&arguments);
+        let read = read
+            .map_err(|error| cx.error(&format!("{tool} cannot take these arguments: {error}")))?;
+        if let Err(full) = open.borrow_mut().begin(arguments.len()) {
+            return Ok(cx.string(&full));
+        }
+        calls.borrow_mut().calls.push((tool, read));
+        Ok(Val::undefined())
+    })?;
+    let ends = told.clone();
+    let end = cx.local_fn("end", move |cx, args| {
+        let text = text(cx, args.get(1));
+        ends.borrow_mut().end = Some(match args.get(0).as_bool() {
+            Some(true) => Err(text.unwrap_or_default()),
+            _ => Ok(text),
+        });
+        Ok(Val::undefined())
+    })?;
+    let none = Val::undefined();
+    let prelude = cx.eval_compiled(prelude)?;
+    let program = cx.eval_compiled(program)?;
+    let bridge = cx.call(prelude, none, &[names, ask, end, program])?;
+    let start = cx.get(bridge, "start")?;
+    let hear = cx.get(bridge, "hear")?;
+    let roots = cx.root(start).zip(cx.root(hear));
+    roots.ok_or(none)
+}
+
+fn text<'a>(cx: &HostCtx<'a>, value: Val<'a>) -> Option<String> {
+    cx.text(value).map(|text| text.into_owned())
+}
+
+fn why(error: Diagnostic) -> String {
+    match error.kind {
+        DiagnosticKind::StepExceeded | DiagnosticKind::TimeoutExceeded => {
+            "It computed for too long without a call, so it was stopped. Let it do less at once, or \
+             let a command do the work."
+                .into()
+        }
+        DiagnosticKind::MemoryLimitExceeded
+        | DiagnosticKind::ObjectLimitExceeded
+        | DiagnosticKind::StringLimitExceeded => format!(
+            "It held more than {} MB in memory, so it was stopped. Let it work on one part after \
+             the other, or let a command do the work.",
+            MEMORY >> 20
+        ),
+        _ => error.message_lossy(),
+    }
+}

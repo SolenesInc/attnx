@@ -1,0 +1,23 @@
+[package]
+name = "attnx-codemode"
+description = "The tool with which a model writes a program that calls the other tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+attnx-agent.workspace = true
+attnx-models.workspace = true
+attnx-telemetry.workspace = true
+futures.workspace = true
+psychoscript = { version = "0.10.3", default-features = false, features = ["compiler"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+attnx-kernel.workspace = true
+attnx-sqlite.workspace = true
+futures = { workspace = true, features = ["executor"] }
+tempfile.workspace = true

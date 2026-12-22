@@ -134,7 +134,8 @@ pub struct Live {
     /// The model call that goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<Attempt>,
-    /// The tool calls of the last answer, in its order, until the model is asked again.
+    /// The tool calls of the last answer, in its order, until the model is asked again. After them the
+    /// calls that these made themselves, each until it ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Slot>,
     /// Why the last run has no answer. It goes when the next run starts.
@@ -186,6 +187,9 @@ pub struct Retry {
 pub struct Slot {
     pub call: String,
     pub name: String,
+    /// The ID of the call that made this one. None when the model did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
     pub task: TaskId,
     pub status: SlotStatus,
     /// The end of what the tool has put out so far. The entry has the rest once the call is done.
@@ -211,6 +215,20 @@ pub struct RunFailure {
     pub reason: RunEnd,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+impl Slot {
+    pub(crate) fn pending(task: TaskId, call: String, name: String, by: Option<String>) -> Self {
+        Slot {
+            call,
+            name,
+            by,
+            task,
+            status: SlotStatus::Pending,
+            output: None,
+            entry: None,
+        }
+    }
 }
 
 impl Live {
@@ -297,6 +315,9 @@ pub enum Note {
         generation: TaskId,
         end: ToolCallEnd,
     },
+    /// A call ended that another call made. The model does not see it. `Conversation::nested` says
+    /// what it was and what it found.
+    Nested { generation: TaskId, task: TaskId },
     RunEnd {
         /// The last one of the run.
         generation: TaskId,

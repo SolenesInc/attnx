@@ -19,6 +19,7 @@ strip = "symbols"
 
 [workspace.dependencies]
 attnx-agent = { path = "crates/attnx-agent" }
+attnx-codemode = { path = "crates/attnx-codemode" }
 attnx-kernel = { path = "crates/attnx-kernel" }
 attnx-models = { path = "crates/attnx-models" }
 attnx-protocol = { path = "crates/attnx-protocol" }
