@@ -1,21 +1,17 @@
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::rc::Rc;
 
-use attnx::{Bash, Client, LocalFiles, SystemClock, coding_sections};
-use attnx_agent::{Agent, Conversation, Host, Input, Live, ModelRef};
+use attnx::SystemClock;
+use attnx_agent::{Agent, Conversation, Input, Live, ModelRef};
 use attnx_kernel::Clock;
 use attnx_models::{Message, OpenAi};
-use attnx_tools::{bash, file_tools};
 use tokio::signal::ctrl_c;
 
 use crate::Run;
+use crate::host::host;
 use crate::printer::Printer;
 
-const KEY: &str = "OPENAI_API_KEY";
-/// Lets the requests go to a proxy or a test.
-const BASE_URL: &str = "OPENAI_BASE_URL";
 /// What shells give a program that Ctrl-C ended.
 const STOPPED: u8 = 130;
 
@@ -75,24 +71,6 @@ pub async fn run(options: Run) -> Result<ExitCode, Box<dyn Error>> {
         eprintln!("Go on with: attnx run --session {}", path.display());
     }
     Ok(code)
-}
-
-fn host() -> Result<Host, Box<dyn Error>> {
-    let key = std::env::var(KEY).map_err(|_| format!("{KEY} must hold a key of the OpenAI API"))?;
-    let mut openai = OpenAi::new(Rc::new(Client::new()?), key);
-    if let Ok(url) = std::env::var(BASE_URL) {
-        openai = openai.at(url);
-    }
-    let mut host = Host::default()
-        .provider(openai)
-        .tool(bash(Rc::new(Bash::default().hide(KEY))));
-    for tool in file_tools(Rc::new(LocalFiles)) {
-        host = host.tool(tool);
-    }
-    for section in coding_sections() {
-        host = host.section(section);
-    }
-    Ok(host)
 }
 
 fn new_session() -> Result<PathBuf, Box<dyn Error>> {

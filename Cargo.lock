@@ -91,6 +91,7 @@ dependencies = [
  "attnx-agent",
  "attnx-kernel",
  "attnx-models",
+ "attnx-protocol",
  "attnx-sqlite",
  "attnx-telemetry",
  "attnx-tools",
@@ -155,6 +156,22 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "attnx-protocol"
+version = "0.0.0"
+dependencies = [
+ "attnx-agent",
+ "attnx-kernel",
+ "attnx-models",
+ "attnx-sqlite",
+ "attnx-telemetry",
+ "futures",
+ "indexmap",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -11,6 +11,7 @@ publish.workspace = true
 attnx-agent.workspace = true
 attnx-kernel.workspace = true
 attnx-models.workspace = true
+attnx-protocol.workspace = true
 attnx-sqlite.workspace = true
 attnx-telemetry.workspace = true
 attnx-tools.workspace = true
@@ -20,7 +21,7 @@ reqwest = { version = "0.13", default-features = false, features = ["http2", "ru
 rustix = { version = "1", features = ["process"] }
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "time"] }
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 
 [dev-dependencies]
 base64 = "0.23"

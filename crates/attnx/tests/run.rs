@@ -1,125 +1,20 @@
 //! `attnx run` as a user has it, with a service in place of OpenAI's.
 
+mod service;
+
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc::{Receiver, channel};
-use std::thread;
+use std::sync::mpsc::channel;
 
 use rustix::fs::{Mode, OFlags, open};
 use rustix::process::{ioctl_tiocsctty, setsid};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use serde_json::{Value, json};
+use service::{Reply, Service, called, said, whole};
 use tempfile::TempDir;
-
-/// What the service does with a request.
-enum Reply {
-    Whole(Vec<Value>),
-    /// The stream stays open after these events, and nothing more comes.
-    Start(Vec<Value>),
-    /// The rest of the stream comes after a signal.
-    Slow(Vec<Value>, Receiver<()>, Vec<Value>),
-    Refuse(u16, Value),
-}
-
-/// Answers each request with the next reply.
-struct Service {
-    url: String,
-    requests: Receiver<Value>,
-}
-
-impl Service {
-    fn new(replies: impl IntoIterator<Item = Reply>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let (heard, requests) = channel();
-        let replies: Vec<Reply> = replies.into_iter().collect();
-        thread::spawn(move || {
-            for reply in replies {
-                let (mut stream, _) = listener.accept().unwrap();
-                heard.send(request(&mut stream)).unwrap();
-                thread::spawn(move || answer(stream, reply));
-            }
-        });
-        Service { url, requests }
-    }
-}
-
-fn request(stream: &mut TcpStream) -> Value {
-    let mut stream = BufReader::new(stream);
-    let mut length = 0;
-    loop {
-        let mut line = String::new();
-        stream.read_line(&mut line).unwrap();
-        let line = line.trim_end().to_lowercase();
-        if let Some(value) = line.strip_prefix("content-length: ") {
-            length = value.parse().unwrap();
-        }
-        if line.is_empty() {
-            break;
-        }
-    }
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body).unwrap();
-    serde_json::from_slice(&body).unwrap()
-}
-
-fn answer(mut stream: TcpStream, reply: Reply) {
-    let mut send = |status, body: String| {
-        let head = format!("HTTP/1.1 {status} \r\nconnection: close\r\n\r\n");
-        stream.write_all((head + &body).as_bytes()).unwrap();
-    };
-    match reply {
-        Reply::Whole(events) => send(200, lines(&events)),
-        Reply::Start(events) => {
-            send(200, lines(&events));
-            // It ends when the other side is gone.
-            let _ = stream.read(&mut [0]);
-        }
-        Reply::Slow(start, go_on, rest) => {
-            send(200, lines(&start));
-            go_on.recv().unwrap();
-            stream.write_all(lines(&rest).as_bytes()).unwrap();
-        }
-        Reply::Refuse(status, body) => send(status, body.to_string()),
-    }
-}
-
-fn lines(events: &[Value]) -> String {
-    events
-        .iter()
-        .map(|event| format!("data: {event}\n\n"))
-        .collect()
-}
-
-fn said(text: &str) -> Vec<Value> {
-    let part = json!({"type": "output_text", "text": text});
-    let item = json!({"type": "message", "role": "assistant", "id": "msg", "content": [part]});
-    let start = json!({"type": "message", "role": "assistant", "id": "msg", "content": []});
-    vec![
-        json!({"type": "response.output_item.added", "item": start}),
-        json!({"type": "response.output_text.delta", "delta": text}),
-        json!({"type": "response.output_item.done", "item": item}),
-    ]
-}
-
-fn called(id: &str, name: &str, arguments: Value) -> Vec<Value> {
-    let arguments = arguments.to_string();
-    let item =
-        json!({"type": "function_call", "call_id": id, "name": name, "arguments": arguments});
-    vec![json!({"type": "response.output_item.done", "item": item})]
-}
-
-fn whole(events: impl IntoIterator<Item = Vec<Value>>) -> Reply {
-    let usage = json!({"input_tokens": 1, "output_tokens": 1, "total_tokens": 2});
-    let response = json!({"id": "response", "usage": usage});
-    let mut events: Vec<Value> = events.into_iter().flatten().collect();
-    events.push(json!({"type": "response.completed", "response": response}));
-    Reply::Whole(events)
-}
 
 /// A folder to work in, with a session.
 struct Place(TempDir);

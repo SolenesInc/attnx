@@ -1,0 +1,23 @@
+[package]
+name = "attnx-protocol"
+description = "How a client that is another program works with an agent, line by line."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+attnx-agent.workspace = true
+attnx-kernel.workspace = true
+attnx-models.workspace = true
+attnx-telemetry.workspace = true
+futures.workspace = true
+indexmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+attnx-sqlite.workspace = true
+futures = { workspace = true, features = ["executor"] }
+tempfile.workspace = true

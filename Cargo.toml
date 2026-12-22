@@ -13,6 +13,7 @@ publish = false
 attnx-agent = { path = "crates/attnx-agent" }
 attnx-kernel = { path = "crates/attnx-kernel" }
 attnx-models = { path = "crates/attnx-models" }
+attnx-protocol = { path = "crates/attnx-protocol" }
 attnx-sqlite = { path = "crates/attnx-sqlite" }
 attnx-storage-tests = { path = "crates/attnx-storage-tests" }
 attnx-telemetry = { path = "crates/attnx-telemetry" }

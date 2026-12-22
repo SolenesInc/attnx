@@ -4,14 +4,19 @@ use std::process::ExitCode;
 use clap::{Args, Parser};
 use tokio::runtime::Builder;
 
+mod host;
 mod printer;
 mod run;
+mod serve;
 
 /// A coding agent whose work outlives its process.
 #[derive(Parser)]
 #[command(version)]
 enum Command {
     Run(Run),
+    Serve(Serve),
+    /// List the models to choose from, as JSON.
+    Models,
 }
 
 /// Give the agent a task, and see its answer as it comes.
@@ -30,9 +35,30 @@ struct Run {
     effort: Option<String>,
 }
 
+/// Work for another program, which sends and gets lines of JSON on the standard input and output.
+#[derive(Args)]
+struct Serve {
+    /// Says that the client is on the standard input and output.
+    #[arg(long, required = true)]
+    stdio: bool,
+    /// The file that keeps the session. It is made when it is not there.
+    #[arg(long, value_name = "FILE")]
+    session: std::path::PathBuf,
+}
+
 fn main() -> ExitCode {
-    let Command::Run(options) = Command::parse();
-    match block_on(run::run(options)) {
+    let done = match Command::parse() {
+        Command::Run(options) => block_on(run::run(options)),
+        Command::Serve(Serve { session, .. }) => block_on(async {
+            serve::serve(host::host()?, &session).await?;
+            Ok(ExitCode::SUCCESS)
+        }),
+        Command::Models => host::host().map(|host| {
+            println!("{}", serde_json::json!(host.models()));
+            ExitCode::SUCCESS
+        }),
+    };
+    match done {
         Ok(code) => code,
         Err(error) => {
             eprintln!("attnx: {error}");

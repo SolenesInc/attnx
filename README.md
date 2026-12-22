@@ -33,6 +33,34 @@ The agent works as you, without asking: it can change any file that you can chan
 command. `OPENAI_API_KEY` is not in the environment of a command, but a command that looks for it can
 still find it.
 
+## Use it from another program
+
+`attnx serve --stdio --session FILE` works for a program that starts it. Each command and each message
+is one line of JSON. The program sends:
+
+```json
+{"type": "open", "protocol": 1, "setup": {"cwd": "/work", "model": {"provider": "openai", "model": "gpt-6-luna"}, "freeTools": ["read"]}}
+{"type": "submit", "request": "1", "content": [{"type": "text", "text": "How many files are here?"}]}
+{"type": "decide", "call": "6/call0", "decision": "allow"}
+```
+
+and gets, among others:
+
+```json
+{"type": "opened", "protocol": 1, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"]}]}
+{"type": "item", "id": "5", "item": {"kind": "user", "request": "1", "text": "How many files are here?", "images": 0}}
+{"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "asking", "text": "", "images": 0}}
+{"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "done", "end": "done", "text": "3\n", "images": 0, "details": {"exitCode": 0}}}
+{"type": "position", "after": 12}
+{"type": "item", "id": "13.0", "item": {"kind": "text", "text": "There are"}}
+{"type": "text", "id": "13.0", "at": 9, "text": " 3 files."}
+```
+
+The program shows the items as a list. A tool that is not in `freeTools` waits for `decide`. After a
+crash, the program starts attnx again, opens the session after the last position that it stored, and
+sends again each message that it is not sure of, because one `request` counts once.
+[wire.rs](crates/attnx-protocol/src/wire.rs) has every command and message.
+
 ## What works today
 
 A session with one line of atomic commits over conversations, entries, submissions and versioned
@@ -45,9 +73,9 @@ and lets each task clean up.
 
 An agent on top of that. Each model call and each tool call is a task, so a new process goes on with a
 run that was cut off. It asks the model again, and never runs a command again by itself: the model
-hears that the command was interrupted, and decides. A message can wait for the end of a run or join it
-after the tools that run now. A host can listen to what happens, and gets numbers and names but no text
-of a conversation.
+hears that the command was interrupted, and decides. A tool can wait until a person allows it. A
+message can wait for the end of a run or join it after the tools that run now. A host can listen to
+what happens, and gets numbers and names but no text of a conversation.
 
 | Crate | What it holds |
 | --- | --- |
@@ -56,6 +84,7 @@ of a conversation.
 | `attnx-telemetry` | The events that a host can listen to |
 | `attnx-agent` | Runs, tool calls, the messages that wait, and the interface for tools |
 | `attnx-tools` | The tools read, write, edit and bash, on the files and the shell that a host gives |
+| `attnx-protocol` | The commands and messages of `attnx serve`, for any connection that carries lines |
 | `attnx` | Files, shell, HTTP and clock of a machine, and the program `attnx` |
 | `attnx-sqlite` | The SQLite file for native hosts |
 | `attnx-storage-tests` | The cases that every storage passes, which also run inside a Durable Object |

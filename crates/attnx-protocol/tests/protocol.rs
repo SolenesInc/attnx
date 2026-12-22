@@ -1,0 +1,677 @@
+//! What a client can rely on: it can apply every message twice, and it loses nothing when it opens
+//! the conversation again after a crash.
+
+#[path = "../../attnx-sqlite/tests/host/mod.rs"]
+mod machine;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use attnx_agent::*;
+use attnx_kernel::{Clock, EntryId};
+use attnx_models::*;
+use attnx_protocol::{Item, Message, VERSION, serve};
+use attnx_telemetry::Telemetry;
+use futures::FutureExt;
+use futures::channel::mpsc::{UnboundedSender, unbounded};
+use futures::future::LocalBoxFuture;
+use machine::Host as Machine;
+use serde_json::{Value, json};
+
+/// A client, and the server that it talks to.
+struct Lab {
+    machine: Machine,
+    commands: UnboundedSender<String>,
+    client: Rc<RefCell<Client>>,
+}
+
+/// What a client keeps.
+#[derive(Default)]
+struct Client {
+    items: Vec<(String, Item)>,
+    after: Option<EntryId>,
+    positions: Vec<EntryId>,
+    /// All that is no item.
+    heard: Vec<Value>,
+    /// The type of each message that is no event.
+    types: Vec<String>,
+    /// After so many messages the client gets no more, until it opens the conversation again.
+    cut_off_after: Option<usize>,
+}
+
+impl Client {
+    fn take(&mut self, message: Message) {
+        let kind = json!(message)["type"].as_str().unwrap().to_owned();
+        self.types.extend((kind != "event").then_some(kind));
+        match message {
+            Message::Item { id, item } => match self.place(&id) {
+                Some(at) => self.items[at].1 = item,
+                None => self.items.push((id, item)),
+            },
+            Message::Text { id, at, text } => {
+                let place = self.place(&id).expect("the client knows the item");
+                let old = text_of(&mut self.items[place].1);
+                assert!(
+                    at <= old.len(),
+                    "{id} has {old:?}, and gets {text:?} at {at}"
+                );
+                old.truncate(at);
+                old.push_str(&text);
+            }
+            Message::Answer { answer, texts } => {
+                let is_gone = |id: &str| {
+                    let (of, number) = id.split_once('.')?;
+                    Some(of == answer.to_string() && number.parse::<usize>().unwrap() >= texts)
+                };
+                self.items.retain(|(id, _)| is_gone(id) != Some(true));
+            }
+            Message::Position { after } => {
+                self.after = Some(after);
+                self.positions.push(after);
+            }
+            Message::Event { .. } => {}
+            other => {
+                let other = json!(other);
+                if self.heard.last() != Some(&other) {
+                    self.heard.push(other);
+                }
+            }
+        }
+    }
+
+    fn place(&self, id: &str) -> Option<usize> {
+        self.items.iter().position(|(known, _)| known == id)
+    }
+
+    /// The conversation as the client shows it.
+    fn shown(&self) -> Vec<String> {
+        self.items.iter().map(|(_, item)| line(item)).collect()
+    }
+}
+
+fn text_of(item: &mut Item) -> &mut String {
+    match item {
+        Item::User { text, .. }
+        | Item::Text { text }
+        | Item::Thinking { text }
+        | Item::Call { text, .. } => text,
+        Item::End(_) => panic!("an end has no text"),
+    }
+}
+
+fn line(item: &Item) -> String {
+    match item {
+        Item::User { request, text, .. } => {
+            format!("{} asks {text}", request.as_deref().unwrap_or("nobody"))
+        }
+        Item::Text { text } => format!("model says {text}"),
+        Item::Thinking { text } => format!("model thinks {text}"),
+        Item::Call {
+            tool,
+            status,
+            end,
+            text,
+            ..
+        } => {
+            let now = end.map_or(json!(status), |end| json!(end));
+            format!("{tool} {} {text}", now.as_str().unwrap())
+        }
+        Item::End(report) => format!(
+            "{} after {}",
+            json!(report.end).as_str().unwrap(),
+            report.rounds
+        ),
+    }
+}
+
+impl Lab {
+    fn new(turns: impl IntoIterator<Item = Turn>) -> Self {
+        Lab::open(Machine::new(), Rc::default(), turns)
+    }
+
+    fn open(
+        machine: Machine,
+        client: Rc<RefCell<Client>>,
+        turns: impl IntoIterator<Item = Turn>,
+    ) -> Self {
+        let after = client.borrow().after;
+        let lab = Lab::start(machine, client, turns);
+        lab.send(json!({
+            "type": "open", "protocol": VERSION, "after": after, "setup": setup(&["nap"]),
+        }));
+        lab
+    }
+
+    fn start(
+        machine: Machine,
+        client: Rc<RefCell<Client>>,
+        turns: impl IntoIterator<Item = Turn>,
+    ) -> Self {
+        let clock = Rc::new(machine.clock());
+        let send = {
+            let client = client.clone();
+            move |message: Message| {
+                let line = json!(message).to_string();
+                let mut client = client.borrow_mut();
+                match &mut client.cut_off_after {
+                    Some(0) => return,
+                    Some(left) => *left -= 1,
+                    None => {}
+                }
+                // A client that takes everything twice ends up with the same.
+                for _ in 0..2 {
+                    client.take(serde_json::from_str(&line).unwrap());
+                }
+            }
+        };
+        let telemetry = Telemetry::to({
+            let send = send.clone();
+            move |event| send(Message::Event { event })
+        });
+        let host = Host::default()
+            .provider(Scripted::new(turns))
+            .tool(Nap(clock))
+            .telemetry(telemetry);
+        let agent = machine.run(Agent::open(machine.storage(), machine.clock(), host));
+        let (commands, lines) = unbounded();
+        machine.spawn(async move { drop(serve(&agent.unwrap(), lines, send).await) });
+        Lab {
+            machine,
+            commands,
+            client,
+        }
+    }
+
+    fn send(&self, command: Value) {
+        self.commands.unbounded_send(command.to_string()).unwrap();
+        self.machine.work();
+    }
+
+    fn ask(&self, request: &str, text: &str) {
+        let content = json!([{"type": "text", "text": text}]);
+        self.send(json!({"type": "submit", "request": request, "content": content}));
+    }
+
+    /// Decides on every call that waits for it.
+    fn decide(&self, is_allowed: bool) {
+        let asking =
+            |(id, item): &(String, Item)| line(item).starts_with("nap asking").then(|| id.clone());
+        let calls: Vec<String> = {
+            let client = self.client.borrow();
+            client.items.iter().filter_map(asking).collect()
+        };
+        let decision = if is_allowed {
+            json!({"decision": "allow"})
+        } else {
+            json!({"decision": "refuse", "words": "No."})
+        };
+        for call in calls {
+            let mut command = json!({"type": "decide", "call": call});
+            command
+                .as_object_mut()
+                .unwrap()
+                .extend(decision.as_object().unwrap().clone());
+            self.send(command);
+        }
+    }
+
+    /// The process is killed. The client opens the conversation again in the next one.
+    fn crash(self, turns: impl IntoIterator<Item = Turn>) -> Self {
+        self.client.borrow_mut().cut_off_after = None;
+        self.start_again(turns)
+    }
+
+    /// The process is killed, and the next one works without the client.
+    fn go_on_alone(self, turns: impl IntoIterator<Item = Turn>) -> Self {
+        self.client.borrow_mut().cut_off_after = Some(0);
+        self.start_again(turns)
+    }
+
+    fn start_again(self, turns: impl IntoIterator<Item = Turn>) -> Self {
+        self.machine.crash();
+        self.machine.release_disk();
+        Lab::open(self.machine, self.client, turns)
+    }
+
+    fn pass(&self, milliseconds: u64) {
+        self.machine.pass(milliseconds);
+    }
+
+    fn shown(&self) -> Vec<String> {
+        self.client.borrow().shown()
+    }
+
+    /// What was heard since the last call, without what is always the same.
+    fn heard(&self) -> Vec<Value> {
+        std::mem::take(&mut self.client.borrow_mut().heard)
+    }
+
+    /// Checks that a client that comes now sees the same as the one that was there all the time.
+    fn done(self) {
+        let shown = self.shown();
+        self.machine.crash();
+        let late = Lab::open(self.machine, Rc::default(), []);
+        assert_eq!(late.shown(), shown);
+    }
+}
+
+fn setup(free_tools: &[&str]) -> Value {
+    json!({"model": {"provider": "scripted", "model": "one"}, "freeTools": free_tools})
+}
+
+/// Puts something out, and takes its time.
+struct Nap(Rc<dyn Clock>);
+
+impl Tool for Nap {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "nap".into(),
+            description: "Sleeps.".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
+        async move {
+            let steps: Vec<u64> = call.arguments::<IndexSteps>()?.0;
+            for step in steps {
+                call.put_out(&format!("{step}\n"));
+                self.0.sleep_until(self.0.now() + step).await;
+            }
+            Ok(ToolOutput::text("slept"))
+        }
+        .boxed_local()
+    }
+}
+
+struct IndexSteps(Vec<u64>);
+
+impl<'de> serde::Deserialize<'de> for IndexSteps {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Arguments {
+            steps: Vec<u64>,
+        }
+        Arguments::deserialize(from).map(|arguments| IndexSteps(arguments.steps))
+    }
+}
+
+fn nap(id: &str, steps: &[u64]) -> Turn {
+    Turn::call(id, "nap", json!({"steps": steps}))
+}
+
+#[test]
+fn a_client_sees_a_run_as_it_goes() {
+    let lab = Lab::new([nap("a", &[100, 5000]), Turn::say("Done.")]);
+    let opened = &lab.heard()[0];
+    assert_eq!(
+        (&opened["type"], &opened["protocol"]),
+        (&json!("opened"), &json!(VERSION))
+    );
+    assert_eq!(opened["models"][0]["provider"], "scripted");
+    lab.ask("r1", "go");
+    let call = ["r1 asks go", "nap running 100\n"];
+    assert_eq!(lab.shown(), call);
+    lab.pass(100);
+    lab.pass(1000);
+    assert_eq!(lab.shown()[1], "nap running 100\n5000\n");
+    lab.pass(4000);
+    let end = [
+        "r1 asks go",
+        "nap done slept",
+        "model says Done.",
+        "answered after 1",
+    ];
+    assert_eq!(lab.shown(), end);
+    lab.done();
+}
+
+#[test]
+fn a_program_that_never_stops_talking_costs_a_client_little() {
+    let steps = [[100; 1100].as_slice(), &[200; 900]].concat();
+    let lab = Lab::new([nap("a", &steps), Turn::say("Done.")]);
+    lab.ask("r1", "go");
+    lab.client.borrow_mut().types.clear();
+    for _ in 0..200 {
+        lab.pass(100);
+    }
+    let client = lab.client.borrow();
+    // One each second, and the client takes it twice.
+    assert_eq!(client.types, ["text"; 40]);
+    assert_eq!(
+        client.shown()[1],
+        format!("nap running {}", "100\n".repeat(200))
+    );
+    drop(client);
+    for _ in 0..1200 {
+        lab.pass(100);
+    }
+    let shown = lab.shown()[1].clone();
+    assert_eq!(shown.len(), "nap running ".len() + 4096);
+    assert!(shown.ends_with("200\n"), "{shown}");
+    assert!(lab.client.borrow().types.iter().all(|kind| kind == "text"));
+}
+
+#[test]
+fn an_answer_that_starts_again_takes_the_place_of_the_one_before() {
+    let lab = Lab::new([Turn::think("Hm").and_say("Hel").and_hang()]);
+    lab.ask("r1", "hi");
+    lab.pass(100);
+    assert_eq!(
+        lab.shown(),
+        ["r1 asks hi", "model thinks Hm", "model says Hel"]
+    );
+    lab.heard();
+    let lab = lab.crash([
+        Turn::say("Hello").and_fail(CallError::passing("busy")),
+        Turn::say("Hello."),
+    ]);
+    let retry = |at: u64, error: &str| json!({"type": "status", "working": true, "retry": {"at": at, "error": error}});
+    let interrupted = "The process ended while the model answered.";
+    assert_eq!(lab.heard().last(), Some(&retry(2100, interrupted)));
+    lab.pass(2000);
+    assert_eq!(lab.heard().last(), Some(&retry(6100, "busy")));
+    assert_eq!(lab.shown(), ["r1 asks hi", "model says Hello"]);
+    lab.pass(4000);
+    let end = ["r1 asks hi", "model says Hello.", "answered after 0"];
+    assert_eq!(lab.shown(), end);
+    assert_eq!(
+        lab.heard().last(),
+        Some(&json!({"type": "status", "working": false}))
+    );
+    lab.done();
+}
+
+#[test]
+fn a_client_goes_back_to_what_is_stored_of_an_answer() {
+    let failed = Turn::think("Hm")
+        .and_say("Two")
+        .and_fail(CallError::passing("busy"));
+    let lab = Lab::new([failed, Turn::say("One").and_hang()]);
+    lab.ask("r1", "hi");
+    lab.pass(2000);
+    assert_eq!(lab.shown(), ["r1 asks hi", "model says One"]);
+    let lab = lab.crash([]);
+    assert_eq!(
+        lab.shown(),
+        ["r1 asks hi", "model thinks Hm", "model says Two"]
+    );
+    lab.done();
+
+    let lab = Lab::new([Turn::think("Hm").and_say("Two").and_hang()]);
+    lab.ask("r1", "hi");
+    let lab = lab.go_on_alone([Turn::say("One.")]);
+    lab.pass(2000);
+    let lab = lab.crash([]);
+    assert_eq!(
+        lab.shown(),
+        ["r1 asks hi", "model says One.", "answered after 0"]
+    );
+    lab.done();
+
+    let lab = Lab::new([Turn::say("One").and_hang()]);
+    lab.ask("r1", "hi");
+    let lab = lab.go_on_alone([]);
+    lab.send(json!({"type": "stop"}));
+    let lab = lab.crash([]);
+    assert_eq!(lab.shown(), ["r1 asks hi", "aborted after 0"]);
+}
+
+#[test]
+fn a_client_that_was_away_gets_what_it_missed() {
+    let lab = Lab::new([nap("a", &[5000])]);
+    lab.ask("r1", "go");
+    lab.pass(1000);
+    let lab = lab.crash([Turn::say("I see.")]);
+    let interrupted = &lab.shown()[1];
+    assert!(
+        interrupted.starts_with("nap interrupted 5000\n"),
+        "{interrupted}"
+    );
+    let end = ["model says I see.", "answered after 1"];
+    assert_eq!(lab.shown()[2..], end);
+    lab.done();
+}
+
+#[test]
+fn a_message_counts_once() {
+    let lab = Lab::new([Turn::say("Hel").and_hang()]);
+    lab.ask("r1", "hi");
+    lab.ask("r2", "and then?");
+    let state = |lab: &Lab| {
+        let heard = lab.heard().into_iter();
+        let states = heard.filter_map(|heard| Some(heard["status"].as_str()?.to_owned()));
+        states.collect::<Vec<_>>()
+    };
+    assert_eq!(state(&lab), ["placed", "queued"]);
+    let lab = lab.crash([Turn::say("Hello."), Turn::say("That is all.")]);
+    lab.ask("r1", "hi");
+    lab.ask("r2", "and then?");
+    assert_eq!(state(&lab), ["placed", "queued"]);
+    lab.pass(2000);
+    lab.ask("r1", "hi");
+    lab.ask("r2", "and then?");
+    assert_eq!(state(&lab), ["done", "done"]);
+    let all = [
+        "r1 asks hi",
+        "model says Hello.",
+        "answered after 0",
+        "r2 asks and then?",
+        "model says That is all.",
+        "answered after 0",
+    ];
+    assert_eq!(lab.shown(), all);
+    lab.done();
+}
+
+#[test]
+fn a_stop_ends_the_run_and_gives_back_what_waits() {
+    let lab = Lab::new([Turn::say("Hel").and_hang(), Turn::say("Sure.")]);
+    lab.ask("r1", "hi");
+    lab.ask("r2", "and then?");
+    lab.ask("r3", "and then?");
+    lab.heard();
+    lab.send(json!({"type": "withdraw", "request": "r3"}));
+    lab.send(json!({"type": "stop"}));
+    let gone = |request: &str, reason: &str| {
+        json!({
+            "type": "submission", "request": request, "status": "unanswered", "reason": reason,
+        })
+    };
+    let heard = lab.heard();
+    assert_eq!(heard[0], gone("r3", "withdrawn"));
+    assert_eq!(heard[1], gone("r2", "aborted"));
+    let end = ["r1 asks hi", "model says Hel", "aborted after 0"];
+    assert_eq!(lab.shown(), end);
+    lab.ask("r4", "now this");
+    assert_eq!(
+        lab.shown()[3..],
+        ["r4 asks now this", "model says Sure.", "answered after 0"]
+    );
+    lab.done();
+}
+
+#[test]
+fn a_client_decides_whether_a_call_runs() {
+    let turn = nap("a", &[]).and_call("b", "nap", json!({"steps": []}));
+    let lab = Lab::new([turn]);
+    lab.send(json!({"type": "configure", "setup": setup(&[])}));
+    lab.ask("r1", "go");
+    assert_eq!(lab.shown()[1..], ["nap asking ", "nap asking "]);
+    let lab = lab.crash([Turn::say("I see.")]);
+    let calls: Vec<String> = {
+        let client = lab.client.borrow();
+        client.items[1..].iter().map(|(id, _)| id.clone()).collect()
+    };
+    lab.send(json!({"type": "decide", "call": calls[0], "decision": "allow"}));
+    let words = "Not on a Friday.";
+    let refuse = json!({"type": "decide", "call": calls[1], "decision": "refuse", "words": words});
+    lab.send(refuse.clone());
+    let end = [
+        "nap done slept",
+        "nap refused Not on a Friday.",
+        "model says I see.",
+        "answered after 1",
+    ];
+    assert_eq!(lab.shown()[1..], end);
+    lab.heard();
+    lab.send(refuse);
+    let why = format!("the call {} does not wait for a decision", calls[1]);
+    assert_eq!(lab.heard()[0], json!({"type": "refused", "why": why}));
+    lab.done();
+}
+
+#[test]
+fn a_run_goes_on_after_a_failure() {
+    let failed = Turn::say("Hel").and_fail(CallError::lasting("no credit"));
+    let lab = Lab::new([failed, Turn::say("Both.")]);
+    lab.machine.hold_disk();
+    lab.ask("r1", "hi");
+    lab.ask("r2", "and then?");
+    lab.machine.release_disk();
+    assert_eq!(
+        lab.shown(),
+        ["r1 asks hi", "model says Hel", "modelError after 0"]
+    );
+    lab.send(json!({"type": "continue"}));
+    assert_eq!(
+        lab.shown()[3..],
+        ["r2 asks and then?", "model says Both.", "answered after 0"]
+    );
+    lab.done();
+}
+
+#[test]
+fn a_client_that_names_no_free_tools_decides_on_each_call() {
+    let lab = Lab::new([nap("a", &[]), Turn::say("I see.")]);
+    let setup = json!({"model": {"provider": "scripted", "model": "one"}});
+    lab.send(json!({"type": "configure", "setup": setup}));
+    lab.ask("r1", "go");
+    assert_eq!(lab.shown()[1], "nap asking ");
+    lab.heard();
+    lab.machine.hold_disk();
+    lab.decide(false);
+    lab.decide(true);
+    lab.machine.release_disk();
+    let kinds = lab.heard().into_iter().map(|heard| heard["type"].clone());
+    assert_eq!(kinds.collect::<Vec<_>>(), ["refused", "status"]);
+    assert_eq!(lab.shown()[1], "nap refused No.");
+}
+
+#[test]
+fn a_client_hears_why_a_command_has_no_effect() {
+    let lab = Lab::new([Turn::say("Hello.")]);
+    lab.heard();
+    for command in [
+        json!({"type": "dance"}),
+        json!({"type": "withdraw", "request": "r9"}),
+        json!({"type": "open", "protocol": VERSION, "setup": {}}),
+    ] {
+        lab.send(command);
+        assert_eq!(lab.heard()[0]["type"], "refused");
+    }
+    lab.ask("r1", "hi");
+    assert_eq!(lab.shown()[1], "model says Hello.");
+
+    for command in [
+        json!({"type": "stop"}),
+        json!({"type": "open", "protocol": VERSION + 1, "setup": setup(&["nap"])}),
+    ] {
+        let lab = Lab::start(Machine::new(), Rc::default(), []);
+        lab.send(command);
+        assert_eq!(lab.heard()[0]["type"], "refused");
+    }
+}
+
+#[test]
+fn a_session_that_was_lost_is_not_taken_for_the_old_one() {
+    let lab = Lab::new([Turn::say("Hello.")]);
+    lab.ask("r1", "hi");
+    let after = lab.client.borrow().after.unwrap();
+    let lab = Lab::open(Machine::new(), lab.client, []);
+    let why = format!("the session does not hold position {after}");
+    let refused = json!({"type": "refused", "why": why});
+    assert_eq!(lab.heard().last(), Some(&refused));
+}
+
+/// Whatever happens, a client that comes back after each crash sees what a new client sees.
+#[test]
+fn a_client_never_differs_from_a_new_one() {
+    for seed in 1..=20u64 {
+        let mut random = seed;
+        let mut pick = |choices: u64| {
+            // Numbers by Marsaglia's xorshift.
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random % choices
+        };
+        let script = |pick: &mut dyn FnMut(u64) -> u64| {
+            let turns = (0..12).map(|turn| {
+                let id = format!("call{}", pick(2));
+                match pick(8) {
+                    0 => Turn::think("No.").and_say("One.").and_hang(),
+                    1 => Turn::think("Hm.")
+                        .and_say("Two")
+                        .and_fail(CallError::passing("busy")),
+                    2 => Turn::say(&format!("Three, {turn}.")).and_call(
+                        &id,
+                        "nap",
+                        json!({"steps": [900, 900]}),
+                    ),
+                    3 => nap(&id, &[50, 2500]),
+                    4 => nap(&id, &[]).and_call("other", "nap", json!({"steps": [700]})),
+                    5 => Turn::say("Four").and_fail(CallError::lasting("no")),
+                    _ => Turn::think("So.").and_say(&format!("Five, {turn}.")),
+                }
+            });
+            turns.collect::<Vec<_>>()
+        };
+        let mut lab = Lab::new(script(&mut pick));
+        for step in 0..40 {
+            match pick(20) {
+                0 | 1 => lab.ask(&format!("r{}", pick(step + 1)), "go"),
+                2 => {
+                    let request = format!("r{step}");
+                    let content = json!([{"type": "text", "text": "and"}]);
+                    lab.send(json!({
+                        "type": "submit", "request": request, "content": content, "mode": "steer",
+                    }));
+                }
+                3 => lab.send(json!({"type": "stop"})),
+                4 => lab.send(json!({"type": "configure", "setup": setup(&[])})),
+                5 => lab.send(json!({"type": "configure", "setup": setup(&["nap"])})),
+                6 => lab.decide(pick(2) == 0),
+                7 => {
+                    let after = pick(6) as usize;
+                    lab.client.borrow_mut().cut_off_after.get_or_insert(after);
+                }
+                8 => lab.machine.hold_disk(),
+                9 => lab.machine.release_disk(),
+                10 => lab = lab.crash(script(&mut pick)),
+                11 => lab = lab.go_on_alone(script(&mut pick)),
+                13 => {
+                    for _ in 0..pick(4) {
+                        lab.machine.finish_one_sync();
+                    }
+                }
+                12 => {
+                    // The client has stored more than its position says.
+                    let mut client = lab.client.borrow_mut();
+                    let at = pick(client.positions.len() as u64 + 1) as usize;
+                    client.after = client.positions.get(at).copied();
+                    drop(client);
+                    lab = lab.crash(script(&mut pick));
+                }
+                _ => lab.pass(pick(3000)),
+            }
+        }
+        let is_cut_off = lab.client.borrow().cut_off_after.is_some();
+        if is_cut_off {
+            lab = lab.crash([]);
+        }
+        lab.machine.release_disk();
+        lab.send(json!({"type": "stop"}));
+        lab.done();
+    }
+}

@@ -1,0 +1,165 @@
+use std::pin::pin;
+
+use attnx_agent::{Agent, Conversation, Input, Settings};
+use attnx_kernel::{Delivery, SessionError, SubmissionProgress};
+use futures::future::{Either, select};
+use futures::{Stream, StreamExt};
+
+use crate::view::{View, asking};
+use crate::wire::{Command, Message, Setup, VERSION};
+
+/// Works for one client until its lines end. The tasks that then still run stop, and go on when the
+/// session is opened again.
+pub async fn serve(
+    agent: &Agent,
+    lines: impl Stream<Item = String>,
+    send: impl Fn(Message),
+) -> Result<(), SessionError> {
+    let chat = agent.root();
+    let mut lines = pin!(lines);
+    let Some(line) = lines.next().await else {
+        return Ok(());
+    };
+    let refuse = |why: String| send(Message::Refused { why });
+    let mut view = match open(&chat, &line).await {
+        Ok(view) => view,
+        Err(error) => {
+            if let SessionError::Rejected(why) = &error {
+                refuse(why.clone());
+            }
+            return Err(error);
+        }
+    };
+    send(Message::Opened {
+        protocol: VERSION,
+        models: agent.models(),
+    });
+    let talk = async {
+        loop {
+            let news = match select(lines.next(), pin!(view.next())).await {
+                Either::Left((None, _)) => return Ok(()),
+                Either::Left((Some(line), _)) => match read(&line) {
+                    Ok(command) => obey(&chat, command).await,
+                    Err(error) => Err(error),
+                },
+                Either::Right((news, _)) => news,
+            };
+            match news {
+                Ok(news) => news.into_iter().for_each(&send),
+                Err(SessionError::Rejected(why)) => refuse(why),
+                Err(ended) => return Err(ended),
+            }
+        }
+    };
+    match select(pin!(talk), pin!(agent.runner().serve())).await {
+        Either::Left((done, _)) => done,
+        Either::Right((ended, _)) => Err(ended),
+    }
+}
+
+async fn open(chat: &Conversation, line: &str) -> Result<View, SessionError> {
+    let Command::Open {
+        protocol,
+        after,
+        setup,
+    } = read(line)?
+    else {
+        return rejected("the first message must be open");
+    };
+    if protocol != VERSION {
+        return rejected(format!("attnx speaks protocol {VERSION}, not {protocol}"));
+    }
+    let view = View::open(chat.clone(), after).await?;
+    configure(chat, setup).await?;
+    Ok(view)
+}
+
+fn read(line: &str) -> Result<Command, SessionError> {
+    serde_json::from_str(line).or_else(|error| rejected(format!("this is no command: {error}")))
+}
+
+async fn obey(chat: &Conversation, command: Command) -> Result<Vec<Message>, SessionError> {
+    match command {
+        Command::Open { .. } => rejected("the conversation is open already"),
+        Command::Configure { setup } => {
+            configure(chat, setup).await?;
+            Ok(Vec::new())
+        }
+        Command::Submit {
+            request,
+            content,
+            mode,
+        } => {
+            let request_id = Some(request.clone());
+            let input = Input {
+                content,
+                mode,
+                request_id,
+            };
+            chat.submit(input).await?;
+            progress(chat, request).await
+        }
+        Command::Withdraw { request } => {
+            let Some(submission) = chat.submission(&request).await? else {
+                return rejected(format!("there is no message {request}"));
+            };
+            chat.withdraw(submission.id).await?;
+            progress(chat, request).await
+        }
+        Command::Decide { call, decision } => {
+            let live = chat.watch().next().await?.unwrap_or_default();
+            let Some(task) = asking(&live, &call) else {
+                return rejected(format!("the call {call} does not wait for a decision"));
+            };
+            match chat.decide(task, decision).await? {
+                Delivery::Delivered => Ok(Vec::new()),
+                _ => rejected(format!("the call {call} is decided already")),
+            }
+        }
+        Command::Continue => {
+            chat.go_on().await?;
+            Ok(Vec::new())
+        }
+        Command::Stop => {
+            let mut news = Vec::new();
+            let taken_back = chat.abort().await?.into_iter();
+            for request in taken_back.filter_map(|message| message.request_id) {
+                news.extend(progress(chat, request).await?);
+            }
+            Ok(news)
+        }
+    }
+}
+
+fn rejected<T>(why: impl Into<String>) -> Result<T, SessionError> {
+    Err(SessionError::Rejected(why.into()))
+}
+
+async fn configure(chat: &Conversation, setup: Setup) -> Result<(), SessionError> {
+    chat.configure(|settings: &mut Settings| {
+        let Setup {
+            cwd,
+            model,
+            effort,
+            instructions,
+            free_tools,
+        } = setup;
+        settings.cwd = cwd;
+        settings.model = model;
+        settings.effort = effort;
+        settings.instructions = instructions;
+        settings.free_tools = Some(free_tools);
+    })
+    .await
+}
+
+async fn progress(chat: &Conversation, request: String) -> Result<Vec<Message>, SessionError> {
+    let submission = chat.submission(&request).await?;
+    let progress = submission.map(|submission| submission.progress);
+    Ok(match progress {
+        Some(SubmissionProgress::Input(progress)) => {
+            vec![Message::Submission { request, progress }]
+        }
+        _ => Vec::new(),
+    })
+}
