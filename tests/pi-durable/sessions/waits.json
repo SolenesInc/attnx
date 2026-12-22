@@ -1,0 +1,22 @@
+[
+  {"commit":[{"op":"task","as":"all","in":"root","input":{"start":{"ops":[{"op":"document","kind":"progress","of":"self","set":{"at":"start"}},{"op":"task","as":"one","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}}},{"op":"task","as":"two","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"fails":"no luck"}}}],"memo":{"name":"key","value":{"n":1}},"wait":{"on":["one","two"],"policy":"allSettled","then":"a"}},"a":{"ops":[{"op":"document","kind":"progress","of":"self","set":{"at":"a"}}],"go":"b"},"b":{"done":{"joined":true}}}}]},
+  {"pass":10},
+  {"commit":[{"op":"signal","task":"one","key":"go","value":"yes"}]},
+  {"pass":10},
+  {"crash":true},
+  {"commit":[{"op":"signal","task":"two","key":"go","value":"yes"}]},
+  {"commit":[{"op":"task","as":"any","in":"root","input":{"start":{"ops":[{"op":"task","as":"three","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}}},{"op":"task","as":"four","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}}}],"wait":{"on":["three","four"],"policy":"any","then":"a"}},"a":{"done":"held"}}}]},
+  {"pass":10},
+  {"commit":[{"op":"signal","task":"four","key":"go","value":"yes"}]},
+  {"commit":[{"op":"task","as":"waits for a held one","in":"root","input":{"start":{"wait":{"on":["any"],"policy":"allSettled","then":"a"}},"a":{"done":null}}}]},
+  {"reopen":true},
+  {"pass":10},
+  {"commit":[{"op":"signal","task":"three","key":"go","value":"yes"}]},
+  {"commit":[{"op":"task","as":"fast","in":"root","input":{"start":{"ops":[{"op":"task","as":"five","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"fails":"fast"}}},{"op":"task","as":"six","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}}},{"op":"task","as":"seven","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"},"abort":{"done":"anyway"}}}],"wait":{"on":["five","six","seven"],"policy":"failFast","then":"a"}},"a":{"done":"joined"}}}]},
+  {"commit":[{"op":"signal","task":"five","key":"go","value":"yes"}]},
+  {"commit":[{"op":"task","as":"fails","in":"root","input":{"start":{"ops":[{"op":"task","as":"left","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}}}],"go":"a"},"a":{"fails":"gave up"}}}]},
+  {"commit": [
+    {"op":"task","as":"throws","in":"root","input":{"start":{"throws":"boom"}}},
+    {"op":"task","as":"waits for itself","in":"root","input":{"start":{"wait":{"on":["self"],"policy":"any","then":"a"}}}}
+  ]}
+]

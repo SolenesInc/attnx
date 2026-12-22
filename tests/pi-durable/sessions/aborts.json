@@ -1,0 +1,29 @@
+[
+  {"commit": [
+    {"op":"conversation","as":"side"},
+    {"op":"task","as":"top","in":"root","input":{"start":{"ops":[{"op":"task","as":"middle","owner":"self","input":{"start":{"ops":[{"op":"conversation","as":"inner","owner":"self"},{"op":"task","as":"bottom","in":"inner","input":{"start":{"hangs":true}}}],"go":"a"},"a":{"hangs":true},"abort":{"ops":[{"op":"entry","in":"root","kind":"message","data":"middle aborted"}],"aborted":"cleaned"}}}],"go":"a"},"a":{"hangs":true}}},
+    {"op":"task","as":"back","in":"root","background":true,"input":{"start":{"ops":[{"op":"task","as":"under back","owner":"self","input":{"start":{"hangs":true}}}],"go":"a"},"a":{"hangs":true}}}
+  ]},
+  {"commit":[{"op":"task","as":"aside","in":"side","input":{"start":{"hangs":true}}}]},
+  {"abort":"bottom"},
+  {"commit":[{"op":"task","as":"bottom two","in":"inner","input":{"start":{"hangs":true}}}]},
+  {"crash":true},
+  {"abortConversation":"root"},
+  {"commit": [
+    {"op":"task","as":"for now","in":"root","abandonOnRestart":true,"input":{"start":{"hangs":true},"abort":{"fails":"the process ended"}}},
+    {"op":"task","as":"returns","in":"root","input":{"start":{"hangs":true},"abort":{"ops":[]}}}
+  ]},
+  {"abort":"returns"},
+  {"crash":true},
+  {"abortConversation":"root","background":true},
+  {"commit":[{"op":"task","as":"leaves","in":"root","input":{"start":{"ops":[{"op":"conversation","as":"left","owner":"self"}],"go":"a"},"a":{"done":"ended"}}}]},
+  {"commit":[{"op":"task","as":"late","in":"left","input":{"start":{"hangs":true}}}]},
+  {"abortConversation":"root"},
+  {"commit":[{"op":"task","as":"cut off","in":"root","input":{"start":{"hangs":true}}}]},
+  {"crash":true},
+  {"crash":true},
+  {"crash":true},
+  {"crash":true},
+  {"reopen":true},
+  {"crash":true}
+]

@@ -1,0 +1,28 @@
+{
+ "answers": [
+  "delivered",
+  "delivered",
+  "duplicate",
+  "closed",
+  "closed"
+ ],
+ "conversations": [
+  {"id":1}
+ ],
+ "visible": {"1":[11,12]},
+ "entries": [
+  {"kind":"message","id":11,"conversationId":1},
+  {"kind":"message","id":12,"conversationId":1}
+ ],
+ "tasks": [
+  {"id":7,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"sleep":{"until":100,"signals":["x","y"],"then":"a"}},"a":{"sleep":{"until":150,"signals":["x","other"],"then":"b"}},"b":{"sleep":{"until":200,"signals":["x","z"],"then":"c"}},"c":{"hangs":true}},"background":false,"abortRequested":false,"state":{"status":"running","checkpoint":{"phase":"c"},"wake":{"reason":"expired"}},"startedAt":0,"memos":{"pi.signal.answer/other":{"version":1,"value":"kept","consumed":true},"pi.signal.answer/y":{"version":1,"value":"yes","consumed":true},"pi.signal.answer/x":{"expired":true},"pi.signal.answer/z":{"expired":true}},"restarts":1},
+  {"id":8,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"sleep":{"until":300,"then":"a"}},"a":{"done":"rested"}},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"completed","result":"rested"}},"startedAt":200,"endedAt":300},
+  {"id":9,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"ops":[{"op":"submission","as":"asked","in":"root","requestId":"s1","notify":{"task":"self","key":"answered"},"type":"input","status":"queued"}],"sleep":{"signals":["never"],"then":"a"}}},"background":false,"abortRequested":false,"state":{"status":"sleeping","checkpoint":{"phase":"a"},"signals":[{"signal":"answer","key":"never"}]},"startedAt":200,"memos":{"pi.signal.pi.submission-settled/answered":{"version":1,"value":{"requestId":"s1","type":"input","status":"done","notify":{"taskId":9,"key":"answered"},"conversationId":1,"id":10,"entry":11,"answer":12}}}}
+ ],
+ "submissions": [
+  {"requestId":"s1","type":"input","status":"done","notify":{"taskId":9,"key":"answered"},"conversationId":1,"id":10,"entry":11,"answer":12}
+ ],
+ "documents": [
+
+ ]
+}

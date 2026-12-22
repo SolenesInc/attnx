@@ -1,0 +1,21 @@
+[
+  {"commit":[{"op":"task","as":"asks","in":"root","input":{"start":{"sleep":{"until":100,"signals":["x","y"],"then":"a"}},"a":{"sleep":{"until":150,"signals":["x","other"],"then":"b"}},"b":{"sleep":{"until":200,"signals":["x","z"],"then":"c"}},"c":{"hangs":true}}}]},
+  {"commit":[{"op":"signal","task":"asks","key":"other","value":"kept"}]},
+  {"commit":[{"op":"signal","task":"asks","key":"y","value":"yes"}]},
+  {"commit":[{"op":"signal","task":"asks","key":"y","value":"twice"}]},
+  {"pass":200},
+  {"commit":[{"op":"signal","task":"asks","key":"z","value":"late"}]},
+  {"crash":true},
+  {"commit":[{"op":"task","as":"naps","in":"root","input":{"start":{"sleep":{"until":300,"then":"a"}},"a":{"done":"rested"}}}]},
+  {"commit":[{"op":"task","as":"supervises","in":"root","input":{"start":{"ops":[{"op":"submission","as":"asked","in":"root","requestId":"s1","notify":{"task":"self","key":"answered"},"type":"input","status":"queued"}],"sleep":{"signals":["never"],"then":"a"}}}}]},
+  {"commit": [
+    {"op":"entry","as":"q","in":"root","kind":"message"},
+    {"op":"place","submission":"asked","entry":"q"},
+    {"op":"entry","as":"r","in":"root","kind":"message"},
+    {"op":"settle","submission":"asked","answer":"r"}
+  ]},
+  {"pass":99},
+  {"pass":1},
+  {"commit":[{"op":"signal","task":"naps","key":"x","value":"ended"}]},
+  {"reopen":true}
+]

@@ -1,0 +1,31 @@
+{
+ "answers": [
+
+ ],
+ "conversations": [
+  {"id":1},
+  {"id":7}
+ ],
+ "visible": {"1":[20,22,23],"7":[21]},
+ "entries": [
+  {"kind":"message","data":"?","id":20,"conversationId":1},
+  {"kind":"message","id":22,"conversationId":1},
+  {"kind":"message","data":"!","id":23,"conversationId":1},
+  {"kind":"message","data":"?","id":21,"conversationId":7}
+ ],
+ "tasks": [
+
+ ],
+ "submissions": [
+  {"requestId":"r1","type":"input","status":"done","conversationId":1,"id":13,"entry":20,"answer":23},
+  {"type":"input","status":"unanswered","conversationId":1,"id":14,"reason":"aborted"},
+  {"requestId":"r1","type":"input","status":"unanswered","conversationId":7,"id":15,"entry":21,"reason":"failed","detail":{"code":7}},
+  {"type":"write","status":"done","conversationId":1,"id":16,"entry":22},
+  {"type":"write","status":"unanswered","conversationId":1,"id":17,"reason":"aborted","detail":null},
+  {"type":"continue","status":"done","conversationId":1,"id":18,"answer":23},
+  {"type":"continue","status":"unanswered","conversationId":1,"id":19,"reason":"restart"}
+ ],
+ "documents": [
+
+ ]
+}

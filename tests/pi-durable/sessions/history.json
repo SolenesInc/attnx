@@ -1,0 +1,33 @@
+[
+  {"commit": [
+    {"op":"entry","as":"one","in":"root","kind":"message","data":{"text":"one"},"model":[{"role":"user","content":"one","timestamp":1}]},
+    {"op":"document","kind":"notes","of":"root","set":{"text":"first","list":[1,2,3]}},
+    {"op":"document","kind":"plan","of":"root","set":{"at":"one"}},
+    {"op":"document","kind":"draft","of":"root","set":{"text":"only here"}},
+    {"op":"document","kind":"todo","of":"root","key":"x","set":{"done":false}},
+    {"op":"document","kind":"settings","set":{"theme":"dark"}}
+  ]},
+  {"commit": [
+    {"op":"entry","as":"two","in":"root","kind":"note","data":null},
+    {"op":"document","kind":"plan","of":"root","set":{"at":"two","more":{"deep":[null,1.5,"x"]}}},
+    {"op":"document","kind":"notes","of":"root","set":{"text":"first and more","list":[1,3]}}
+  ]},
+  {"commit": [
+    {"op":"entry","as":"three","in":"root","kind":"reset","head":"self"},
+    {"op":"entry","as":"four","in":"root","kind":"edit","edits":[{"target":"two","action":"omit"},{"target":"one","action":"replace","messages":[{"role":"user","content":"uno","timestamp":1}]}]}
+  ]},
+  {"commit":[{"op":"fork","as":"early","of":"root","at":"one"}]},
+  {"commit":[{"op":"fork","as":"late","of":"root","at":"three"}]},
+  {"commit": [
+    {"op":"entry","as":"early two","in":"early","kind":"message","data":"its own"},
+    {"op":"document","kind":"notes","of":"early","set":{"text":"changed in the fork"}},
+    {"op":"document","kind":"todo","of":"early","key":"y","set":{"done":true}},
+    {"op":"retire","kind":"todo","of":"root","key":"x"}
+  ]},
+  {"commit":[{"op":"fork","as":"fork of a fork","of":"early","at":"early two"}]},
+  {"reopen":true},
+  {"commit": [
+    {"op":"document","kind":"todo","of":"root","key":"x","set":{"again":true}},
+    {"op":"entry","as":"five","in":"late","kind":"message","head":"three","data":5}
+  ]}
+]

@@ -33,7 +33,9 @@ Nothing in attnx needs these yet:
 | A signal that a task holds | A memo named `pi.signal.<name>/<key>` | A memo named `signal.<name>/<key>` |
 | SQLite schema | One set of tables for node:sqlite and other drivers, with the next ID as text | Its own tables, with every ID as an integer |
 
-A session of one cannot be opened by the other.
+A session of one cannot be opened by the other. Apart from these names and the numbers of IDs and
+commits, both store the same records: `crates/attnx-sqlite/tests/pi_durable.rs` compares them for the
+sessions in `tests/pi-durable`.
 
 ## Different behavior
 

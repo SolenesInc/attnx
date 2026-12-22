@@ -1,0 +1,35 @@
+{
+ "answers": [
+
+ ],
+ "conversations": [
+  {"id":1},
+  {"id":7},
+  {"id":17,"owner":{"conversationId":1,"taskId":15}},
+  {"id":30,"owner":{"conversationId":1,"taskId":29}}
+ ],
+ "visible": {"1":[26],"7":[],"17":[],"30":[]},
+ "entries": [
+  {"kind":"message","data":"middle aborted","id":26,"conversationId":1,"byTaskId":15}
+ ],
+ "tasks": [
+  {"id":13,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"ops":[{"op":"task","as":"middle","owner":"self","input":{"start":{"ops":[{"op":"conversation","as":"inner","owner":"self"},{"op":"task","as":"bottom","in":"inner","input":{"start":{"hangs":true}}}],"go":"a"},"a":{"hangs":true},"abort":{"ops":[{"op":"entry","in":"root","kind":"message","data":"middle aborted"}],"aborted":"cleaned"}}}],"go":"a"},"a":{"hangs":true}},"background":false,"abortRequested":true,"state":{"status":"terminal","outcome":{"status":"aborted","reason":"asked to"}},"startedAt":0,"endedAt":0},
+  {"id":14,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"ops":[{"op":"task","as":"under back","owner":"self","input":{"start":{"hangs":true}}}],"go":"a"},"a":{"hangs":true}},"background":true,"abortRequested":true,"state":{"status":"terminal","outcome":{"status":"aborted","reason":"asked to"}},"startedAt":0,"endedAt":0},
+  {"id":15,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"ops":[{"op":"conversation","as":"inner","owner":"self"},{"op":"task","as":"bottom","in":"inner","input":{"start":{"hangs":true}}}],"go":"a"},"a":{"hangs":true},"abort":{"ops":[{"op":"entry","in":"root","kind":"message","data":"middle aborted"}],"aborted":"cleaned"}},"owner":13,"background":false,"abortRequested":true,"state":{"status":"terminal","outcome":{"status":"aborted","reason":"cleaned"}},"startedAt":0,"endedAt":0},
+  {"id":16,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"hangs":true}},"owner":14,"background":false,"abortRequested":true,"state":{"status":"terminal","outcome":{"status":"aborted","reason":"asked to"}},"startedAt":0,"endedAt":0},
+  {"id":23,"conversationId":17,"kind":"scripted","version":1,"input":{"start":{"hangs":true}},"background":false,"abortRequested":true,"state":{"status":"terminal","outcome":{"status":"aborted","reason":"asked to"}},"startedAt":0,"endedAt":0},
+  {"id":24,"conversationId":7,"kind":"scripted","version":1,"input":{"start":{"hangs":true}},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"faulted","error":{"message":"Task 24 (scripted) was cut off 5 times without progress","detail":{"reason":"restart_limit"}}}},"startedAt":0,"endedAt":0},
+  {"id":25,"conversationId":17,"kind":"scripted","version":1,"input":{"start":{"hangs":true}},"background":false,"abortRequested":true,"state":{"status":"terminal","outcome":{"status":"aborted","reason":"asked to"}},"startedAt":0,"endedAt":0},
+  {"id":27,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"hangs":true},"abort":{"fails":"the process ended"}},"background":false,"abortRequested":true,"abandonOnRestart":true,"state":{"status":"terminal","outcome":{"status":"failed","error":{"message":"the process ended"}}},"startedAt":0,"abortReason":"restart","endedAt":0},
+  {"id":28,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"hangs":true},"abort":{"ops":[]}},"background":false,"abortRequested":true,"state":{"status":"terminal","outcome":{"status":"faulted","error":{"message":"Abort handler of task 28 returned without a terminal outcome"}}},"startedAt":0,"endedAt":0},
+  {"id":29,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"ops":[{"op":"conversation","as":"left","owner":"self"}],"go":"a"},"a":{"done":"ended"}},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"completed","result":"ended"}},"startedAt":0,"endedAt":0},
+  {"id":36,"conversationId":30,"kind":"scripted","version":1,"input":{"start":{"hangs":true}},"background":false,"abortRequested":true,"state":{"status":"terminal","outcome":{"status":"aborted","reason":"asked to"}},"startedAt":0,"endedAt":0},
+  {"id":37,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"hangs":true}},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"faulted","error":{"message":"Task 37 (scripted) was cut off 5 times without progress","detail":{"reason":"restart_limit"}}}},"startedAt":0,"endedAt":0}
+ ],
+ "submissions": [
+
+ ],
+ "documents": [
+
+ ]
+}

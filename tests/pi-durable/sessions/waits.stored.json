@@ -1,0 +1,41 @@
+{
+ "answers": [
+  "delivered",
+  "delivered",
+  "delivered",
+  "delivered",
+  "delivered"
+ ],
+ "conversations": [
+  {"id":1}
+ ],
+ "visible": {"1":[11,15,17]},
+ "entries": [
+  {"kind":"message","data":"gated","id":11,"conversationId":1,"byTaskId":9},
+  {"kind":"message","data":"gated","id":15,"conversationId":1,"byTaskId":14},
+  {"kind":"message","data":"gated","id":17,"conversationId":1,"byTaskId":13}
+ ],
+ "tasks": [
+  {"id":7,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"ops":[{"op":"document","kind":"progress","of":"self","set":{"at":"start"}},{"op":"task","as":"one","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}}},{"op":"task","as":"two","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"fails":"no luck"}}}],"memo":{"name":"key","value":{"n":1}},"wait":{"on":["one","two"],"policy":"allSettled","then":"a"}},"a":{"ops":[{"op":"document","kind":"progress","of":"self","set":{"at":"a"}}],"go":"b"},"b":{"done":{"joined":true}}},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"completed","result":{"joined":true}}},"startedAt":0,"endedAt":20},
+  {"id":9,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}},"owner":7,"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"completed","result":"ok"}},"startedAt":0,"endedAt":10},
+  {"id":10,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"fails":"no luck"}},"owner":7,"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"failed","error":{"message":"no luck"}}},"startedAt":0,"endedAt":20},
+  {"id":12,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"ops":[{"op":"task","as":"three","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}}},{"op":"task","as":"four","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}}}],"wait":{"on":["three","four"],"policy":"any","then":"a"}},"a":{"done":"held"}},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"completed","result":"held"}},"startedAt":20,"endedAt":40},
+  {"id":13,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}},"owner":12,"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"completed","result":"ok"}},"startedAt":20,"endedAt":40},
+  {"id":14,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}},"owner":12,"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"completed","result":"ok"}},"startedAt":20,"endedAt":30},
+  {"id":16,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"wait":{"on":["any"],"policy":"allSettled","then":"a"}},"a":{"done":null}},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"completed","result":null}},"startedAt":30,"endedAt":40},
+  {"id":18,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"ops":[{"op":"task","as":"five","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"fails":"fast"}}},{"op":"task","as":"six","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}}},{"op":"task","as":"seven","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"},"abort":{"done":"anyway"}}}],"wait":{"on":["five","six","seven"],"policy":"failFast","then":"a"}},"a":{"done":"joined"}},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"completed","result":"joined"}},"startedAt":40,"endedAt":40},
+  {"id":19,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"fails":"fast"}},"owner":18,"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"failed","error":{"message":"fast"}}},"startedAt":40,"endedAt":40},
+  {"id":20,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}},"owner":18,"background":false,"abortRequested":true,"state":{"status":"terminal","outcome":{"status":"aborted","reason":"asked to"}},"startedAt":40,"endedAt":40},
+  {"id":21,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"},"abort":{"done":"anyway"}},"owner":18,"background":false,"abortRequested":true,"state":{"status":"terminal","outcome":{"status":"completed","result":"anyway"}},"startedAt":40,"endedAt":40},
+  {"id":22,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"ops":[{"op":"task","as":"left","owner":"self","input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}}}],"go":"a"},"a":{"fails":"gave up"}},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"failed","error":{"message":"gave up"}}},"startedAt":40,"endedAt":40},
+  {"id":23,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"sleep":{"signals":["go"],"then":"a"}},"a":{"ops":[{"op":"entry","in":"root","kind":"message","data":"gated"}],"done":"ok"}},"owner":22,"background":false,"abortRequested":true,"state":{"status":"terminal","outcome":{"status":"aborted","reason":"asked to"}},"startedAt":40,"endedAt":40},
+  {"id":24,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"throws":"boom"}},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"faulted","error":{"message":"boom"}}},"startedAt":40,"endedAt":40},
+  {"id":25,"conversationId":1,"kind":"scripted","version":1,"input":{"start":{"wait":{"on":["self"],"policy":"any","then":"a"}}},"background":false,"abortRequested":false,"state":{"status":"terminal","outcome":{"status":"faulted","error":{"message":"Task 25 cannot wait on 25: 25 -> 25 is a wait cycle"}}},"startedAt":40,"endedAt":40}
+ ],
+ "submissions": [
+
+ ],
+ "documents": [
+
+ ]
+}

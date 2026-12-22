@@ -1,0 +1,30 @@
+[
+  {"commit": [
+    {"op":"conversation","as":"other"},
+    {"op":"submission","as":"answered","in":"root","requestId":"r1","type":"input","status":"queued"},
+    {"op":"submission","as":"withdrawn","in":"root","type":"input","status":"queued"},
+    {"op":"submission","as":"dropped","in":"other","requestId":"r1","type":"input","status":"queued"},
+    {"op":"submission","as":"write","in":"root","type":"write","status":"queued"},
+    {"op":"submission","as":"lost write","in":"root","type":"write","status":"queued"},
+    {"op":"submission","as":"go on","in":"root","type":"continue","status":"placed"},
+    {"op":"submission","as":"gave up","in":"root","type":"continue","status":"placed"}
+  ]},
+  {"commit": [
+    {"op":"entry","as":"question","in":"root","kind":"message","data":"?"},
+    {"op":"place","submission":"answered","entry":"question"},
+    {"op":"entry","as":"other question","in":"other","kind":"message","data":"?"},
+    {"op":"place","submission":"dropped","entry":"other question"},
+    {"op":"entry","as":"written","in":"root","kind":"message"},
+    {"op":"place","submission":"write","entry":"written"}
+  ]},
+  {"commit": [
+    {"op":"entry","as":"answer","in":"root","kind":"message","data":"!"},
+    {"op":"settle","submission":"answered","answer":"answer"},
+    {"op":"settle","submission":"go on","answer":"answer"},
+    {"op":"settle","submission":"withdrawn","reason":"aborted"},
+    {"op":"settle","submission":"dropped","reason":"failed","detail":{"code":7}},
+    {"op":"settle","submission":"lost write","reason":"aborted","detail":null},
+    {"op":"settle","submission":"gave up","reason":"restart"}
+  ]},
+  {"commit":[{"op":"settle","submission":"answered","reason":"too late"}]}
+]
