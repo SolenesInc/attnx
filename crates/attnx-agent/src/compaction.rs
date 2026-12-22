@@ -162,7 +162,7 @@ impl Task for Compaction {
                     .await
             }
             (Err(error), None) => {
-                let end = RunEnd::ModelError;
+                let end = generation::end(remedy);
                 self.fail(run, end, error.message, Some(message)).await
             }
         }
@@ -296,7 +296,11 @@ impl Compaction {
             let entry = NewEntry::default();
             ended = finish(tx, run.record(), reason, entry, failed, outcome).await?;
             Ok::<_, SessionError>(Step::Failed {
-                error: TaskError::new(why),
+                error: TaskError {
+                    message: why,
+                    // A run that waits for the summary ends as this one does.
+                    detail: Some(json!(end)),
+                },
                 result: None,
             })
         })

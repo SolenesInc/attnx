@@ -2,12 +2,14 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::io::Read;
 use std::rc::Rc;
 
 use attnx_models::*;
 use futures::executor::block_on;
 use futures::future::{LocalBoxFuture, ready};
 use futures::{FutureExt, StreamExt, stream};
+use ruzstd::decoding::StreamingDecoder;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -62,7 +64,7 @@ impl Recording {
 }
 
 impl Http for Recording {
-    fn post(&self, request: HttpRequest) -> LocalBoxFuture<'_, Result<HttpResponse, String>> {
+    fn send(&self, request: HttpRequest) -> LocalBoxFuture<'_, Result<HttpResponse, String>> {
         assert_eq!(request.url, self.url);
         for (name, value) in self.headers {
             assert!(
@@ -73,7 +75,15 @@ impl Http for Recording {
         let Some(Line::ExpectOutbound { frame }) = self.lines.borrow_mut().pop_front() else {
             panic!("the recording has no request here");
         };
-        let sent: Value = serde_json::from_slice(&request.body).unwrap();
+        let mut body = request.body.expect("a request with a body");
+        let zstd = ("content-encoding", "zstd".into());
+        if request.headers.contains(&zstd) {
+            let mut decoder = StreamingDecoder::new(&body[..]).unwrap();
+            let mut decoded = Vec::new();
+            decoder.read_to_end(&mut decoded).unwrap();
+            body = decoded;
+        }
+        let sent: Value = serde_json::from_slice(&body).unwrap();
         assert!(holds(&sent, &frame), "sent {sent:#}\nrecorded {frame:#}");
         let replies = self.replies();
         let refusal = replies.first().and_then(|reply| reply.get("http"));

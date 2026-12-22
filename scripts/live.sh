@@ -1,24 +1,27 @@
 #!/usr/bin/env bash
 # Runs attnx on a real model: a small coding task, a kill while the model answers, a kill while a
-# command runs, and a large image. It costs money, so it runs only when a person starts it.
+# command runs, and a large image. It costs money or a part of a ChatGPT plan, so it runs only when a
+# person starts it.
 #
 #   scripts/live.sh [provider/model]
 #
-# It needs ImageMagick for the image, and asks for the provider's key when it is not set, such as
-# OPENAI_API_KEY or ANTHROPIC_API_KEY.
+# It needs ImageMagick for the image. OpenAI's models answer on the plan of `attnx sign-in`. Otherwise
+# it asks for the provider's key when that is not set, such as OPENAI_API_KEY or ANTHROPIC_API_KEY.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 model=${1:-openai/gpt-6-luna}
 provider=${model%%/*}
 key=${provider^^}_API_KEY
-if [ -z "${!key:-}" ]; then
-    read -rsp "$key: " "${key?}"
-    echo
-fi
-export "${key?}"
 cargo build --release --locked -p attnx
 attnx=$PWD/target/release/attnx
+if [ "$provider" = openai ] && [ "$("$attnx" account)" != '{"chatgpt":null}' ]; then
+    echo "On the ChatGPT plan"
+elif [ -z "${!key:-}" ]; then
+    read -rsp "$key: " "${key?}"
+    echo
+    export "${key?}"
+fi
 place=$(mktemp -d)
 cd "$place"
 

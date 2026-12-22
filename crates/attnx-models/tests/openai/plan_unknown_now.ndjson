@@ -1,0 +1,3 @@
+{"type":"transcript_start","provider":"openai","scenario":"OpenAI cannot tell for now whether the plan has something left","metadata":{}}
+{"type":"expect_outbound","frame":{"model":"<any>"}}
+{"type":"emit_inbound","frame":{"http":{"status":503,"body":{"error":{"code":"subscription_sharing_usage_unavailable","message":"Try again later."}}}}}

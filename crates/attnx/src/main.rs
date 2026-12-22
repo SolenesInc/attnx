@@ -2,12 +2,14 @@ use std::error::Error;
 use std::process::ExitCode;
 
 use clap::{Args, Parser};
+use host::account;
 use tokio::runtime::Builder;
 
 mod host;
 mod printer;
 mod run;
 mod serve;
+mod sign_in;
 
 /// A coding agent whose work outlives its process.
 #[derive(Parser)]
@@ -17,6 +19,12 @@ enum Command {
     Serve(Serve),
     /// List the models to choose from, as JSON.
     Models,
+    /// Sign in with ChatGPT, and have OpenAI's models answer on your ChatGPT plan.
+    SignIn,
+    /// Sign out of ChatGPT.
+    SignOut,
+    /// Say who is signed in, as JSON.
+    Account,
 }
 
 /// Give the agent a task, and see its answer as it comes.
@@ -53,10 +61,13 @@ fn main() -> ExitCode {
             serve::serve(&session).await?;
             Ok(ExitCode::SUCCESS)
         }),
-        Command::Models => host::models().map(|models| {
-            println!("{}", serde_json::json!(models));
-            ExitCode::SUCCESS
+        Command::Models => block_on(async {
+            println!("{}", serde_json::json!(host::models().await?));
+            Ok(ExitCode::SUCCESS)
         }),
+        Command::SignIn => account().and_then(|account| block_on(sign_in::sign_in(account))),
+        Command::SignOut => account().and_then(|account| block_on(sign_in::sign_out(account))),
+        Command::Account => account().and_then(|account| sign_in::show_account(&account)),
     };
     match done {
         Ok(code) => code,
@@ -72,5 +83,8 @@ fn block_on<T>(work: impl Future<Output = Result<T, Box<dyn Error>>>) -> Result<
     let done = runtime.block_on(work);
     // A disk that does not answer must not keep the program.
     runtime.shutdown_background();
+    if let Ok(account) = account() {
+        account.settle();
+    }
     done
 }

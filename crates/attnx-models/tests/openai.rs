@@ -3,7 +3,11 @@
 
 mod played;
 
+use std::rc::Rc;
+
 use attnx_models::*;
+use futures::FutureExt;
+use futures::future::{LocalBoxFuture, ready};
 use played::{Chat, Recording};
 use serde_json::{Value, json};
 
@@ -157,5 +161,59 @@ fn only_an_error_that_can_pass_is_tried_again() {
         ),
     ] {
         assert_eq!(error_of(recording, model), CallError::new(message, remedy));
+    }
+}
+
+struct SignedIn;
+
+impl Plan for SignedIn {
+    fn token<'a>(&'a self, _: Option<&'a str>) -> LocalBoxFuture<'a, Result<String, CallError>> {
+        ready(Ok("token".into())).boxed_local()
+    }
+
+    fn models(&self) -> Vec<Model> {
+        Vec::new()
+    }
+}
+
+fn chat_on_plan(recording: &str, headers: &'static [(&'static str, &'static str)]) -> Chat {
+    let http = Recording::open(&format!("openai/{recording}"), URL, headers);
+    Chat::with(OpenAi::on_plan(http, Rc::new(SignedIn)), "gpt-6-luna")
+}
+
+#[test]
+fn a_plan_gets_the_tools_in_the_input_and_no_options_for_the_cache() {
+    let headers = &[
+        ("authorization", "Bearer token"),
+        ("content-encoding", "zstd"),
+    ];
+    let mut chat = chat_on_plan("on_plan", headers);
+    chat.set_up(&[("task", "Write code.")], &["look"]);
+    chat.say("hello");
+    assert_eq!(chat.answer().text(), "Hi.");
+    chat.cache_key = None;
+    chat.say("sum this up");
+    assert_eq!(chat.answer().text(), "Hi.");
+}
+
+#[test]
+fn an_error_of_a_plan_says_what_helps() {
+    for (recording, message, remedy) in [
+        (
+            "plan_used_up",
+            "OpenAI: Usage limit reached. (subscription_sharing_usage_limit_exceeded). See what is \
+             left, and set limits, at https://chatgpt.com/settings/usage",
+            Remedy::None,
+        ),
+        (
+            "plan_unknown_now",
+            "OpenAI: Try again later. (subscription_sharing_usage_unavailable)",
+            Remedy::Wait(1500),
+        ),
+        ("plan_refused", "OpenAI: No access.", Remedy::SignIn),
+    ] {
+        let mut chat = chat_on_plan(recording, &[]);
+        chat.say("hello");
+        assert_eq!(chat.call().1.unwrap_err(), CallError::new(message, remedy));
     }
 }

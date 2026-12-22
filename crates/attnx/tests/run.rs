@@ -43,6 +43,7 @@ impl Place {
             .args(prompt)
             .current_dir(self.0.path())
             .env("HOME", self.path("home"))
+            .env_remove("XDG_CONFIG_HOME")
             .env("OPENAI_API_KEY", "secret key")
             .env("OPENAI_BASE_URL", &service.url)
             .env_remove("ANTHROPIC_API_KEY")
@@ -197,10 +198,9 @@ fn claude_works_with_a_key_of_its_own() {
     attnx.env_remove("OPENAI_API_KEY");
     let output = attnx.output().unwrap();
     let shown = text(&output.stderr);
-    assert!(
-        shown.contains("OPENAI_API_KEY or ANTHROPIC_API_KEY"),
-        "{shown}"
-    );
+    for help in ["attnx sign-in", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
+        assert!(shown.contains(help), "{shown}");
+    }
 
     attnx.env("ANTHROPIC_API_KEY", "secret key");
     attnx.env("ANTHROPIC_BASE_URL", service.url.trim_end_matches("/v1"));
@@ -216,7 +216,7 @@ fn claude_works_with_a_key_of_its_own() {
     let output = attnx.args(["--model", "openai/gpt-6-luna"]).output();
     let output = output.unwrap();
     let shown = text(&output.stderr);
-    let why = "No answer: gpt-6-luna needs an API key in OPENAI_API_KEY.";
+    let why = "No answer: gpt-6-luna cannot answer yet. For OpenAI's models, sign in";
     assert!(shown.contains(why), "{shown}");
     assert_eq!(output.status.code(), Some(1));
 }

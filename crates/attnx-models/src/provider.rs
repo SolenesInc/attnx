@@ -85,12 +85,19 @@ pub enum Remedy {
     Wait(u64),
     /// To send less. The conversation is longer than the model can read.
     Shorten,
+    /// To sign in, or to give another key. The provider does not know who asks.
+    SignIn,
 }
 
 impl CallError {
     /// The same call would fail again.
     pub fn lasting(message: impl Into<String>) -> Self {
         CallError::new(message, Remedy::None)
+    }
+
+    /// Someone has to sign in first.
+    pub fn signed_out(message: impl Into<String>) -> Self {
+        CallError::new(message, Remedy::SignIn)
     }
 
     /// The same call can succeed later.
@@ -110,13 +117,14 @@ pub type Answer = Growing<AssistantMessage>;
 /// Sends requests for the providers.
 pub trait Http {
     /// Returns once the status and the headers are there. An error says why there are none.
-    fn post(&self, request: HttpRequest) -> LocalBoxFuture<'_, Result<HttpResponse, String>>;
+    fn send(&self, request: HttpRequest) -> LocalBoxFuture<'_, Result<HttpResponse, String>>;
 }
 
 pub struct HttpRequest {
     pub url: String,
     pub headers: Vec<(&'static str, String)>,
-    pub body: Vec<u8>,
+    /// Goes with POST. A request without one is a GET.
+    pub body: Option<Vec<u8>>,
 }
 
 pub struct HttpResponse {

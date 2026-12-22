@@ -31,6 +31,7 @@ impl Client {
             .arg(folder.path().join("session.db"))
             .env("HOME", folder.path().join("home"))
             .env("TMPDIR", folder.path())
+            .env_remove("XDG_CONFIG_HOME")
             .env("OPENAI_API_KEY", "secret key")
             .env("OPENAI_BASE_URL", &service.url)
             .env_remove("ANTHROPIC_API_KEY")

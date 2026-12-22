@@ -216,7 +216,7 @@ fn only_an_error_that_can_pass_is_tried_again() {
         (
             "wrong_key",
             "invalid x-api-key (authentication_error)",
-            Remedy::None,
+            Remedy::SignIn,
         ),
         (
             "refusal",

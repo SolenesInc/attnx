@@ -10,7 +10,7 @@ mod setup;
 pub use anthropic::Anthropic;
 pub use growing::Growing;
 pub use message::*;
-pub use openai::OpenAi;
+pub use openai::{OpenAi, Plan, chatgpt};
 pub use provider::{
     Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Remedy, Request,
 };

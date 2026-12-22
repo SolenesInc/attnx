@@ -1,0 +1,3 @@
+{"type":"transcript_start","provider":"openai","scenario":"the plan has nothing left for this program","metadata":{}}
+{"type":"expect_outbound","frame":{"model":"<any>"}}
+{"type":"emit_inbound","frame":{"http":{"status":429,"body":{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"Usage limit reached."}}}}}

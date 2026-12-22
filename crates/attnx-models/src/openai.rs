@@ -1,5 +1,6 @@
 //! OpenAI's Responses API.
 
+pub mod chatgpt;
 mod input;
 mod stream;
 
@@ -7,6 +8,7 @@ use std::rc::Rc;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -16,9 +18,15 @@ use crate::provider::{
 };
 use crate::setup::Setup;
 
+/// The status for a request with a key or a token that OpenAI does not know.
+const UNKNOWN: u16 = 401;
 const TOO_LONG: &str = "context_length_exceeded";
+/// The code for a plan that has nothing left for now, or for this program.
+const PLAN_USED_UP: &str = "subscription_sharing_usage_limit_exceeded";
 /// Codes of errors that the same request would meet again.
-const LASTING: [&str; 5] = [
+const LASTING: [&str; 7] = [
+    PLAN_USED_UP,
+    "subscription_sharing_workplace_individual_usage_limit_exceeded",
     "insufficient_quota",
     "usage_limit_reached",
     "usage_not_included",
@@ -42,10 +50,29 @@ const CONTEXT_WINDOW: u64 = 1_050_000;
 /// same for each of them, on the same pages.
 const COMPACT_AT: u64 = 272_000;
 
+/// The ChatGPT plan of a person who has signed in with `chatgpt::ChatGpt`.
+pub trait Plan {
+    /// An access token that is good for the next request. It is another one than `refused`, which
+    /// OpenAI did not take.
+    fn token<'a>(
+        &'a self,
+        refused: Option<&'a str>,
+    ) -> LocalBoxFuture<'a, Result<String, CallError>>;
+
+    /// The models that the account can use. When it is empty, attnx offers those it knows.
+    fn models(&self) -> Vec<Model>;
+}
+
+#[derive(Clone)]
+enum Payer {
+    Key(String),
+    Plan(Rc<dyn Plan>),
+}
+
 #[derive(Clone)]
 pub struct OpenAi {
     http: Rc<dyn Http>,
-    key: String,
+    payer: Payer,
     base: String,
 }
 
@@ -53,9 +80,18 @@ impl OpenAi {
     pub const NAME: &'static str = "openai";
 
     pub fn new(http: Rc<dyn Http>, key: impl Into<String>) -> Self {
+        OpenAi::paid_by(Payer::Key(key.into()), http)
+    }
+
+    /// Has the models answer on a person's ChatGPT plan.
+    pub fn on_plan(http: Rc<dyn Http>, plan: Rc<dyn Plan>) -> Self {
+        OpenAi::paid_by(Payer::Plan(plan), http)
+    }
+
+    fn paid_by(payer: Payer, http: Rc<dyn Http>) -> Self {
         OpenAi {
             http,
-            key: key.into(),
+            payer,
             base: "https://api.openai.com/v1".into(),
         }
     }
@@ -68,17 +104,49 @@ impl OpenAi {
         }
     }
 
-    async fn call(&self, request: Request, answer: &Answer) -> Result<(), CallError> {
-        let sent = self.http.post(HttpRequest {
+    async fn send(
+        &self,
+        secret: &str,
+        mut headers: Vec<(&'static str, String)>,
+        body: Vec<u8>,
+    ) -> Result<HttpResponse, CallError> {
+        headers.extend([
+            ("authorization", format!("Bearer {secret}")),
+            ("content-type", "application/json".into()),
+            ("accept", "text/event-stream".into()),
+        ]);
+        let sent = self.http.send(HttpRequest {
             url: format!("{}/responses", self.base.trim_end_matches('/')),
-            headers: vec![
-                ("authorization", format!("Bearer {}", self.key)),
-                ("content-type", "application/json".into()),
-                ("accept", "text/event-stream".into()),
-            ],
-            body: body(&request).to_string().into_bytes(),
+            headers,
+            body: Some(body),
         });
-        let response = sent.await.map_err(CallError::passing)?;
+        sent.await.map_err(CallError::passing)
+    }
+
+    async fn call(&self, request: Request, answer: &Answer) -> Result<(), CallError> {
+        let response = match &self.payer {
+            Payer::Key(key) => {
+                let body = body(&request).to_string().into_bytes();
+                self.send(key, Vec::new(), body).await?
+            }
+            Payer::Plan(plan) => {
+                // A plan takes no more than 1 MiB as it is, and compressed it takes more
+                // (`chatgpt.ts` in opencode).
+                let mut headers = vec![("content-encoding", "zstd".into())];
+                // The plan's cache goes by it (`responses_session_id` in Codex's `client.rs`).
+                headers.extend(request.cache_key.clone().map(|key| ("session-id", key)));
+                let body = body_on_plan(&request).to_string();
+                let body = compress_to_vec(body.as_bytes(), CompressionLevel::Fastest);
+                let token = plan.token(None).await?;
+                let response = self.send(&token, headers.clone(), body.clone()).await?;
+                if response.status == UNKNOWN {
+                    let another = plan.token(Some(&token)).await?;
+                    self.send(&another, headers, body).await?
+                } else {
+                    response
+                }
+            }
+        };
         if response.status != 200 {
             return Err(refused(response).await);
         }
@@ -102,6 +170,12 @@ impl Provider for OpenAi {
     }
 
     fn models(&self) -> Vec<Model> {
+        if let Payer::Plan(plan) = &self.payer {
+            let models = plan.models();
+            if !models.is_empty() {
+                return models;
+            }
+        }
         let models = MODELS.iter().map(|(id, name, efforts)| Model {
             id: (*id).into(),
             name: (*name).into(),
@@ -119,6 +193,21 @@ impl Provider for OpenAi {
     ) -> LocalBoxFuture<'a, Result<(), CallError>> {
         self.call(request, answer).boxed_local()
     }
+}
+
+/// A plan takes tools only as part of the input, and knows no options for its cache.
+/// https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
+fn body_on_plan(request: &Request) -> Value {
+    let mut body = body(request);
+    let fields = body.as_object_mut().expect("the body is an object");
+    fields.shift_remove("prompt_cache_options");
+    let tools = fields.shift_remove("tools").unwrap_or_default();
+    if tools.as_array().is_some_and(|tools| !tools.is_empty()) {
+        let tools = json!({"type": "additional_tools", "role": "developer", "tools": tools});
+        let input = body["input"].as_array_mut().expect("the input is a list");
+        input.insert(0, tools);
+    }
+    body
 }
 
 fn body(request: &Request) -> Value {
@@ -234,6 +323,10 @@ impl Reported {
     fn describe(&self, otherwise: &str) -> String {
         let message = self.message.as_deref().unwrap_or(otherwise);
         match self.code.as_ref().or(self.kind.as_ref()) {
+            Some(code) if code == PLAN_USED_UP => format!(
+                "OpenAI: {message} ({code}). See what is left, and set limits, at \
+                 https://chatgpt.com/settings/usage"
+            ),
             Some(code) => format!("OpenAI: {message} ({code})"),
             None => format!("OpenAI: {message}"),
         }
@@ -247,16 +340,22 @@ impl Reported {
 }
 
 async fn refused(mut response: HttpResponse) -> CallError {
-    #[derive(Deserialize)]
+    #[derive(Default, Deserialize)]
     struct Body {
-        error: Reported,
+        error: Option<Reported>,
+        /// All that a plan says when it does not take a request.
+        detail: Option<String>,
     }
     let body = response.whole_body().await;
     let status = response.status;
-    let reported =
-        serde_json::from_slice(&body).map_or_else(|_| Reported::default(), |body: Body| body.error);
+    let Body { error, detail } = serde_json::from_slice(&body).unwrap_or_default();
+    let reported = error.unwrap_or(Reported {
+        message: detail,
+        ..Reported::default()
+    });
     let otherwise = match status {
         408 | 409 | 429 | 500.. => Remedy::Wait(response.retry_after()),
+        UNKNOWN => Remedy::SignIn,
         _ => Remedy::None,
     };
     let message = reported.describe(&format!("the request was refused with status {status}"));

@@ -10,14 +10,17 @@ attnx is experimental. The formats it stores can still change without a migratio
 
 ## Try it
 
-`attnx run` gives an agent a task in the folder that you are in. It uses the models of OpenAI with the
-key in `OPENAI_API_KEY`, and those of Anthropic with the key in `ANTHROPIC_API_KEY`. One of the two is
-enough.
+`attnx run` gives an agent a task in the folder that you are in. Sign in with ChatGPT first, and OpenAI's
+models answer on your ChatGPT plan:
 
 ```sh
 cargo install --git https://github.com/SolenesInc/attnx attnx
+attnx sign-in
 attnx run "Find out why the tests fail, and fix it."
 ```
+
+[Below](#sign-in-with-chatgpt) is more about that. Without a plan, OpenAI's models need an API key in
+`OPENAI_API_KEY`. Claude needs one in `ANTHROPIC_API_KEY`.
 
 The answer goes to the standard output while the model writes it. Everything else goes to the error
 output, starting with the file that keeps the session. Give that file to go on with the session, also
@@ -29,13 +32,28 @@ attnx run --session FILE "Now add a test."     # sends another message
 ```
 
 `attnx models` lists the models. A new session starts with the one that you name, as in
-`--model anthropic/claude-opus-5-6`, or else with the first one of a provider that you have a key for.
+`--model anthropic/claude-opus-5-6`, or else with the first one that can answer.
 
 Only one process at a time can work on a session.
 
 The agent works as you, without asking: it can change any file that you can change, and run any
-command. The keys are not in the environment of a command, but a command that looks for them can still
-find them.
+command. The keys are not in the environment of a command, but a command that looks for them, or for the
+sign-in, can still find them.
+
+## Sign in with ChatGPT
+
+`attnx sign-in` opens your browser, where you let attnx use your ChatGPT plan. When the browser is on
+another machine, it ends on a page that does not load. Paste the address of that page into the terminal.
+`attnx models` then lists the models of your account.
+
+- While you are signed in, OpenAI's models answer only on the plan. attnx does not use `OPENAI_API_KEY`,
+  also when the plan has nothing left or the sign-in has ended.
+- [ChatGPT's settings](https://chatgpt.com/settings/usage) show what is left. There you can also limit
+  how much of the plan attnx takes.
+- The sign-in is in `~/.config/attnx/chatgpt.json`, which only you can read. Every attnx of yours on the
+  machine shares it, and renews it. Do not copy it: a copy stops working when either one is renewed.
+- `attnx sign-out` removes it, and ends it at OpenAI. The next sign-in can be with another account, and is a
+  new app in ChatGPT's settings, without the limits of the one before. `attnx account` says who is signed in.
 
 ## Tell it how you work
 
@@ -134,13 +152,13 @@ call runs twice. Limits on steps, time and memory stop a program that never ends
 | Crate | What it holds |
 | --- | --- |
 | `attnx-kernel` | The session, its tasks and their scheduler, its records, the storage contract, storage in memory, and storage in any SQLite that a host has |
-| `attnx-models` | Messages, the interface to a provider, OpenAI's Responses API, and Anthropic's Messages API |
+| `attnx-models` | Messages, the interface to a provider, OpenAI's Responses API, Sign in with ChatGPT, and Anthropic's Messages API |
 | `attnx-telemetry` | The events that a host can listen to |
 | `attnx-agent` | Runs, tool calls, the messages that wait, and the interface for tools |
 | `attnx-tools` | The tools read, write, edit, bash and stop, on the files and the shell that a host gives |
 | `attnx-codemode` | The tool codemode, which runs programs that call the other tools |
 | `attnx-protocol` | The commands and messages of `attnx serve`, for any connection that carries lines |
-| `attnx` | Files, shell, HTTP, clock and MCP servers of a machine, and the program `attnx` |
+| `attnx` | Files, shell, HTTP, clock, sign-in and MCP servers of a machine, and the program `attnx` |
 | `attnx-sqlite` | The SQLite file for native hosts |
 | `attnx-storage-tests` | The cases that every storage passes, which also run inside a Durable Object |
 

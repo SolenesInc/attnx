@@ -1,0 +1,7 @@
+{"type":"transcript_start","provider":"openai","scenario":"a chat and a summary on a ChatGPT plan","metadata":{}}
+{"type":"expect_outbound","frame":{"model":"gpt-6-luna","tools":"<none>","store":false,"stream":true,"prompt_cache_key":"chat","input":[{"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"look","description":"Does look","parameters":{},"strict":false}]},{"type":"message","role":"developer","content":"<any>"},{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}}
+{"type":"emit_inbound","frame":{"type":"response.output_item.done","item":{"type":"message","role":"assistant","id":"msg_1","content":[{"type":"output_text","text":"Hi."}]}}}
+{"type":"emit_inbound","frame":{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}}
+{"type":"expect_outbound","frame":{"model":"gpt-6-luna","tools":"<none>","prompt_cache_key":"<none>","prompt_cache_options":"<none>","input":"<any>"}}
+{"type":"emit_inbound","frame":{"type":"response.output_item.done","item":{"type":"message","role":"assistant","id":"msg_1","content":[{"type":"output_text","text":"Hi."}]}}}
+{"type":"emit_inbound","frame":{"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}}

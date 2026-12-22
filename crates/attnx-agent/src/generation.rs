@@ -11,6 +11,7 @@ use attnx_models::{
 };
 use attnx_telemetry::{Event, Resumed, RunEnd};
 use serde::{Deserialize, Serialize};
+use serde_json::from_value;
 
 use crate::compaction::{Compaction, CompactionInput};
 use crate::context::{self, Context};
@@ -246,18 +247,25 @@ impl Generation {
     }
 
     async fn compacted(&self, run: &Run<Self>, task: TaskId, next: Try) -> Ran {
+        let mut end = RunEnd::ModelError;
         let why = match run.session().wait_for_task(task).await? {
             TaskOutcome::Completed { .. } => {
                 run.commit(async |_| Ok::<_, SessionError>(Step::Go(At::Prepare(next))))
                     .await?;
                 return Ok(());
             }
-            TaskOutcome::Failed { error, .. } | TaskOutcome::Faulted { error } => error.message,
+            TaskOutcome::Failed { error, .. } | TaskOutcome::Faulted { error } => {
+                end = error
+                    .detail
+                    .and_then(|end| from_value(end).ok())
+                    .unwrap_or(end);
+                error.message
+            }
             TaskOutcome::Orphaned { reason } => reason,
             TaskOutcome::Aborted { .. } => "It was stopped.".into(),
         };
         let why = format!("The conversation is too long, and it has no summary. {why}");
-        self.fail(run, RunEnd::ModelError, why, None).await
+        self.fail(run, end, why, None).await
     }
 
     /// Asks again after the last process ended while the model answered.
@@ -293,7 +301,7 @@ impl Generation {
         let why = message.error_message.clone().unwrap_or_default();
         match wait(this.attempt, remedy) {
             Some(wait) => self.retry(run, this, wait, why, Some(message)).await,
-            None => self.fail(run, RunEnd::ModelError, why, Some(message)).await,
+            None => self.fail(run, end(remedy), why, Some(message)).await,
         }
     }
 
@@ -420,6 +428,14 @@ impl Generation {
         .await?;
         self.0.report_run(conversation, ended, started);
         Ok(())
+    }
+}
+
+/// How a run ends whose call failed for good.
+pub(crate) fn end(remedy: Remedy) -> RunEnd {
+    match remedy {
+        Remedy::SignIn => RunEnd::SignedOut,
+        _ => RunEnd::ModelError,
     }
 }
 

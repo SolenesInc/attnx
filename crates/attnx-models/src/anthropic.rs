@@ -67,7 +67,7 @@ impl Anthropic {
     }
 
     async fn call(&self, request: Request, answer: &Answer) -> Result<(), CallError> {
-        let sent = self.http.post(HttpRequest {
+        let sent = self.http.send(HttpRequest {
             url: format!("{}/v1/messages", self.base.trim_end_matches('/')),
             headers: vec![
                 ("x-api-key", self.key.clone()),
@@ -76,7 +76,7 @@ impl Anthropic {
                 ("content-type", "application/json".into()),
                 ("accept", "text/event-stream".into()),
             ],
-            body: body(&request).to_string().into_bytes(),
+            body: Some(body(&request).to_string().into_bytes()),
         });
         let response = sent.await.map_err(CallError::passing)?;
         if response.status != 200 {
@@ -223,6 +223,7 @@ async fn refused(mut response: HttpResponse) -> CallError {
     };
     let otherwise = match can_pass {
         true => Remedy::Wait(response.retry_after()),
+        false if status == 401 => Remedy::SignIn,
         false => Remedy::None,
     };
     let message = reported.describe(&format!("the request was refused with status {status}"));

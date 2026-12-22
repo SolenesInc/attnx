@@ -1,0 +1,5 @@
+{"type":"transcript_start","provider":"openai","scenario":"OpenAI takes no token of this sign-in","metadata":{}}
+{"type":"expect_outbound","frame":{"model":"<any>"}}
+{"type":"emit_inbound","frame":{"http":{"status":401,"body":{"detail":"No access."}}}}
+{"type":"expect_outbound","frame":{"model":"<any>"}}
+{"type":"emit_inbound","frame":{"http":{"status":401,"body":{"detail":"No access."}}}}

@@ -60,6 +60,8 @@ pub enum RunEnd {
     Answered,
     /// The model's provider failed, after every retry that could help.
     ModelError,
+    /// The model's provider does not know who asks: someone has to sign in, or to give another key.
+    SignedOut,
     /// The conversation names no model, or one that the host has no provider for.
     NoModel,
     Aborted,

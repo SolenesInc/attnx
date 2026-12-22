@@ -1127,6 +1127,20 @@ fn a_conversation_without_a_summary_stays_as_it_is() {
 }
 
 #[test]
+fn a_run_ends_as_signed_out_when_the_provider_does_not_know_who_asks() {
+    let unknown = || Turn::default().and_fail(CallError::signed_out("who?"));
+    let lab = Lab::new([unknown()]);
+    let id = lab.say("hi");
+    assert_eq!(lab.why(id), ("signedOut".into(), Some("who?".into())));
+
+    // A run that needs a summary first ends the same way.
+    let lab = long_chat([unknown()]);
+    let id = lab.say("three");
+    let why = "The conversation is too long, and it has no summary. who?";
+    assert_eq!(lab.why(id), ("signedOut".into(), Some(why.into())));
+}
+
+#[test]
 fn a_short_conversation_is_not_compacted_and_the_next_message_is_answered() {
     let lab = Lab::new([nap("a", "one", 100), Turn::say("One."), Turn::say("Two.")]);
     lab.say("one");
