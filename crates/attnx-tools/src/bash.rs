@@ -34,7 +34,9 @@ const STILL_RUNS: &str = "Something that the command started still runs. Its out
                           file.";
 const BACKGROUND: &str = "Set background for a command that takes long or does not end, such as a \
                           build or a server. You get its number and a file with its output at \
-                          once, and a message when it ends. The tool stop ends it.";
+                          once, and a message when it ends. Do not watch it. When nothing else is \
+                          left to do before it ends, end your turn: the message starts the next \
+                          one. The tool stop ends it.";
 
 impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
@@ -214,7 +216,8 @@ impl Bash {
             goes_on: Some(json!(file)),
             ..ToolOutput::text(format!(
                 "The command runs in the background as {number}. Its output goes to {file}. Do not \
-                 wait for it: you get a message when it ends, also after your answer."
+                 watch it. When nothing else is left to do before it ends, end your turn: a message \
+                 with its end starts the next one."
             ))
         })
     }
