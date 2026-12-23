@@ -5,7 +5,7 @@
 #
 #   scripts/live.sh [provider/model]
 #
-# It needs ImageMagick for the image. OpenAI's models answer on the plan of `attnx sign-in`. Otherwise
+# It needs ImageMagick and fontconfig for the image. OpenAI's models answer on the plan of `attnx sign-in`. Otherwise
 # it asks for the provider's key when that is not set, such as OPENAI_API_KEY or ANTHROPIC_API_KEY.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -70,7 +70,8 @@ attnx --session command.db
 check "the command ran once" test "$(cat log)" = ran
 
 echo "== an image of 5120 x 2880 pixels"
-magick -size 5120x2880 xc:white -fill black -pointsize 300 -gravity center \
+font=$(fc-match -f '%{file}' sans) # ImageMagick's own choice can be an ornate one.
+magick -size 5120x2880 xc:white -fill black -font "$font" -pointsize 300 -gravity center \
     -annotate 0 "The word is MARMALADE" -depth 8 screen.png
 attnx --session image.db "Look at screen.png. Which word does it show?" | tee word
 check "the model read the word" grep -qi marmalade word

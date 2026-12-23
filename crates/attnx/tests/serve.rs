@@ -160,7 +160,10 @@ fn a_client_that_names_no_model_gets_the_first_one() {
 
 #[test]
 fn a_program_can_offer_the_models() {
+    let home = tempfile::tempdir().unwrap();
     let mut attnx = Command::new(env!("CARGO_BIN_EXE_attnx"));
+    // Someone who is signed in gets the models of their plan.
+    attnx.env("HOME", home.path()).env_remove("XDG_CONFIG_HOME");
     attnx.arg("models").env_remove("OPENAI_API_KEY");
     attnx.env_remove("ANTHROPIC_API_KEY");
     let models: Vec<Value> = serde_json::from_slice(&attnx.output().unwrap().stdout).unwrap();
