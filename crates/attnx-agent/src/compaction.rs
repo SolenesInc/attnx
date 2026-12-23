@@ -225,7 +225,8 @@ impl Compaction {
                 content: vec![Part::text(text)],
                 timestamp: tx.now(),
             });
-            let after = context::tokens([&message]) + cut.kept_tokens;
+            // The provider's count has the tools in it, which no count of the messages has.
+            let after = before.saturating_sub(cut.replaced_tokens) + context::tokens([&message]);
             let live = tx.doc(conversation, Live::default).await?;
             if let Some(run) = &mut live.run {
                 run.context = Usage {

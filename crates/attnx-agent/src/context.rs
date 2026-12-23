@@ -74,8 +74,8 @@ pub(crate) struct Cut {
     pub before: Vec<Message>,
     /// The first entry that stays.
     pub kept: EntryId,
-    /// About how many tokens stay.
-    pub kept_tokens: u64,
+    /// About how many tokens of messages go. What the model is told of the host and its tools stays.
+    pub replaced_tokens: u64,
 }
 
 impl Context {
@@ -146,10 +146,11 @@ impl Context {
         };
         let after = (from..self.seen.len()).find(starts);
         let cut = after.or_else(|| (first..from).rev().find(starts))?;
+        let is_said = |message: &&Message| !matches!(message, Message::System(_));
         (cut > first).then(|| Cut {
             before: arrange(messages(&self.seen[..cut])),
             kept: self.seen[cut].id,
-            kept_tokens: tokens(messages(&self.seen[cut..])),
+            replaced_tokens: tokens(messages(&self.seen[..cut]).filter(is_said)),
         })
     }
 }

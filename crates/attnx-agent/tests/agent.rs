@@ -960,6 +960,15 @@ fn a_conversation_is_as_long_as_the_provider_says() {
     assert_eq!(seen[0], summary("The first."));
     let kept = ["model a", "user two", "model Two.", "user three", SYSTEM];
     assert_eq!(seen[1..], kept);
+    let [CompactionReport { end, .. }] = &compactions(&lab)[..] else {
+        panic!("one compaction");
+    };
+    let CompactionEnd::Compacted { before, after } = end else {
+        panic!("{end:?}");
+    };
+    // The summary replaced one word. All else that the provider counted stays, such as the tools.
+    assert!((50_000..50_100).contains(before), "{before}");
+    assert!((50_000..50_200).contains(after), "{after}");
     // What the provider counted before the summary does not count any more.
     lab.say("four");
     assert_eq!(compactions(&lab).len(), 1);
