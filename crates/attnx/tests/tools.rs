@@ -543,8 +543,11 @@ async fn start_in_background(chat: &Conversation, model: &Scripted, arguments: V
         panic!("the model got no result");
     };
     let text = texts(result)[0];
-    let (_, file) = text.split_once(" Its output goes to ").expect(text);
-    file.trim_end_matches('.').into()
+    let (_, rest) = text.split_once(" Its output goes to ").expect(text);
+    let (file, waits) = rest.split_once(". ").expect(text);
+    // A model that does not know this waits in a loop until the file has something.
+    assert!(waits.starts_with("Do not wait for it"), "{text}");
+    file.into()
 }
 
 /// Waits until nothing runs any more, also in the background.

@@ -213,7 +213,8 @@ impl Bash {
         Ok(ToolOutput {
             goes_on: Some(json!(file)),
             ..ToolOutput::text(format!(
-                "The command runs in the background as {number}. Its output goes to {file}."
+                "The command runs in the background as {number}. Its output goes to {file}. Do not \
+                 wait for it: you get a message when it ends, also after your answer."
             ))
         })
     }
