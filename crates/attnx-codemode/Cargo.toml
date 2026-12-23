@@ -12,7 +12,7 @@ attnx-agent.workspace = true
 attnx-models.workspace = true
 attnx-telemetry.workspace = true
 futures.workspace = true
-psychoscript = { version = "0.10.3", default-features = false, features = ["compiler"] }
+psychoscript = { git = "https://github.com/SolenesInc/psychoscript", rev = "225e63539dcb3cfcbf5d278c851642fa252b58f8", default-features = false, features = ["compiler"] }
 serde.workspace = true
 serde_json.workspace = true
 

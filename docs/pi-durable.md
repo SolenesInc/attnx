@@ -120,15 +120,16 @@ Code mode (`§7.6`):
 | What the program gets when an output was cut | The part, and the model hears that it was cut | The same. The model also hears of the other remarks that tools make on their output |
 | The tools in the prompt | Declared in TypeScript | Listed once, as the tools that the model can also call itself |
 
-The engine looks at the clock and at the memory only between the turns of a loop, and at the clock only
-after 20,000 of them. It collects garbage by the number of values and not by their size. So some
-programs outrun the limits:
+The engine is a fork of PsychoScript 0.10.3, `SolenesInc/psychoscript`. The release collects garbage by
+the number of values, so a loop that made and dropped 1 MB of text each turn passed 16 GB. The fork
+also collects by bytes. attnx goes back to a release once one does that.
+
+The engine looks at the clock and at the memory only between the turns of a loop and when a function
+starts. So a single call of a built-in function can outrun the limits:
 
 | Program | What it did |
 | --- | --- |
 | `/(a\|a)*b/` on 26 letters | Computed for 5 seconds. Each letter more doubles that |
 | `text.replace(/\s+$/, '')` on 200,000 spaces | Computed for 104 seconds |
-| A loop without an end that copies a text of 50 KB | Stopped after 5 seconds, with 3 GB |
-| The same with a text of 1 MB | Had 16 GB after 18 seconds, and was not stopped |
 
 When the host stops such a process, the program is given up after five attempts, as any task.

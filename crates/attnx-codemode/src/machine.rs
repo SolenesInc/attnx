@@ -22,8 +22,8 @@ const STEPS: u64 = 250_000_000;
 /// after 20,000 turns of a loop, so a loop that searched 1 MB of text ran for 5.2 s.
 const TIME: u64 = 5000;
 /// How many bytes a program holds. The largest healthy one, which counts what 100,000 lines of a log
-/// say, holds 29 MB. With this limit the process grew by 54 to 119 MB, and all that runs in an isolate
-/// on Cloudflare shares 128 MB.
+/// say, holds 29 MB. With this limit the process grew by 33 to 85 MB, and by 153 MB when each turn split
+/// a text into 100,000 parts. All that runs in an isolate on Cloudflare shares 128 MB.
 const MEMORY: u64 = 64 << 20;
 /// How many bytes the arguments of the calls hold that have no result yet. They are outside of
 /// `MEMORY`. A model rarely has a file of more than 1 MB to write, and so many of them fit at once as
