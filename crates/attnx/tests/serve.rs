@@ -185,3 +185,33 @@ fn a_program_can_offer_the_models() {
     });
     assert_eq!(opus, Some(&expected));
 }
+
+/// `0.1.0.db` is a session that attnx 0.1.0 wrote. Its older part was compacted, and attnx was killed in a
+/// program whose first command had run and whose second one waited for a decision. A program that carries
+/// attnx moves to each release by itself, so all of them have to go on with it.
+#[test]
+fn a_session_of_an_earlier_release_goes_on() {
+    let folder = tempfile::tempdir().unwrap();
+    let written = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/sessions/0.1.0.db");
+    fs::copy(written, folder.path().join("session.db")).unwrap();
+    let service = Service::new([whole([said("Done.")])]);
+    let mut client = Client::start(&folder, &service, &Value::Null);
+
+    let shown = client.until(is_call("asking"));
+    let mut texts: Vec<_> = shown
+        .iter()
+        .filter(|message| message["item"]["kind"] == "text")
+        .map(|message| &message["item"]["text"])
+        .collect();
+    texts.dedup();
+    assert_eq!(texts, ["The first answer.", "The second answer."]);
+    let call = shown.last().unwrap();
+    assert_eq!(call["item"]["arguments"]["command"], "echo two");
+    client.send(json!({"type": "decide", "call": call["id"], "decision": "allow"}));
+    client.until(is_idle);
+
+    let request = service.requests.recv().unwrap().to_string();
+    assert!(request.contains("The summary of it."), "{request}");
+    assert!(!request.contains("The first answer."), "{request}");
+    assert!(request.contains(r"one\ntwo\n"), "{request}");
+}

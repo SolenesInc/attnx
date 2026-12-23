@@ -6,7 +6,8 @@ takes is one atomic commit, and a new process goes on from the last one.
 The core does no I/O of its own. A host gives it storage, HTTP, files and a clock, so one core runs
 in a native process, in a Cloudflare Durable Object and inside a mobile app.
 
-attnx is experimental. The formats it stores can still change without a migration.
+attnx is experimental, and the interfaces of the library can still change. A session that one release
+stored goes on in each later one.
 
 ## Try it
 
@@ -19,7 +20,8 @@ attnx sign-in
 attnx run "Find out why the tests fail, and fix it."
 ```
 
-[Below](#sign-in-with-chatgpt) is more about that. Without a plan, OpenAI's models need an API key in
+The [releases](https://github.com/SolenesInc/attnx/releases/latest) have the program for Linux and macOS
+too. [Below](#sign-in-with-chatgpt) is more about the sign-in. Without a plan, OpenAI's models need an API key in
 `OPENAI_API_KEY`. Claude needs one in `ANTHROPIC_API_KEY`.
 
 The answer goes to the standard output while the model writes it. Everything else goes to the error

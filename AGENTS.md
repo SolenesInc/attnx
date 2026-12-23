@@ -31,3 +31,15 @@ A durable coding agent as a Rust library. Read [README.md](README.md) first, and
 This repository lands changes straight on `main` with [land](https://github.com/SolenesInc/land).
 Never open a pull request, and never push to `main` directly. Run `land guide` before you land.
 `scripts/gate.sh` is the gate, and CI runs it again on Linux and macOS.
+
+## Releases
+
+Raise `version` in `Cargo.toml` in a landing. When the gate has passed in CI, a version that has no
+release yet gets one, with programs for Linux and macOS on x86-64 and arm64.
+
+[attn](https://github.com/victorarias/attn) reads `attnx.json` of the latest release and moves to it by
+itself, so a release soon runs in people's chats. It has to go on with the sessions of every release
+before it: change what is stored only with a migration, and keep each file in
+`crates/attnx/tests/sessions`. attn passes over a release whose protocol it does not
+speak. Raise `VERSION` in `crates/attnx-protocol/src/wire.rs` with a change that the attn of today
+would misread. To take a release back, mark it as a pre-release: attn then returns to the one before.

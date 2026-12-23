@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# The C compiler and linker for a program that runs on an old Linux. ZIG_TARGET is what it runs on, as
+# Zig names it. rustc and the cc crate name the target too, in a way that Zig does not know, and ask for
+# a correction for an old processor that Zig does not have.
+set -euo pipefail
+
+args=()
+for arg in "$@"; do
+    case $arg in
+    --target=* | -Wl,--fix-cortex-a53-843419) ;;
+    *) args+=("$arg") ;;
+    esac
+done
+exec zig cc -target "${ZIG_TARGET:?}" "${args[@]}"

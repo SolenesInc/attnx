@@ -23,3 +23,69 @@ jobs:
           node-version: 24
       - uses: Swatinem/rust-cache@v2
       - run: scripts/gate.sh
+
+  # A version in Cargo.toml that has no release yet gets one.
+  version:
+    needs: gate
+    runs-on: ubuntu-latest
+    outputs:
+      unreleased: ${{ steps.version.outputs.unreleased }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(scripts/version.sh)
+          released=$(gh release list --limit 1000 --json tagName --jq "any(.[]; .tagName == \"v$version\")")
+          echo "unreleased=$([ "$released" = true ] || echo "$version")" >>"$GITHUB_OUTPUT"
+
+  package:
+    needs: version
+    if: needs.version.outputs.unreleased
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, targets: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, targets: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, targets: aarch64-apple-darwin x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: package
+      - run: for target in ${{ matrix.targets }}; do scripts/package.sh "$target"; done
+      - name: Start each program
+        run: |
+          for attnx in target/package/*/attnx; do
+            said=$("$attnx" --version)
+            echo "$attnx says $said"
+            test "$said" = "attnx ${{ needs.version.outputs.unreleased }}"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.os }}
+          path: target/package/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: target/package
+          merge-multiple: true
+      - run: scripts/release.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
