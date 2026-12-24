@@ -103,7 +103,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "attnx"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "attnx-agent",
  "attnx-codemode",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "attnx-agent"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "attnx-kernel",
  "attnx-models",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "attnx-codemode"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "attnx-agent",
  "attnx-kernel",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "attnx-durable-object-tests"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "attnx-agent",
  "attnx-codemode",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "attnx-kernel"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "attnx-storage-tests",
  "futures",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "attnx-models"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "base64",
  "form_urlencoded",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "attnx-protocol"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "attnx-agent",
  "attnx-kernel",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "attnx-sqlite"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "attnx-kernel",
  "attnx-storage-tests",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "attnx-storage-tests"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "attnx-kernel",
  "futures",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "attnx-telemetry"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "attnx-kernel",
  "attnx-models",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "attnx-tools"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "attnx-agent",
  "attnx-models",
