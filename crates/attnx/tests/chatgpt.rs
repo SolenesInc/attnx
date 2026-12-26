@@ -365,6 +365,36 @@ fn a_sign_in_has_openais_models_answer_on_the_plan() {
 }
 
 #[test]
+fn persistent_mode_lasts_until_another_effort_is_chosen() {
+    let machine = Machine::signed_in();
+    for effort in ["persistent", "low"] {
+        let output = machine.attnx(&["run", "--session", "s.db", "--effort", effort, "Go."]);
+        assert_eq!(text(&output.stdout), "Done.\n", "{output:?}");
+    }
+    let requests = machine.openai.asked(RESPONSES, Asked::json);
+    let [persistent, low] = &requests[..] else {
+        panic!("{requests:?}")
+    };
+    let told = |request: &Value| {
+        let input = request["input"].as_array().unwrap().iter();
+        let texts = input.filter(|item| item["type"] == "message" && item["role"] == "developer");
+        let texts = texts.map(|item| item["content"][0]["text"].as_str().unwrap().to_owned());
+        texts.collect::<Vec<_>>()
+    };
+    assert_eq!(persistent["reasoning"]["effort"], "disabled");
+    let [setup] = &told(persistent)[..] else {
+        panic!("{persistent}")
+    };
+    assert!(setup.contains("The user chose persistent mode"), "{setup}");
+    assert_eq!(low["reasoning"]["effort"], "low");
+    let [same, change] = &told(low)[..] else {
+        panic!("{low}")
+    };
+    assert_eq!(same, setup);
+    assert!(change.contains("persistence"), "{change}");
+}
+
+#[test]
 fn the_address_can_be_pasted_when_the_browser_is_elsewhere() {
     let machine = Machine::new();
     let (mut attnx, sign_in) = machine.begin();
@@ -548,7 +578,7 @@ fn the_models_are_those_of_the_account() {
     let of_openai = listed.iter().filter(|model| model["provider"] == "openai");
     let expected = json!({
         "provider": "openai", "id": "a", "name": "A",
-        "contextWindow": 500_000, "compactAt": 450_000, "efforts": ["high"],
+        "contextWindow": 500_000, "compactAt": 450_000, "efforts": ["high", "persistent"],
     });
     assert_eq!(of_openai.collect::<Vec<_>>(), [&expected]);
 }

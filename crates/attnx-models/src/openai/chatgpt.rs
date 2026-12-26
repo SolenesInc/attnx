@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::CAN_SKIP_THINKING;
+use super::{CAN_SKIP_THINKING, PERSISTENT};
 use crate::provider::{Http, HttpRequest, HttpResponse, Model};
 
 const AUTH: &str = "https://auth.openai.com";
@@ -247,7 +247,9 @@ impl ChatGpt {
                 .supported_reasoning_levels
                 .into_iter()
                 .map(|level| level.effort)
-                .filter(|effort| CAN_SKIP_THINKING.contains(&effort.as_str()))
+                .filter(|effort| {
+                    effort == PERSISTENT || CAN_SKIP_THINKING.contains(&effort.as_str())
+                })
                 .collect(),
         });
         Ok(models.collect())

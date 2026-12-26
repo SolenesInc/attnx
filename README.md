@@ -52,6 +52,8 @@ another machine, it ends on a page that does not load. Paste the address of that
   also when the plan has nothing left or the sign-in has ended.
 - [ChatGPT's settings](https://chatgpt.com/settings/usage) show what is left. There you can also limit
   how much of the plan attnx takes.
+- The effort `persistent` has GPT-6.3 Astra work on a task for as long as it finds something to improve or
+  to check, which can take hours and a large part of the plan.
 - The sign-in is in `~/.config/attnx/chatgpt.json`, which only you can read. Every attnx of yours on the
   machine shares it, and renews it. Do not copy it: a copy stops working when either one is renewed.
 - `attnx sign-out` removes it, and ends it at OpenAI. The next sign-in can be with another account, and is a

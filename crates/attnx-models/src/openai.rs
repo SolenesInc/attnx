@@ -44,6 +44,10 @@ const MODELS: [(&str, &str, &[&str]); 4] = [
 ];
 const ALWAYS_THINKS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const CAN_SKIP_THINKING: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
+/// Has GPT-6.3 Astra work for as long as a task asks for. Only a plan offers it here: on a key it needs
+/// OpenAI's own clock (https://developers.openai.com/api/docs/guides/persistent-reasoning), which a plan
+/// refuses.
+pub const PERSISTENT: &str = "persistent";
 /// The same for each of them.
 const CONTEXT_WINDOW: u64 = 1_050_000;
 /// A request with more input costs twice as much, and its answer one and a half times. It is the
@@ -206,6 +210,10 @@ fn body_on_plan(request: &Request) -> Value {
         let tools = json!({"type": "additional_tools", "role": "developer", "tools": tools});
         let input = body["input"].as_array_mut().expect("the input is a list");
         input.insert(0, tools);
+    }
+    if request.effort.as_deref() == Some(PERSISTENT) {
+        // The word for it in a request (`reasoning_effort.rs` in Codex).
+        body["reasoning"]["effort"] = json!("disabled");
     }
     body
 }
