@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "land": "0.16.0",
+  "base": "badd310ec00424f3ec8c52de11809b87230540a9",
+  "head": "c7e4c3928decb9ec1f545c0fdc3d443b0f0e6c53",
+  "gate": {
+    "command": "scripts/gate.sh",
+    "seconds": 165.293,
+    "ranOn": "c7e4c3928decb9ec1f545c0fdc3d443b0f0e6c53"
+  },
+  "recordings": [
+    {
+      "sha256": "d55d56d42722e1c34c1d3310a560a36cb2bf331fc7415421d8d6ba015c1248b8",
+      "ext": "png",
+      "bytes": 86172
+    }
+  ]
+}
