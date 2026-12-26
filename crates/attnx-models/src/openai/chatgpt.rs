@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{CAN_SKIP_THINKING, PERSISTENT};
+use super::PERSISTENT;
 use crate::provider::{Http, HttpRequest, HttpResponse, Model};
 
 const AUTH: &str = "https://auth.openai.com";
@@ -35,6 +35,7 @@ const ENDED: [&str; 6] = [
 /// It is the last model that wants its calls back with a namespace when its tools come in the input,
 /// which is the only place for them on a plan (https://github.com/earendil-works/pi/issues/11415).
 const TOO_OLD: &str = "gpt-5.5";
+const EFFORTS: [&str; 7] = ["none", "low", "medium", "high", "xhigh", "max", PERSISTENT];
 
 /// OpenAI's service for sign-ins.
 #[derive(Clone)]
@@ -239,6 +240,8 @@ impl ChatGpt {
         let models = models.map(|model| Model {
             id: model.slug,
             name: model.display_name,
+            price: None,
+            more: false,
             context_window: model.context_window,
             // Where Codex does it too (`auto_compact_token_limit` in its `openai_models.rs`).
             compact_at: model.context_window / 10 * 9,
@@ -247,9 +250,7 @@ impl ChatGpt {
                 .supported_reasoning_levels
                 .into_iter()
                 .map(|level| level.effort)
-                .filter(|effort| {
-                    effort == PERSISTENT || CAN_SKIP_THINKING.contains(&effort.as_str())
-                })
+                .filter(|effort| EFFORTS.contains(&effort.as_str()))
                 .collect(),
         });
         Ok(models.collect())

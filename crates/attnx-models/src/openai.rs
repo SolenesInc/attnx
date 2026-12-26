@@ -12,6 +12,7 @@ use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::catalog::{Catalog, Source};
 use crate::events::Events;
 use crate::provider::{
     Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Remedy, Request,
@@ -34,25 +35,10 @@ const LASTING: [&str; 7] = [
     "cyber_policy",
 ];
 
-/// As https://developers.openai.com/api/docs/models has them on 2026-12-22. OpenAI's list of models
-/// for programs has only their IDs.
-const MODELS: [(&str, &str, &[&str]); 4] = [
-    ("gpt-6.1-terra", "GPT-6.1 Terra", &CAN_SKIP_THINKING),
-    ("gpt-6.3-astra", "GPT-6.3 Astra", &ALWAYS_THINKS),
-    ("gpt-6.2-sol", "GPT-6.2 Sol", &ALWAYS_THINKS),
-    ("gpt-6-luna", "GPT-6 Luna", &CAN_SKIP_THINKING),
-];
-const ALWAYS_THINKS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-const CAN_SKIP_THINKING: [&str; 6] = ["none", "low", "medium", "high", "xhigh", "max"];
 /// Has GPT-6.3 Astra work for as long as a task asks for. Only a plan offers it here: on a key it needs
 /// OpenAI's own clock (https://developers.openai.com/api/docs/guides/persistent-reasoning), which a plan
 /// refuses.
 pub const PERSISTENT: &str = "persistent";
-/// The same for each of them.
-const CONTEXT_WINDOW: u64 = 1_050_000;
-/// A request with more input costs twice as much, and its answer one and a half times. It is the
-/// same for each of them, on the same pages.
-const COMPACT_AT: u64 = 272_000;
 
 /// The ChatGPT plan of a person who has signed in with `chatgpt::ChatGpt`.
 pub trait Plan {
@@ -77,26 +63,29 @@ enum Payer {
 pub struct OpenAi {
     http: Rc<dyn Http>,
     payer: Payer,
+    catalog: Rc<Catalog>,
     base: String,
 }
 
 impl OpenAi {
-    pub const NAME: &'static str = "openai";
+    pub const NAME: &'static str = Source::OpenAi.name();
+    pub const BASE: &'static str = "https://api.openai.com/v1";
 
-    pub fn new(http: Rc<dyn Http>, key: impl Into<String>) -> Self {
-        OpenAi::paid_by(Payer::Key(key.into()), http)
+    pub fn new(http: Rc<dyn Http>, key: impl Into<String>, catalog: Rc<Catalog>) -> Self {
+        OpenAi::paid_by(Payer::Key(key.into()), http, catalog)
     }
 
     /// Has the models answer on a person's ChatGPT plan.
-    pub fn on_plan(http: Rc<dyn Http>, plan: Rc<dyn Plan>) -> Self {
-        OpenAi::paid_by(Payer::Plan(plan), http)
+    pub fn on_plan(http: Rc<dyn Http>, plan: Rc<dyn Plan>, catalog: Rc<Catalog>) -> Self {
+        OpenAi::paid_by(Payer::Plan(plan), http, catalog)
     }
 
-    fn paid_by(payer: Payer, http: Rc<dyn Http>) -> Self {
+    fn paid_by(payer: Payer, http: Rc<dyn Http>, catalog: Rc<Catalog>) -> Self {
         OpenAi {
             http,
             payer,
-            base: "https://api.openai.com/v1".into(),
+            catalog,
+            base: Self::BASE.into(),
         }
     }
 
@@ -130,7 +119,9 @@ impl OpenAi {
     async fn call(&self, request: Request, answer: &Answer) -> Result<(), CallError> {
         let response = match &self.payer {
             Payer::Key(key) => {
-                let body = body(&request).to_string().into_bytes();
+                let facts = self.catalog.facts(Source::OpenAi, &request.model);
+                let explicit = facts.is_some_and(|facts| facts.explicit_cache);
+                let body = body(&request, explicit).to_string().into_bytes();
                 self.send(key, Vec::new(), body).await?
             }
             Payer::Plan(plan) => {
@@ -180,14 +171,7 @@ impl Provider for OpenAi {
                 return models;
             }
         }
-        let models = MODELS.iter().map(|(id, name, efforts)| Model {
-            id: (*id).into(),
-            name: (*name).into(),
-            context_window: CONTEXT_WINDOW,
-            compact_at: COMPACT_AT,
-            efforts: efforts.iter().copied().map(Into::into).collect(),
-        });
-        models.collect()
+        self.catalog.models(Source::OpenAi)
     }
 
     fn answer<'a>(
@@ -202,9 +186,8 @@ impl Provider for OpenAi {
 /// A plan takes tools only as part of the input, and knows no options for its cache.
 /// https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
 fn body_on_plan(request: &Request) -> Value {
-    let mut body = body(request);
+    let mut body = body(request, false);
     let fields = body.as_object_mut().expect("the body is an object");
-    fields.shift_remove("prompt_cache_options");
     let tools = fields.shift_remove("tools").unwrap_or_default();
     if tools.as_array().is_some_and(|tools| !tools.is_empty()) {
         let tools = json!({"type": "additional_tools", "role": "developer", "tools": tools});
@@ -218,7 +201,7 @@ fn body_on_plan(request: &Request) -> Value {
     body
 }
 
-fn body(request: &Request) -> Value {
+fn body(request: &Request, explicit_cache: bool) -> Value {
     let tools = Setup::of(&request.messages)
         .tools
         .into_values()
@@ -243,12 +226,11 @@ fn body(request: &Request) -> Value {
         "store": false,
         "stream": true,
     });
-    let is_known = MODELS.iter().any(|(id, ..)| *id == request.model);
     match &request.cache_key {
         Some(key) => body["prompt_cache_key"] = json!(key),
         // OpenAI asks a quarter more for input that it keeps. Models before GPT-5.6 do not, and
         // know no such option.
-        None if is_known => body["prompt_cache_options"] = json!({"mode": "explicit"}),
+        None if explicit_cache => body["prompt_cache_options"] = json!({"mode": "explicit"}),
         None => {}
     }
     if let Some(effort) = &request.effort {

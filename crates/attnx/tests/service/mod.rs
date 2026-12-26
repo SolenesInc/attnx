@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod catalog;
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -43,24 +45,41 @@ impl Service {
     }
 }
 
-/// The headers of a request, and its body.
-pub fn request(stream: &mut TcpStream) -> (HashMap<String, String>, Value) {
-    let mut stream = BufReader::new(stream);
-    let mut headers = HashMap::new();
-    loop {
-        let mut line = String::new();
-        stream.read_line(&mut line).unwrap();
-        if line.trim_end().is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.trim_end().split_once(": ") {
+pub struct Asked {
+    /// The method and the path.
+    pub what: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+impl Asked {
+    pub fn read(stream: &TcpStream) -> Self {
+        let mut stream = BufReader::new(stream);
+        let mut line = || {
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            line.trim_end().to_owned()
+        };
+        let what = line().trim_end_matches(" HTTP/1.1").to_owned();
+        let mut headers = HashMap::new();
+        while let Some((name, value)) = line().split_once(": ") {
             headers.insert(name.to_lowercase(), value.to_owned());
         }
+        let length = headers.get("content-length");
+        let mut body = vec![0; length.map_or(0, |length| length.parse().unwrap())];
+        stream.read_exact(&mut body).unwrap();
+        Asked {
+            what,
+            headers,
+            body,
+        }
     }
-    let length = headers["content-length"].parse().unwrap();
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body).unwrap();
-    (headers, serde_json::from_slice(&body).unwrap())
+}
+
+/// The headers of a request, and its body.
+pub fn request(stream: &mut TcpStream) -> (HashMap<String, String>, Value) {
+    let asked = Asked::read(stream);
+    (asked.headers, serde_json::from_slice(&asked.body).unwrap())
 }
 
 fn answer(mut stream: TcpStream, reply: Reply) {

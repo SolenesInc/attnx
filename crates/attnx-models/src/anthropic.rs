@@ -10,51 +10,40 @@ use futures::future::LocalBoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::catalog::{Catalog, Source};
 use crate::events::Events;
 use crate::provider::{
     Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Remedy, Request,
 };
 use input::Conversation;
 
-const VERSION: &str = "2026-10-21";
 /// Tools that change in the middle of a conversation, and what happens to thinking that no longer
 /// fits what came before it.
 const BETAS: &str = "inline-tools-2026-09-15,thinking-binding-controls-2026-08-01";
 
-/// The most tokens that an answer has together with its thinking, which is the same for each model
-/// here. Anthropic advises to ask for all of it when a model writes code.
-const LONGEST_ANSWER: u64 = 128_000;
-/// The same for each model here.
-const CONTEXT_WINDOW: u64 = 1_000_000;
-/// Each token costs the same up to the end of the window, so only the longest answer has to fit.
-const COMPACT_AT: u64 = CONTEXT_WINDOW - LONGEST_ANSWER;
-/// A longer request to Claude Haiku 5.5 costs five times as much, and so does its answer.
-const COMPACT_HAIKU_AT: u64 = 100_000;
-/// As https://platform.claude.com/docs/en/models/overview and its pages on prices and effort have
-/// them on 2026-12-22.
-const MODELS: [(&str, &str, u64); 4] = [
-    ("claude-opus-5-6", "Claude Opus 5.6", COMPACT_AT),
-    ("claude-fable-5-2", "Claude Fable 5.2", COMPACT_AT),
-    ("claude-sonnet-5-6", "Claude Sonnet 5.6", COMPACT_AT),
-    ("claude-haiku-5-5", "Claude Haiku 5.5", COMPACT_HAIKU_AT),
-];
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+/// Anthropic advises to ask for the longest answer when a model writes code. The Claude models
+/// attnx started with all allow 128,000. Some models on OpenCode allow less.
+pub(crate) const LONGEST_ANSWER: u64 = 128_000;
 
 #[derive(Clone)]
 pub struct Anthropic {
     http: Rc<dyn Http>,
     key: String,
+    catalog: Rc<Catalog>,
     base: String,
 }
 
 impl Anthropic {
-    pub const NAME: &'static str = "anthropic";
+    pub const VERSION: &'static str = "2026-10-21";
+    pub const NAME: &'static str = Source::Anthropic.name();
+    pub const BASE: &'static str = "https://api.anthropic.com";
 
-    pub fn new(http: Rc<dyn Http>, key: impl Into<String>) -> Self {
+    pub fn new(http: Rc<dyn Http>, key: impl Into<String>, catalog: Rc<Catalog>) -> Self {
         Anthropic {
             http,
             key: key.into(),
-            base: "https://api.anthropic.com".into(),
+            catalog,
+            base: Self::BASE.into(),
         }
     }
 
@@ -71,7 +60,7 @@ impl Anthropic {
             url: format!("{}/v1/messages", self.base.trim_end_matches('/')),
             headers: vec![
                 ("x-api-key", self.key.clone()),
-                ("anthropic-version", VERSION.into()),
+                ("anthropic-version", Self::VERSION.into()),
                 ("anthropic-beta", BETAS.into()),
                 ("content-type", "application/json".into()),
                 ("accept", "text/event-stream".into()),
@@ -102,14 +91,7 @@ impl Provider for Anthropic {
     }
 
     fn models(&self) -> Vec<Model> {
-        let models = MODELS.iter().map(|(id, name, compact_at)| Model {
-            id: (*id).into(),
-            name: (*name).into(),
-            context_window: CONTEXT_WINDOW,
-            compact_at: *compact_at,
-            efforts: EFFORTS.into_iter().map(Into::into).collect(),
-        });
-        models.collect()
+        self.catalog.models(Source::Anthropic)
     }
 
     fn answer<'a>(

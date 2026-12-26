@@ -4,6 +4,8 @@
 
 mod played;
 
+use std::rc::Rc;
+
 use attnx_models::*;
 use played::{Chat, Recording};
 use serde_json::{Value, json};
@@ -20,7 +22,10 @@ const HEADERS: [(&str, &str); 3] = [
 
 fn chat(recording: &str, model: &'static str) -> Chat {
     let http = Recording::open(&format!("anthropic/{recording}"), URL, &HEADERS);
-    Chat::with(Anthropic::new(http, "sk-ant-test"), model)
+    Chat::with(
+        Anthropic::new(http, "sk-ant-test", Rc::new(Catalog::shipped())),
+        model,
+    )
 }
 
 fn error_of(recording: &str) -> CallError {

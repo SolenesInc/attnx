@@ -169,7 +169,7 @@ impl ChatGptAccount {
     }
 
     fn service(&self) -> Result<ChatGpt, String> {
-        let service = ChatGpt::new(Rc::new(crate::Client::for_sign_in()?));
+        let service = ChatGpt::new(Rc::new(crate::Client::for_metadata()?));
         Ok(match &self.service {
             Some(address) => service.at(address),
             None => service,

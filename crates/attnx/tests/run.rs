@@ -44,6 +44,8 @@ impl Place {
             .current_dir(self.0.path())
             .env("HOME", self.path("home"))
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("OPENCODE_API_KEY")
             .env("OPENAI_API_KEY", "secret key")
             .env("OPENAI_BASE_URL", &service.url)
             .env_remove("ANTHROPIC_API_KEY")

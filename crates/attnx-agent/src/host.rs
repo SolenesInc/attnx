@@ -21,7 +21,7 @@ pub struct Host {
 }
 
 /// A model, and who offers it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
     pub provider: String,
     #[serde(flatten)]

@@ -163,10 +163,20 @@ fn a_program_can_offer_the_models() {
     let home = tempfile::tempdir().unwrap();
     let mut attnx = Command::new(env!("CARGO_BIN_EXE_attnx"));
     // Someone who is signed in gets the models of their plan.
-    attnx.env("HOME", home.path()).env_remove("XDG_CONFIG_HOME");
+    attnx
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME");
     attnx.arg("models").env_remove("OPENAI_API_KEY");
-    attnx.env_remove("ANTHROPIC_API_KEY");
+    attnx
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("OPENCODE_API_KEY", "from the login environment");
     let models: Vec<Value> = serde_json::from_slice(&attnx.output().unwrap().stdout).unwrap();
+    assert!(
+        models
+            .iter()
+            .all(|model| model["provider"] == "openai" || model["provider"] == "anthropic")
+    );
     let luna = models.iter().find(|model| model["id"] == "gpt-6-luna");
     let expected = json!({
         "provider": "openai",
@@ -174,6 +184,7 @@ fn a_program_can_offer_the_models() {
         "name": "GPT-6 Luna",
         "contextWindow": 1_050_000,
         "compactAt": 272_000,
+        "price": {"input": 0.1, "output": 0.5}, "more": false,
         "efforts": ["none", "low", "medium", "high", "xhigh", "max"],
     });
     assert_eq!(luna, Some(&expected));
@@ -184,6 +195,7 @@ fn a_program_can_offer_the_models() {
         "name": "Claude Opus 5.6",
         "contextWindow": 1_000_000,
         "compactAt": 872_000,
+        "price": {"input": 4.0, "output": 20.0}, "more": false,
         "efforts": ["low", "medium", "high", "xhigh", "max"],
     });
     assert_eq!(opus, Some(&expected));

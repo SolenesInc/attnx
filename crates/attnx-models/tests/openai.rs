@@ -16,7 +16,10 @@ const HEADERS: [(&str, &str); 1] = [("authorization", "Bearer sk-test")];
 
 fn chat(recording: &str, model: &'static str) -> Chat {
     let http = Recording::open(&format!("openai/{recording}"), URL, &HEADERS);
-    Chat::with(OpenAi::new(http, "sk-test"), model)
+    Chat::with(
+        OpenAi::new(http, "sk-test", Rc::new(Catalog::shipped())),
+        model,
+    )
 }
 
 fn error_of(recording: &str, model: &'static str) -> CallError {
@@ -178,7 +181,10 @@ impl Plan for SignedIn {
 
 fn chat_on_plan(recording: &str, headers: &'static [(&'static str, &'static str)]) -> Chat {
     let http = Recording::open(&format!("openai/{recording}"), URL, headers);
-    Chat::with(OpenAi::on_plan(http, Rc::new(SignedIn)), "gpt-6-luna")
+    Chat::with(
+        OpenAi::on_plan(http, Rc::new(SignedIn), Rc::new(Catalog::shipped())),
+        "gpt-6-luna",
+    )
 }
 
 #[test]

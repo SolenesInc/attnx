@@ -1,17 +1,17 @@
 use std::error::Error;
 use std::time::Duration;
 
-use attnx_models::{Http, HttpRequest, HttpResponse};
+use attnx_models::{Http, HttpRequest, HttpResponse, Source};
 use futures::future::LocalBoxFuture;
-use futures::{FutureExt, StreamExt, stream};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 
 /// How long a provider may stay silent. Codex waits as long for the next event of an answer
 /// (`DEFAULT_STREAM_IDLE_TIMEOUT_MS` in its `model-provider-info`).
 const LONGEST_SILENCE: Duration = Duration::from_secs(300);
 
-/// How long OpenAI may take over a request about a sign-in. It refused a wrong token within 0.2 s on
+/// How long to wait for account or catalog data. OpenAI refused a wrong token within 0.2 s on
 /// 2026-12-23.
-const LONGEST_SIGN_IN: Duration = Duration::from_secs(30);
+const LONGEST_METADATA: Duration = Duration::from_secs(30);
 
 pub struct Client(reqwest::Client);
 
@@ -20,12 +20,48 @@ impl Client {
         Client::build(reqwest::Client::builder().read_timeout(LONGEST_SILENCE))
     }
 
-    pub(crate) fn for_sign_in() -> Result<Self, String> {
-        Client::build(reqwest::Client::builder().timeout(LONGEST_SIGN_IN))
+    pub fn for_metadata() -> Result<Self, String> {
+        Client::build(reqwest::Client::builder().timeout(LONGEST_METADATA))
+    }
+
+    /// One public models.dev shard. No provider credentials go in this request.
+    pub async fn model_facts(
+        &self,
+        source: Source,
+        etag: Option<&str>,
+    ) -> Result<Option<(Vec<u8>, Option<String>)>, String> {
+        const MODELS_DEV: &str = "https://models.dev/experimental/v2.0/providers";
+        let base = std::env::var("ATTNX_MODELS_URL").unwrap_or_else(|_| MODELS_DEV.into());
+        let request = HttpRequest {
+            url: format!("{}/{}.json", base.trim_end_matches('/'), source.name()),
+            headers: etag
+                .map(|tag| ("if-none-match", tag.to_owned()))
+                .into_iter()
+                .collect(),
+            body: None,
+        };
+        let response = self.send(request).await?;
+        match response.status {
+            304 if etag.is_some() => Ok(None),
+            200 => {
+                let tag = response
+                    .headers
+                    .into_iter()
+                    .find(|(name, _)| name == "etag");
+                let bytes = response.body.try_concat().await?;
+                Ok(Some((bytes, tag.map(|(_, tag)| tag))))
+            }
+            status => Err(format!("models.dev answered {status}")),
+        }
     }
 
     fn build(client: reqwest::ClientBuilder) -> Result<Self, String> {
-        client.build().map(Client).map_err(whole)
+        // In particular, never forward x-api-key to the destination of a redirect.
+        client
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map(Client)
+            .map_err(whole)
     }
 }
 

@@ -127,6 +127,8 @@ impl Provider for Scripted {
         vec![Model {
             id: "one".into(),
             name: "One".into(),
+            price: None,
+            more: false,
             context_window: 100_000,
             compact_at: 50_000,
             efforts: vec!["low".into(), "high".into()],

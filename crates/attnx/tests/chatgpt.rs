@@ -21,7 +21,7 @@ use base64::prelude::BASE64_URL_SAFE_NO_PAD as BASE64;
 use form_urlencoded::{Serializer, parse};
 use ruzstd::decoding::StreamingDecoder;
 use serde_json::{Value, json};
-use service::{Reply, lines, said, whole};
+use service::{Asked, Reply, lines, said, whole};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -31,36 +31,7 @@ fn pairs(text: &str) -> Pairs {
     parse(text.as_bytes()).into_owned().collect()
 }
 
-struct Asked {
-    /// The method and the path.
-    what: String,
-    headers: Pairs,
-    body: Vec<u8>,
-}
-
 impl Asked {
-    fn read(stream: &TcpStream) -> Self {
-        let mut stream = BufReader::new(stream);
-        let mut line = || {
-            let mut line = String::new();
-            stream.read_line(&mut line).unwrap();
-            line.trim_end().to_owned()
-        };
-        let what = line().trim_end_matches(" HTTP/1.1").to_owned();
-        let mut headers = Pairs::new();
-        while let Some((name, value)) = line().split_once(": ") {
-            headers.insert(name.to_lowercase(), value.to_owned());
-        }
-        let length = headers.get("content-length");
-        let mut body = vec![0; length.map_or(0, |length| length.parse().unwrap())];
-        stream.read_exact(&mut body).unwrap();
-        Asked {
-            what,
-            headers,
-            body,
-        }
-    }
-
     fn form(&self) -> Pairs {
         pairs(std::str::from_utf8(&self.body).unwrap())
     }
@@ -245,6 +216,8 @@ impl Machine {
             .current_dir(self.home.path())
             .env("HOME", self.home.path())
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("OPENCODE_API_KEY")
             .env("PATH", format!("{}:{path}", self.home.path().display()))
             .env("ATTNX_CHATGPT_URL", &self.openai.url)
             // Neither is for a plan.
@@ -578,7 +551,7 @@ fn the_models_are_those_of_the_account() {
     let of_openai = listed.iter().filter(|model| model["provider"] == "openai");
     let expected = json!({
         "provider": "openai", "id": "a", "name": "A",
-        "contextWindow": 500_000, "compactAt": 450_000, "efforts": ["high", "persistent"],
+        "contextWindow": 500_000, "compactAt": 450_000, "more": false, "efforts": ["high", "persistent"],
     });
     assert_eq!(of_openai.collect::<Vec<_>>(), [&expected]);
 }

@@ -1,4 +1,5 @@
 mod anthropic;
+mod catalog;
 mod events;
 mod growing;
 mod message;
@@ -8,11 +9,12 @@ mod scripted;
 mod setup;
 
 pub use anthropic::Anthropic;
+pub use catalog::{Catalog, Source};
 pub use growing::Growing;
 pub use message::*;
 pub use openai::{OpenAi, PERSISTENT, Plan, chatgpt};
 pub use provider::{
-    Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Remedy, Request,
+    Answer, CallError, Http, HttpRequest, HttpResponse, Model, Price, Provider, Remedy, Request,
 };
 pub use scripted::{Scripted, Turn};
 pub use setup::Setup;

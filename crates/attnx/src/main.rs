@@ -5,6 +5,7 @@ use clap::{Args, Parser};
 use host::account;
 use tokio::runtime::Builder;
 
+mod catalog;
 mod host;
 mod printer;
 mod run;
@@ -17,8 +18,14 @@ mod sign_in;
 enum Command {
     Run(Run),
     Serve(Serve),
-    /// List the models to choose from, as JSON.
-    Models,
+    /// List OpenAI and Anthropic models as JSON, without using the network.
+    Models {
+        /// Include OpenCode Go and pay as you go. Older clients cannot connect OpenCode.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Refresh the model catalog. Use API keys from the environment to check which models they cover.
+    Refresh,
     /// Sign in with ChatGPT, and have OpenAI's models answer on your ChatGPT plan.
     SignIn,
     /// Sign out of ChatGPT.
@@ -61,8 +68,12 @@ fn main() -> ExitCode {
             serve::serve(&session).await?;
             Ok(ExitCode::SUCCESS)
         }),
-        Command::Models => block_on(async {
-            println!("{}", serde_json::json!(host::models().await?));
+        Command::Models { all } => host::models(all).map(|models| {
+            println!("{}", serde_json::json!(models));
+            ExitCode::SUCCESS
+        }),
+        Command::Refresh => block_on(async {
+            println!("{}", serde_json::json!(catalog::refresh().await?));
             Ok(ExitCode::SUCCESS)
         }),
         Command::SignIn => account().and_then(|account| block_on(sign_in::sign_in(account))),
