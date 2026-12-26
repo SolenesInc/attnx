@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::Reported;
 use super::input::{TextSignature, call_id};
 use crate::message::{AssistantMessage, Block, ToolCall, Usage};
 use crate::provider::{Answer, CallError};
+use crate::refusal::{Report, Service};
 
 #[derive(Deserialize)]
 #[serde(tag = "type")]
@@ -35,13 +35,9 @@ pub(super) enum Event {
     #[serde(rename = "response.completed", alias = "response.incomplete")]
     Completed { response: Response },
     #[serde(rename = "response.failed")]
-    Failed { response: Response },
+    Failed { response: Box<Report> },
     #[serde(rename = "error")]
-    Error {
-        error: Option<Reported>,
-        code: Option<String>,
-        message: Option<String>,
-    },
+    Error(Box<Report>),
     #[serde(other)]
     Other,
 }
@@ -93,7 +89,6 @@ pub(super) struct Response {
     id: Option<String>,
     status: Option<String>,
     usage: Option<Tokens>,
-    error: Option<Reported>,
     incomplete_details: Option<Incomplete>,
 }
 
@@ -147,7 +142,12 @@ pub(super) struct Reader {
 
 impl Reader {
     /// Adds the event to the answer. Returns whether the answer is whole.
-    pub fn read(&mut self, event: Event, answer: &Answer) -> Result<bool, CallError> {
+    pub fn read(
+        &mut self,
+        event: Event,
+        answer: &Answer,
+        service: Service,
+    ) -> Result<bool, CallError> {
         match event {
             Event::Added(ItemAt { output_index, item }) => {
                 if let Some(block) = block(item) {
@@ -196,21 +196,9 @@ impl Reader {
                     None => drop(add(answer, whole)),
                 }
             }
-            Event::Completed { response } => return self.complete(response, answer),
-            Event::Failed { response } => {
-                return Err(response.error.unwrap_or_default().in_stream());
-            }
-            Event::Error {
-                error,
-                code,
-                message,
-            } => {
-                let flat = Reported {
-                    code,
-                    kind: None,
-                    message,
-                };
-                return Err(error.unwrap_or(flat).in_stream());
+            Event::Completed { response } => return self.complete(response, answer, service),
+            Event::Failed { response } | Event::Error(response) => {
+                return Err(response.in_stream(service));
             }
             Event::Other => {}
         }
@@ -223,19 +211,24 @@ impl Reader {
         }
     }
 
-    fn complete(&self, response: Response, answer: &Answer) -> Result<bool, CallError> {
+    fn complete(
+        &self,
+        response: Response,
+        answer: &Answer,
+        service: Service,
+    ) -> Result<bool, CallError> {
         let reason = response.incomplete_details.and_then(|why| why.reason);
         let incomplete = response.status.as_deref() == Some("incomplete");
         let cut_short = incomplete && reason.as_deref() == Some("max_output_tokens");
         if incomplete && !cut_short {
             let reason = reason.unwrap_or_else(|| "it gave no reason".into());
-            let message = format!("OpenAI ended the answer early: {reason}");
+            let message = format!("{} ended the answer early: {reason}", service.name());
             return Err(CallError::lasting(message));
         }
         answer.change(|message| {
             let is_call = |at: &usize| matches!(message.content[*at], Block::ToolCall(_));
             if !cut_short && self.open.values().any(is_call) {
-                let cut = "OpenAI's answer ended inside a tool call";
+                let cut = format!("{}'s answer ended inside a tool call", service.name());
                 return Err(CallError::passing(cut));
             }
             message.response_id = response.id;

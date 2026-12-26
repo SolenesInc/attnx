@@ -20,7 +20,7 @@ use crate::documents::{
 };
 use crate::generation;
 use crate::host::{Host, ModelCall};
-use crate::runs::{self, Outcome};
+use crate::runs::{self, Cause, Outcome};
 
 /// How many characters of a tool's result the summary is made from. pi-durable takes as many.
 const RESULT: usize = 2000;
@@ -111,13 +111,13 @@ impl Task for Compaction {
         let settings = settings.unwrap_or_default();
         let (service, ModelRef { provider, model }) = match self.0.model(&settings) {
             Ok(found) => found,
-            Err(why) => return self.fail(run, RunEnd::NoModel, why, None).await,
+            Err(why) => return self.fail(run, Cause::Run(RunEnd::NoModel), why, None).await,
         };
         let context = Context::of(session, conversation).await?;
         let Some(cut) = context.cut() else {
             let why = "The conversation is too short to be compacted.";
             return self
-                .fail(run, RunEnd::NothingToCompact, why.into(), None)
+                .fail(run, Cause::Run(RunEnd::NothingToCompact), why.into(), None)
                 .await;
         };
         run.commit(async |tx| {
@@ -163,7 +163,7 @@ impl Task for Compaction {
                     .await
             }
             (Err(error), None) => {
-                let end = generation::end(remedy);
+                let end = generation::end(remedy, session.now());
                 self.fail(run, end, error.message, Some(message)).await
             }
         }
@@ -173,7 +173,7 @@ impl Task for Compaction {
         let reason = run.input().reason;
         let mut ended = Ended::default();
         run.commit(async |tx| {
-            let outcome = |_| Outcome::Failed(RunEnd::Aborted, None);
+            let outcome = |_| Outcome::Failed(Cause::Run(RunEnd::Aborted), None);
             let entry = NewEntry::default();
             let end = CompactionEnd::Aborted;
             ended = finish(tx, run.record(), reason, entry, end, outcome).await?;
@@ -198,7 +198,7 @@ impl Task for Compaction {
             input.map_err(|error| SessionError::Rejected(error.to_string()))?;
         let why = error.message.clone();
         let end = CompactionEnd::Failed { why: why.clone() };
-        let outcome = |_| Outcome::Failed(RunEnd::Faulted, Some(why));
+        let outcome = |_| Outcome::Failed(Cause::Run(RunEnd::Faulted), Some(why));
         let ended = finish(tx, task, input.reason, NewEntry::default(), end, outcome).await?;
         self.report(task.conversation_id, ended);
         Ok(())
@@ -283,7 +283,7 @@ impl Compaction {
     async fn fail(
         &self,
         run: &Run<Self>,
-        end: RunEnd,
+        end: Cause,
         why: String,
         answer: Option<AssistantMessage>,
     ) -> Ran {

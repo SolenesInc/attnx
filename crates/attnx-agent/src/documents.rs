@@ -285,7 +285,27 @@ pub enum SlotStatus {
 pub struct RunFailure {
     pub reason: RunEnd,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_failure: Option<ModelFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// Why asking the same model again would not help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ModelFailure {
+    KeyRefused,
+    Limit {
+        /// Milliseconds since 1970, only when the provider gave a time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<u64>,
+    },
+    NoCredit,
+    NotOffered,
 }
 
 impl Slot {
@@ -435,6 +455,9 @@ pub enum CompactionEnd {
 #[serde(rename_all = "camelCase")]
 pub struct RunReport {
     pub end: RunEnd,
+    /// More about a modelError or a signedOut. Clients of protocol 1 can still use `end` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ModelFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// How many times the model called tools.

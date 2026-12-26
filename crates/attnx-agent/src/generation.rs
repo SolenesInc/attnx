@@ -7,7 +7,7 @@ use attnx_kernel::{
     TaskOwner, TaskRecord, Tx,
 };
 use attnx_models::{
-    Answer, AssistantMessage, CallError, Message, Remedy, Request, Setup, StopReason,
+    Answer, AssistantMessage, CallError, Message, Remedy, Request, Reset, Setup, StopReason,
 };
 use attnx_telemetry::{Event, Resumed, RunEnd};
 use serde::{Deserialize, Serialize};
@@ -15,10 +15,12 @@ use serde_json::from_value;
 
 use crate::compaction::{Compaction, CompactionInput};
 use crate::context::{self, Context};
-use crate::documents::{Attempt, CompactionReason, Live, ModelRef, Retry, Settings, Slot};
+use crate::documents::{
+    Attempt, CompactionReason, Live, ModelFailure, ModelRef, Retry, Settings, Slot,
+};
 use crate::host::{Host, ModelCall};
 use crate::progress::show_while;
-use crate::runs::{self, Outcome};
+use crate::runs::{self, Cause, Outcome};
 use crate::tool::{ToolInput, ToolTask};
 
 /// How often a failed answer is tried again, and how long the first wait is. Each wait doubles.
@@ -91,7 +93,7 @@ impl Task for Generation {
         let (mut ended, mut started) = (None, false);
         run.commit(async |tx| {
             runs::keep_partial(tx, conversation).await?;
-            let outcome = Outcome::Failed(RunEnd::Aborted, None);
+            let outcome = Outcome::Failed(Cause::Run(RunEnd::Aborted), None);
             ended = runs::end(tx, conversation, outcome).await?;
             // The abort took back what waited then, so these messages were sent after it.
             started = runs::start_next(tx, conversation).await?;
@@ -113,7 +115,7 @@ impl Task for Generation {
     ) -> Result<(), SessionError> {
         let conversation = task.conversation_id;
         runs::keep_partial(tx, conversation).await?;
-        let outcome = Outcome::Failed(RunEnd::Faulted, Some(error.message.clone()));
+        let outcome = Outcome::Failed(Cause::Run(RunEnd::Faulted), Some(error.message.clone()));
         let ended = runs::end(tx, conversation, outcome).await?;
         self.0.report_run(conversation, ended, false);
         Ok(())
@@ -128,7 +130,7 @@ impl Generation {
         let settings = settings.unwrap_or_default();
         let (service, ModelRef { provider, model }) = match self.0.model(&settings) {
             Ok(found) => found,
-            Err(why) => return self.fail(run, RunEnd::NoModel, why, None).await,
+            Err(why) => return self.fail(run, Cause::Run(RunEnd::NoModel), why, None).await,
         };
         let context = Context::of(session, conversation).await?;
         let mut messages = context.messages();
@@ -137,7 +139,7 @@ impl Generation {
         if !matches!(last, Some(Message::User(_) | Message::ToolResult(_))) {
             let why = "The conversation has nothing to answer.";
             return self
-                .fail(run, RunEnd::NothingToAnswer, why.into(), None)
+                .fail(run, Cause::Run(RunEnd::NothingToAnswer), why.into(), None)
                 .await;
         }
         let began = session.now();
@@ -245,7 +247,7 @@ impl Generation {
     }
 
     async fn compacted(&self, run: &Run<Self>, task: TaskId, next: Try) -> Ran {
-        let mut end = RunEnd::ModelError;
+        let mut end = Cause::Run(RunEnd::ModelError);
         let why = match run.session().wait_for_task(task).await? {
             TaskOutcome::Completed { .. } => {
                 run.commit(async |_| Ok::<_, SessionError>(Step::Go(At::Prepare(next))))
@@ -285,7 +287,10 @@ impl Generation {
         }
         match wait(this.attempt, Remedy::Wait(0)) {
             Some(wait) => self.retry(run, this, wait, why.into(), None).await,
-            None => self.fail(run, RunEnd::Interrupted, why.into(), None).await,
+            None => {
+                self.fail(run, Cause::Run(RunEnd::Interrupted), why.into(), None)
+                    .await
+            }
         }
     }
 
@@ -299,7 +304,10 @@ impl Generation {
         let why = message.error_message.clone().unwrap_or_default();
         match wait(this.attempt, remedy) {
             Some(wait) => self.retry(run, this, wait, why, Some(message)).await,
-            None => self.fail(run, end(remedy), why, Some(message)).await,
+            None => {
+                self.fail(run, end(remedy, run.session().now()), why, Some(message))
+                    .await
+            }
         }
     }
 
@@ -338,7 +346,7 @@ impl Generation {
     async fn fail(
         &self,
         run: &Run<Self>,
-        end: RunEnd,
+        end: Cause,
         why: String,
         message: Option<AssistantMessage>,
     ) -> Ran {
@@ -430,17 +438,33 @@ impl Generation {
 }
 
 /// How a run ends whose call failed for good.
-pub(crate) fn end(remedy: Remedy) -> RunEnd {
+pub(crate) fn end(remedy: Remedy, now: u64) -> Cause {
     match remedy {
-        Remedy::SignIn => RunEnd::SignedOut,
-        _ => RunEnd::ModelError,
+        Remedy::SignIn => Cause::Run(RunEnd::SignedOut),
+        Remedy::KeyRefused => Cause::Model(ModelFailure::KeyRefused),
+        Remedy::NoCredit => Cause::Model(ModelFailure::NoCredit),
+        Remedy::NotOffered => Cause::Model(ModelFailure::NotOffered),
+        Remedy::RateLimit(wait) => {
+            let resets_at = (wait > 0).then(|| now.checked_add(wait)).flatten();
+            Cause::Model(ModelFailure::Limit { resets_at })
+        }
+        Remedy::Limit(reset) => {
+            let resets_at = reset.and_then(|reset| match reset {
+                Reset::At(at) => Some(at),
+                Reset::After(wait) => now.checked_add(wait),
+            });
+            Cause::Model(ModelFailure::Limit { resets_at })
+        }
+        _ => Cause::Run(RunEnd::ModelError),
     }
 }
 
 /// How long to wait before a failed call is made again. None when it is not.
 pub(crate) fn wait(attempt: u32, remedy: Remedy) -> Option<u64> {
     match remedy {
-        Remedy::Wait(least) if attempt <= RETRIES && least <= LONGEST_WAIT => {
+        Remedy::Wait(least) | Remedy::RateLimit(least)
+            if attempt <= RETRIES && least <= LONGEST_WAIT =>
+        {
             Some((FIRST_WAIT << (attempt - 1)).max(least))
         }
         _ => None,

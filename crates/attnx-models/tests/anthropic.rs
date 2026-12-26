@@ -200,12 +200,12 @@ fn only_an_error_that_can_pass_is_tried_again() {
         (
             "rate_limit",
             "Slow down. (rate_limit_error)",
-            Remedy::Wait(1500),
+            Remedy::RateLimit(1500),
         ),
         (
             "spend_limit",
             "The spend limit is reached. (rate_limit_error)",
-            Remedy::None,
+            Remedy::Limit(Some(Reset::After(1500))),
         ),
         (
             "stream_failed",
@@ -221,7 +221,7 @@ fn only_an_error_that_can_pass_is_tried_again() {
         (
             "wrong_key",
             "invalid x-api-key (authentication_error)",
-            Remedy::SignIn,
+            Remedy::KeyRefused,
         ),
         (
             "refusal",

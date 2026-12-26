@@ -7,7 +7,8 @@ use futures::future::LocalBoxFuture;
 
 use crate::catalog::{Api, Catalog, Source};
 use crate::provider::{Answer, CallError, Http, Model, Provider, Request};
-use crate::{anthropic, openai};
+use crate::refusal::Service;
+use crate::{Remedy, anthropic, openai};
 
 #[derive(Clone)]
 pub struct OpenCode {
@@ -60,11 +61,10 @@ impl OpenCode {
     async fn call(&self, request: Request, answer: &Answer) -> Result<(), CallError> {
         let source = self.source;
         let Some(facts) = self.catalog.facts(source, &request.model) else {
-            return Err(CallError::lasting(format!(
-                "OpenCode does not offer {}/{}.",
-                self.name(),
-                request.model
-            )));
+            return Err(CallError::new(
+                format!("OpenCode does not offer {}/{}.", self.name(), request.model),
+                Remedy::NotOffered,
+            ));
         };
         let base = Self::base(&self.root, source);
         let session = request.session.clone();
@@ -87,8 +87,8 @@ impl OpenCode {
         ]);
         let response = self.http.send(post).await.map_err(CallError::passing)?;
         match facts.api {
-            Api::Responses => openai::read(response, answer).await,
-            Api::Messages => anthropic::read(response, answer).await,
+            Api::Responses => openai::read(response, answer, Service::OpenCode).await,
+            Api::Messages => anthropic::read(response, answer, Service::OpenCode).await,
         }
     }
 }

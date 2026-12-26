@@ -142,10 +142,27 @@ pub enum Remedy {
     None,
     /// To make the same call again, after at least so many milliseconds.
     Wait(u64),
+    /// A rate limit that may pass after this many milliseconds.
+    RateLimit(u64),
     /// To send less. The conversation is longer than the model can read.
     Shorten,
     /// To sign in, or to give another key. The provider does not know who asks.
     SignIn,
+    /// To give a different API key. A missing key is not a refused one.
+    KeyRefused,
+    /// To wait for a plan or budget to reset, not to retry this request.
+    Limit(Option<Reset>),
+    /// To add credit.
+    NoCredit,
+    /// To choose another model.
+    NotOffered,
+}
+
+/// When a spending or usage limit resets, in milliseconds since 1970 or from the refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reset {
+    At(u64),
+    After(u64),
 }
 
 impl CallError {

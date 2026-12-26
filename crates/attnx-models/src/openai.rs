@@ -9,31 +9,18 @@ use std::rc::Rc;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{Catalog, Facts, Source};
 use crate::events::Events;
 use crate::provider::{
-    Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Remedy, Request,
+    Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Request,
 };
+use crate::refusal::Service;
 use crate::setup::Setup;
 
 /// The status for a request with a key or a token that OpenAI does not know.
 const UNKNOWN: u16 = 401;
-const TOO_LONG: &str = "context_length_exceeded";
-/// The code for a plan that has nothing left for now, or for this program.
-const PLAN_USED_UP: &str = "subscription_sharing_usage_limit_exceeded";
-/// Codes of errors that the same request would meet again.
-const LASTING: [&str; 7] = [
-    PLAN_USED_UP,
-    "subscription_sharing_workplace_individual_usage_limit_exceeded",
-    "insufficient_quota",
-    "usage_limit_reached",
-    "usage_not_included",
-    "invalid_prompt",
-    "cyber_policy",
-];
 
 /// Has GPT-6.3 Astra work for as long as a task asks for. Only a plan offers it here: on a key it needs
 /// OpenAI's own clock (https://developers.openai.com/api/docs/guides/persistent-reasoning), which a plan
@@ -135,7 +122,11 @@ impl OpenAi {
                 }
             }
         };
-        read(response, answer).await
+        let service = match self.payer {
+            Payer::Key(_) => Service::OpenAi,
+            Payer::Plan(_) => Service::ChatGpt,
+        };
+        read(response, answer, service).await
     }
 }
 
@@ -172,20 +163,25 @@ fn post(
     }
 }
 
-pub(crate) async fn read(response: HttpResponse, answer: &Answer) -> Result<(), CallError> {
+pub(crate) async fn read(
+    response: HttpResponse,
+    answer: &Answer,
+    service: Service,
+) -> Result<(), CallError> {
     if response.status != 200 {
-        return Err(refused(response).await);
+        return Err(service.refused(response).await);
     }
     let mut events = Events::new(response.body);
     let mut stream = stream::Reader::default();
     while let Some(event) = events.next().await.map_err(CallError::passing)? {
-        let event = serde_json::from_str(&event)
-            .map_err(|error| CallError::passing(format!("OpenAI sent no event: {error}")))?;
-        if stream.read(event, answer)? {
+        let event = serde_json::from_str(&event).map_err(|error| {
+            CallError::passing(format!("{} sent no event: {error}", service.name()))
+        })?;
+        if stream.read(event, answer, service)? {
             return Ok(());
         }
     }
-    let cut = "OpenAI's stream ended before the answer did";
+    let cut = format!("{}'s stream ended before the answer did", service.name());
     Err(CallError::passing(cut))
 }
 
@@ -314,70 +310,4 @@ fn complete(schema: &mut Value) {
         Value::Array(schemas) => schemas.iter_mut().for_each(complete),
         _ => {}
     }
-}
-
-/// An error as OpenAI describes it, in the body of a response or in its stream.
-#[derive(Debug, Default, Deserialize)]
-struct Reported {
-    code: Option<String>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    message: Option<String>,
-}
-
-impl Reported {
-    /// What helps, when `otherwise` helps against an error that attnx does not know.
-    fn remedy(&self, otherwise: Remedy) -> Remedy {
-        let names = [&self.code, &self.kind];
-        let is = |known: &[&str]| {
-            let mut names = names.into_iter().flatten();
-            names.any(|name| known.contains(&name.as_str()))
-        };
-        match () {
-            () if is(&[TOO_LONG]) => Remedy::Shorten,
-            () if is(&LASTING) => Remedy::None,
-            () => otherwise,
-        }
-    }
-
-    fn describe(&self, otherwise: &str) -> String {
-        let message = self.message.as_deref().unwrap_or(otherwise);
-        match self.code.as_ref().or(self.kind.as_ref()) {
-            Some(code) if code == PLAN_USED_UP => format!(
-                "OpenAI: {message} ({code}). See what is left, and set limits, at \
-                 https://chatgpt.com/settings/usage"
-            ),
-            Some(code) => format!("OpenAI: {message} ({code})"),
-            None => format!("OpenAI: {message}"),
-        }
-    }
-
-    /// The error of a stream that had begun.
-    fn in_stream(&self) -> CallError {
-        let message = self.describe("the answer failed");
-        CallError::new(message, self.remedy(Remedy::Wait(0)))
-    }
-}
-
-async fn refused(mut response: HttpResponse) -> CallError {
-    #[derive(Default, Deserialize)]
-    struct Body {
-        error: Option<Reported>,
-        /// All that a plan says when it does not take a request.
-        detail: Option<String>,
-    }
-    let body = response.whole_body().await;
-    let status = response.status;
-    let Body { error, detail } = serde_json::from_slice(&body).unwrap_or_default();
-    let reported = error.unwrap_or(Reported {
-        message: detail,
-        ..Reported::default()
-    });
-    let otherwise = match status {
-        408 | 409 | 429 | 500.. => Remedy::Wait(response.retry_after()),
-        UNKNOWN => Remedy::SignIn,
-        _ => Remedy::None,
-    };
-    let message = reported.describe(&format!("the request was refused with status {status}"));
-    CallError::new(message, reported.remedy(otherwise))
 }

@@ -4,10 +4,10 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-use super::Reported;
 use super::input::Seal;
 use crate::message::{AssistantMessage, Block, ToolCall, Usage};
 use crate::provider::{Answer, CallError};
+use crate::refusal::{Report, Service};
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -32,9 +32,7 @@ pub(super) enum Event {
         usage: Tokens,
     },
     MessageStop,
-    Error {
-        error: Reported,
-    },
+    Error(Box<Report>),
     #[serde(other)]
     Other,
 }
@@ -146,7 +144,12 @@ pub(super) struct Reader {
 
 impl Reader {
     /// Adds the event to the answer. Returns whether the answer is whole.
-    pub fn read(&mut self, event: Event, answer: &Answer) -> Result<bool, CallError> {
+    pub fn read(
+        &mut self,
+        event: Event,
+        answer: &Answer,
+        service: Service,
+    ) -> Result<bool, CallError> {
         match event {
             Event::MessageStart { message } => answer.change(|answer| {
                 answer.response_id = message.id;
@@ -179,21 +182,22 @@ impl Reader {
                 self.ending = delta;
                 answer.change(|answer| usage.count(&mut answer.usage));
             }
-            Event::MessageStop => return self.end(answer),
-            Event::Error { error } => return Err(error.in_stream()),
+            Event::MessageStop => return self.end(answer, service),
+            Event::Error(report) => return Err(report.in_stream(service)),
             Event::Other => {}
         }
         Ok(false)
     }
 
-    fn end(&self, answer: &Answer) -> Result<bool, CallError> {
+    fn end(&self, answer: &Answer, service: Service) -> Result<bool, CallError> {
         let reason = self.ending.stop_reason.as_deref();
         if reason == Some("refusal") {
             let details = self.ending.stop_details.as_ref();
             let category = details.and_then(|details| details.category.as_deref());
             let explanation = details.and_then(|details| details.explanation.as_deref());
             return Err(CallError::lasting(format!(
-                "Anthropic: {} ({})",
+                "{}: {} ({})",
+                service.name(),
                 explanation.unwrap_or("the model refused to answer"),
                 category.unwrap_or("refusal"),
             )));

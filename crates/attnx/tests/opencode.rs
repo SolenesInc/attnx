@@ -41,11 +41,8 @@ fn session(service: &Service, path: &str) -> String {
 fn ask(client: &mut Client, request: &str, text: &str) -> Vec<Value> {
     client.ask(request, text);
     let lines = client.until(is_idle);
-    let end = lines
-        .iter()
-        .find(|line| line["item"]["kind"] == "end")
-        .unwrap();
-    assert_eq!(end["item"]["end"], "answered", "{end}");
+    let end = ending(&lines);
+    assert_eq!(end["end"], "answered", "{end}");
     lines
 }
 
@@ -236,4 +233,101 @@ fn go_compacts_on_the_same_session_without_requesting_cache_storage() {
     let summary = service.requests.iter().last().unwrap();
     assert!(summary.get("prompt_cache_key").is_none());
     assert!(summary.get("prompt_cache_options").is_none());
+}
+
+fn ending(lines: &[Value]) -> &Value {
+    &lines
+        .iter()
+        .find(|line| line["item"]["kind"] == "end")
+        .unwrap()["item"]
+}
+
+#[test]
+fn a_refusal_keeps_the_protocol_one_end_and_survives_reopening() {
+    let go = "deepseek-v4.1-flash";
+    let claude = "claude-haiku-5-5";
+    let refused = |status, kind| {
+        Reply::Refuse(
+            status,
+            json!({"error":{"type":kind, "message":"Their words"}}),
+        )
+    };
+    let budget = json!({"type":"error", "error":{"type":"BudgetLimitError", "message":"Their words"},
+        "metadata":{"coverage":"models", "resetsAt":"2026-11-01T00:00:00.000Z"}});
+    let limit = json!({"type":"response.failed", "response":{"error":{"type":"GoUsageLimitError", "message":"Their words"}}});
+    for (model, reply, failure) in [
+        (
+            go,
+            refused(401, "authentication_error"),
+            json!({"kind":"keyRefused"}),
+        ),
+        (
+            claude,
+            refused(403, "RegionError"),
+            json!({"kind":"notOffered"}),
+        ),
+        (go, refused(402, "server_error"), json!({"kind":"noCredit"})),
+        (
+            claude,
+            refused(429, "CreditLimitExceeded"),
+            json!({"kind":"noCredit"}),
+        ),
+        (
+            go,
+            refused(429, "GoUsageLimitError"),
+            json!({"kind":"limit"}),
+        ),
+        (
+            claude,
+            Reply::Refuse(429, budget.clone()),
+            json!({"kind":"limit", "resetsAt":1793491200000_u64}),
+        ),
+        (
+            claude,
+            Reply::Whole(vec![budget]),
+            json!({"kind":"limit", "resetsAt":1793491200000_u64}),
+        ),
+        (go, Reply::Whole(vec![limit]), json!({"kind":"limit"})),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let service = Service::new([reply]);
+        let setup = setup(&folder, "opencode-go", model);
+        let mut client = open(&folder, &service, setup.clone());
+        client.until(is_idle);
+        client.ask("r1", "Go");
+        let lines = client.until(is_idle);
+        let end = ending(&lines);
+        let old = if failure["kind"] == "keyRefused" {
+            "signedOut"
+        } else {
+            "modelError"
+        };
+        assert_eq!(end["end"], old, "{end}");
+        assert_eq!(end["failure"], failure, "{end}");
+        assert!(
+            end["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("OpenCode: Their words")
+        );
+        assert!(!lines.iter().any(|line| line.get("retry").is_some()));
+        drop(client.commands.take());
+        assert!(client.attnx.wait().unwrap().success());
+        let mut reopened = open(&folder, &service, setup);
+        assert_eq!(ending(&reopened.until(is_idle)), end);
+    }
+}
+
+#[test]
+fn an_opencode_model_without_facts_is_not_sent_to_a_guessed_endpoint() {
+    let folder = tempfile::tempdir().unwrap();
+    let service = Service::new([]);
+    let mut client = open(&folder, &service, setup(&folder, "opencode", "gone"));
+    client.until(is_idle);
+    client.ask("r1", "Go");
+    let lines = client.until(is_idle);
+    let end = ending(&lines);
+    assert_eq!(end["end"], "modelError");
+    assert_eq!(end["failure"], json!({"kind":"notOffered"}));
+    assert!(service.requests.try_recv().is_err());
 }

@@ -152,13 +152,13 @@ fn only_an_error_that_can_pass_is_tried_again() {
             "rate_limit",
             "gpt-6-luna",
             "OpenAI: Rate limit reached. (rate_limit_exceeded)",
-            Remedy::Wait(1500),
+            Remedy::RateLimit(1500),
         ),
         (
             "usage_limit",
             "gpt-5.5",
             "OpenAI: The usage limit has been reached (usage_limit_reached)",
-            Remedy::None,
+            Remedy::Limit(Some(Reset::After(1500))),
         ),
         (
             "empty_400",
@@ -220,7 +220,7 @@ fn an_error_of_a_plan_says_what_helps() {
             "plan_used_up",
             "OpenAI: Usage limit reached. (subscription_sharing_usage_limit_exceeded). See what is \
              left, and set limits, at https://chatgpt.com/settings/usage",
-            Remedy::None,
+            Remedy::Limit(Some(Reset::At(1_793_491_200_000))),
         ),
         (
             "plan_unknown_now",

@@ -6,6 +6,7 @@ mod message;
 mod openai;
 mod opencode;
 mod provider;
+mod refusal;
 mod scripted;
 mod setup;
 
@@ -17,6 +18,7 @@ pub use openai::{OpenAi, PERSISTENT, Plan, chatgpt};
 pub use opencode::OpenCode;
 pub use provider::{
     Answer, CallError, Http, HttpRequest, HttpResponse, Model, Price, Provider, Remedy, Request,
+    Reset,
 };
 pub use scripted::{Scripted, Turn};
 pub use setup::Setup;

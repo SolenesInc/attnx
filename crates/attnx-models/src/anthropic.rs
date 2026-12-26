@@ -7,14 +7,14 @@ use std::rc::Rc;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::catalog::{Catalog, Facts, Source};
 use crate::events::Events;
 use crate::provider::{
-    Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Remedy, Request,
+    Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Request,
 };
+use crate::refusal::Service;
 use input::Conversation;
 
 /// Tools that change in the middle of a conversation, and what happens to thinking that no longer
@@ -61,7 +61,7 @@ impl Anthropic {
         let url = format!("{}/v1/messages", self.base.trim_end_matches('/'));
         let post = messages(url, &self.key, source, request, facts);
         let response = self.http.send(post).await.map_err(CallError::passing)?;
-        read(response, answer).await
+        read(response, answer, Service::Anthropic).await
     }
 }
 
@@ -88,20 +88,25 @@ pub(crate) fn messages(
     }
 }
 
-pub(crate) async fn read(response: HttpResponse, answer: &Answer) -> Result<(), CallError> {
+pub(crate) async fn read(
+    response: HttpResponse,
+    answer: &Answer,
+    service: Service,
+) -> Result<(), CallError> {
     if response.status != 200 {
-        return Err(refused(response).await);
+        return Err(service.refused(response).await);
     }
     let mut events = Events::new(response.body);
     let mut stream = stream::Reader::default();
     while let Some(event) = events.next().await.map_err(CallError::passing)? {
-        let event = serde_json::from_str(&event)
-            .map_err(|error| CallError::passing(format!("Anthropic sent no event: {error}")))?;
-        if stream.read(event, answer)? {
+        let event = serde_json::from_str(&event).map_err(|error| {
+            CallError::passing(format!("{} sent no event: {error}", service.name()))
+        })?;
+        if stream.read(event, answer, service)? {
             return Ok(());
         }
     }
-    let cut = "Anthropic's stream ended before the answer did";
+    let cut = format!("{}'s stream ended before the answer did", service.name());
     Err(CallError::passing(cut))
 }
 
@@ -171,74 +176,4 @@ fn body(request: &Request, source: Source, facts: Option<&Facts>) -> Value {
         body["output_config"] = json!({"effort": effort});
     }
     body
-}
-
-/// An error as Anthropic describes it, in the body of a response or in its stream.
-#[derive(Debug, Default, Deserialize)]
-struct Reported {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    message: Option<String>,
-    details: Option<Details>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Details {
-    error_code: Option<String>,
-}
-
-impl Reported {
-    /// What helps, when `otherwise` helps against an error that attnx does not know.
-    fn remedy(&self, otherwise: Remedy) -> Remedy {
-        let code = self
-            .details
-            .as_ref()
-            .and_then(|more| more.error_code.as_ref());
-        // Nothing but its words tells this error from other bad requests. Were they to change, the
-        // person would read them, and could still have the conversation compacted.
-        let is_too_long = |words: &String| words.contains("prompt is too long");
-        match () {
-            () if self.message.as_ref().is_some_and(is_too_long) => Remedy::Shorten,
-            () if self.kind.as_deref() == Some("request_too_large") => Remedy::Shorten,
-            () if code.is_some_and(|code| code == "enforced_spend_limit_reached") => Remedy::None,
-            () => otherwise,
-        }
-    }
-
-    fn describe(&self, otherwise: &str) -> String {
-        let message = self.message.as_deref().unwrap_or(otherwise);
-        match &self.kind {
-            Some(kind) => format!("Anthropic: {message} ({kind})"),
-            None => format!("Anthropic: {message}"),
-        }
-    }
-
-    /// The error of a stream that had begun.
-    fn in_stream(&self) -> CallError {
-        let message = self.describe("the answer failed");
-        CallError::new(message, self.remedy(Remedy::Wait(0)))
-    }
-}
-
-async fn refused(mut response: HttpResponse) -> CallError {
-    #[derive(Deserialize)]
-    struct Body {
-        error: Reported,
-    }
-    let body = response.whole_body().await;
-    let reported =
-        serde_json::from_slice(&body).map_or_else(|_| Reported::default(), |body: Body| body.error);
-    let status = response.status;
-    let can_pass = match response.header("x-should-retry") {
-        Some("true") => true,
-        Some("false") => false,
-        _ => matches!(status, 408 | 409 | 429 | 500..),
-    };
-    let otherwise = match can_pass {
-        true => Remedy::Wait(response.retry_after()),
-        false if status == 401 => Remedy::SignIn,
-        false => Remedy::None,
-    };
-    let message = reported.describe(&format!("the request was refused with status {status}"));
-    CallError::new(message, reported.remedy(otherwise))
 }

@@ -6,12 +6,13 @@ use attnx_kernel::{
 };
 use attnx_models::{AssistantMessage, Message, StopReason, Usage, UserMessage};
 use attnx_telemetry::RunEnd;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::compaction::{Compaction, CompactionInput};
 use crate::documents::{
-    Ask, Attempt, CompactionReason, Inbox, Live, LiveCompaction, LiveRun, Mode, Note, Queued,
-    RunFailure, RunReport, Totals,
+    Ask, Attempt, CompactionReason, Inbox, Live, LiveCompaction, LiveRun, Mode, ModelFailure, Note,
+    Queued, RunFailure, RunReport, Totals,
 };
 use crate::generation::{Generation, GenerationInput};
 
@@ -19,7 +20,28 @@ pub(crate) enum Outcome {
     Answered(EntryId),
     /// With the summary.
     Compacted(EntryId),
-    Failed(RunEnd, Option<String>),
+    Failed(Cause, Option<String>),
+}
+
+/// The cause also travels from a failed summary to the run that asked for it. Earlier releases
+/// stored just the RunEnd in TaskError.detail.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Cause {
+    Run(RunEnd),
+    Model(ModelFailure),
+}
+
+impl Cause {
+    fn split(self) -> (RunEnd, Option<ModelFailure>) {
+        match self {
+            Self::Run(end) => (end, None),
+            Self::Model(ModelFailure::KeyRefused) => {
+                (RunEnd::SignedOut, Some(ModelFailure::KeyRefused))
+            }
+            Self::Model(failure) => (RunEnd::ModelError, Some(failure)),
+        }
+    }
 }
 
 pub(crate) async fn is_busy(
@@ -233,16 +255,18 @@ pub(crate) async fn end(
     let Some(run) = clear(live) else {
         return Ok(None);
     };
-    let (end, detail, settlement) = match outcome {
-        Outcome::Answered(entry) => (RunEnd::Answered, None, Settlement::Answered(entry)),
-        Outcome::Compacted(entry) => (RunEnd::Compacted, None, Settlement::Answered(entry)),
-        Outcome::Failed(reason, detail) => {
+    let (end, failure, detail, settlement) = match outcome {
+        Outcome::Answered(entry) => (RunEnd::Answered, None, None, Settlement::Answered(entry)),
+        Outcome::Compacted(entry) => (RunEnd::Compacted, None, None, Settlement::Answered(entry)),
+        Outcome::Failed(cause, detail) => {
+            let (reason, failure) = cause.split();
             let settlement = unanswered(&name(reason), detail.as_deref());
             live.failure = Some(RunFailure {
                 reason,
+                model_failure: failure,
                 detail: detail.clone(),
             });
-            (reason, detail, settlement)
+            (reason, failure, detail, settlement)
         }
     };
     for input in run.inputs {
@@ -250,6 +274,7 @@ pub(crate) async fn end(
     }
     let report = RunReport {
         end,
+        failure,
         detail,
         rounds: run.rounds,
         milliseconds: now.saturating_sub(run.started_at),

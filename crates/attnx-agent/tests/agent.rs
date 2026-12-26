@@ -5,7 +5,7 @@ mod lab;
 use std::rc::Rc;
 
 use attnx_agent::*;
-use attnx_kernel::{Delivery, EntryRecord, NewEntry, SessionError, SubmissionId};
+use attnx_kernel::{Clock, Delivery, EntryRecord, NewEntry, SessionError, SubmissionId};
 use attnx_models::*;
 use attnx_telemetry::{Event, ModelCallEnd, Resumed, RunEnd, ToolCallEnd};
 use lab::*;
@@ -170,9 +170,14 @@ fn an_answer_whose_calls_cannot_be_told_apart_is_made_again() {
 fn a_run_fails_when_no_retry_can_help() {
     let after = |remedy| Turn::default().and_fail(CallError::new("no", remedy));
     let hopeless = Lab::new([after(Remedy::None)]);
-    let too_long = Lab::new([after(Remedy::Wait(60_001))]);
+    let too_long = Lab::new([after(Remedy::RateLimit(60_001))]);
     let too_often = Lab::new([5000, 0, 0, 0].map(|wait| after(Remedy::Wait(wait))));
     let ids = [&hopeless, &too_long, &too_often].map(|lab| lab.say("hi"));
+    let resets_at = Some(too_long.machine.clock().now() + 60_001);
+    assert_eq!(
+        too_long.live().failure.unwrap().model_failure,
+        Some(ModelFailure::Limit { resets_at })
+    );
     for wait in [5000, 4000, 8000] {
         too_often.pass(wait);
     }
@@ -1147,6 +1152,24 @@ fn a_run_ends_as_signed_out_when_the_provider_does_not_know_who_asks() {
     let id = lab.say("three");
     let why = "The conversation is too long, and it has no summary. who?";
     assert_eq!(lab.why(id), ("signedOut".into(), Some(why.into())));
+}
+
+#[test]
+fn a_limit_during_an_automatic_summary_ends_the_run_with_the_reset_time() {
+    let limit = Remedy::Limit(Some(Reset::After(1500)));
+    let lab = long_chat([Turn::default().and_fail(CallError::new("Go limit", limit))]);
+    lab.pass(2000);
+    let resets_at = Some(lab.machine.clock().now() + 1500);
+    let id = lab.say("three");
+    assert_eq!(lab.why(id).0, "modelError");
+    let lab = lab.crash([]);
+    let failure = Some(ModelFailure::Limit { resets_at });
+    assert_eq!(lab.live().failure.unwrap().model_failure, failure);
+    let last = lab.entries().pop().unwrap();
+    let Some(Note::RunEnd { report, .. }) = Note::of(&last) else {
+        panic!("a run end")
+    };
+    assert_eq!(report.failure, failure);
 }
 
 #[test]
