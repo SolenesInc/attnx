@@ -776,6 +776,7 @@ fn telemetry_tells_what_happened_and_none_of_what_was_said() {
         milliseconds: 0,
         first_piece_milliseconds: Some(0),
         usage: Usage::default(),
+        billing: Billing::default(),
     };
     let tool_call = |tool: Option<&str>, end, milliseconds, output_bytes| Event::ToolCalled {
         conversation,

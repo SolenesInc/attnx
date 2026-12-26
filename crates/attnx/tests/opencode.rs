@@ -8,6 +8,12 @@ use serde_json::{Value, json};
 use service::{Reply, Service, called, said, whole};
 use tempfile::TempDir;
 
+fn folder() -> TempDir {
+    let folder = tempfile::tempdir().unwrap();
+    service::catalog::install(&folder.path().join("home"));
+    folder
+}
+
 fn setup(folder: &TempDir, provider: &str, model: &str) -> Value {
     json!({"cwd": folder.path(), "model": {"provider": provider, "model": model},
         "effort":"low", "instructions":"First setup", "freeTools":["read"]})
@@ -48,7 +54,7 @@ fn ask(client: &mut Client, request: &str, text: &str) -> Vec<Value> {
 
 #[test]
 fn one_key_offers_both_prefixes_last_and_never_chooses_them() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = folder();
     let service = Service::new([]);
     let mut client = open(&folder, &service, json!({"cwd": folder.path()}));
     let lines = client.until(is_idle);
@@ -80,7 +86,7 @@ fn one_key_offers_both_prefixes_last_and_never_chooses_them() {
 
 #[test]
 fn translated_responses_return_reasoning_and_an_image_only_to_the_right_plan() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = folder();
     image::RgbImage::new(1, 1)
         .save(folder.path().join("pixel.png"))
         .unwrap();
@@ -136,7 +142,8 @@ fn messages(blocks: Vec<Value>, reason: &str) -> Reply {
     let mut events = vec![json!({"type":"message_start","message":{"id":"msg_1"}})];
     events.extend(blocks);
     events.push(
-        json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":20}}),
+        json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":20, "cost":0.00412,
+            "opencode":{"billing_source":"balance", "list_cost":0.00412}}}),
     );
     events.push(json!({"type":"message_stop"}));
     Reply::Whole(events)
@@ -144,7 +151,7 @@ fn messages(blocks: Vec<Value>, reason: &str) -> Reply {
 
 #[test]
 fn messages_keep_signed_thinking_and_observe_the_output_limit() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = folder();
     image::RgbImage::new(1, 1)
         .save(folder.path().join("pixel.png"))
         .unwrap();
@@ -168,14 +175,18 @@ fn messages_keep_signed_thinking_and_observe_the_output_limit() {
             "end_turn",
         )
     };
-    let service = Service::new([call, answer(), answer()]);
+    let service = Service::new([call, answer(), answer(), answer()]);
     let mut client = open(
         &folder,
         &service,
         setup(&folder, "opencode", "claude-haiku-5-5"),
     );
     client.until(is_idle);
-    ask(&mut client, "r1", "Read the pixel");
+    let lines = ask(&mut client, "r1", "Read the pixel");
+    let call = client::model_call(&lines);
+    assert_eq!(call["payer"], "balance");
+    assert_eq!(call["cost"], 0.00412);
+    assert_eq!(call["listCost"], 0.00412);
     let path = "/anthropic/v1/messages";
     let conversation = session(&service, path);
     assert_eq!(session(&service, path), conversation);
@@ -204,11 +215,18 @@ fn messages_keep_signed_thinking_and_observe_the_output_limit() {
     assert!(third["system"].to_string().contains("New setup"));
     assert!(!third["messages"].to_string().contains("setup"));
     assert!(!third.to_string().contains("\"signed\""));
+
+    let opus = setup(&folder, "opencode", "claude-opus-4-5");
+    client.send(json!({"type":"configure", "setup":opus}));
+    ask(&mut client, "r3", "And again");
+    let fourth = service.requests.recv().unwrap();
+    assert!(fourth.get("thinking").is_none());
+    assert_eq!(fourth["output_config"]["effort"], "low");
 }
 
 #[test]
 fn go_compacts_on_the_same_session_without_requesting_cache_storage() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = folder();
     // Each answer alone is longer than the 20,000 tokens left after a summary.
     let service = Service::new([
         whole([said(&"a".repeat(105_000))]),
@@ -289,13 +307,17 @@ fn a_refusal_keeps_the_protocol_one_end_and_survives_reopening() {
         ),
         (go, Reply::Whole(vec![limit]), json!({"kind":"limit"})),
     ] {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = folder();
         let service = Service::new([reply]);
         let setup = setup(&folder, "opencode-go", model);
         let mut client = open(&folder, &service, setup.clone());
         client.until(is_idle);
         client.ask("r1", "Go");
         let lines = client.until(is_idle);
+        let call = client::model_call(&lines);
+        assert_eq!(call["payer"], "other");
+        assert!(call.get("cost").is_none());
+        assert!(call.get("listCost").is_none());
         let end = ending(&lines);
         let old = if failure["kind"] == "keyRefused" {
             "signedOut"
@@ -320,7 +342,7 @@ fn a_refusal_keeps_the_protocol_one_end_and_survives_reopening() {
 
 #[test]
 fn an_opencode_model_without_facts_is_not_sent_to_a_guessed_endpoint() {
-    let folder = tempfile::tempdir().unwrap();
+    let folder = folder();
     let service = Service::new([]);
     let mut client = open(&folder, &service, setup(&folder, "opencode", "gone"));
     client.until(is_idle);
@@ -330,4 +352,43 @@ fn an_opencode_model_without_facts_is_not_sent_to_a_guessed_endpoint() {
     assert_eq!(end["end"], "modelError");
     assert_eq!(end["failure"], json!({"kind":"notOffered"}));
     assert!(service.requests.try_recv().is_err());
+}
+
+#[test]
+fn go_reports_the_actual_payer_even_when_it_used_the_balance() {
+    let folder = folder();
+    let cases = [
+        ("go", "go", Some(0.0)),
+        ("go-plus", "go-plus", Some(0.0)),
+        ("balance", "balance", Some(0.00412)),
+        ("byok", "byok", None),
+        ("free", "free", Some(0.0)),
+        ("PRIVATE SOURCE", "other", None),
+    ];
+    let replies = cases.map(|(source, _, cost)| {
+        let mut usage = json!({"input_tokens":1200, "output_tokens":300,
+            "opencode":{"billing_source":source, "list_cost":0.00412, "allowance":0.003}});
+        if let Some(cost) = cost {
+            usage["cost"] = json!(cost);
+        }
+        let mut events = said("OK");
+        events.push(json!({"type":"response.completed", "response":{"usage":usage}}));
+        Reply::Whole(events)
+    });
+    let service = Service::new(replies);
+    let mut client = open(
+        &folder,
+        &service,
+        setup(&folder, "opencode-go", "deepseek-v4.1-flash"),
+    );
+    client.until(is_idle);
+    for (index, (_, payer, cost)) in cases.into_iter().enumerate() {
+        let lines = ask(&mut client, &index.to_string(), "Go");
+        let call = client::model_call(&lines);
+        assert_eq!(call["payer"], payer, "{call}");
+        assert_eq!(call["listCost"], 0.00412);
+        assert_eq!(call.get("cost").cloned(), cost.map(|value| json!(value)));
+        assert_eq!(call["usage"]["input"], 1200);
+        assert!(!json!(lines).to_string().contains("PRIVATE SOURCE"));
+    }
 }

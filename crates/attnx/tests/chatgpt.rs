@@ -1,6 +1,7 @@
 //! `attnx sign-in` and what comes after it, with a service in place of OpenAI's and a browser that
 //! the test plays.
 
+mod client;
 mod service;
 
 use std::collections::HashMap;
@@ -554,4 +555,53 @@ fn the_models_are_those_of_the_account() {
         "contextWindow": 500_000, "compactAt": 450_000, "more": false, "efforts": ["high", "persistent"],
     });
     assert_eq!(of_openai.collect::<Vec<_>>(), [&expected]);
+}
+
+#[test]
+fn the_plan_pays_even_with_a_key_in_the_environment() {
+    let machine = Machine::signed_in();
+    let mut command = machine.command(&["serve", "--stdio", "--session", "chat.db"]);
+    command.stdin(Stdio::piped());
+    let setup = json!({"cwd":machine.home.path(), "model":{"provider":"openai", "model":"gpt-7"}});
+    let mut client = client::Client::open(&mut command, &Value::Null, setup);
+    client.until(client::is_idle);
+    client.ask("r1", "Go");
+    let lines = client.until(client::is_idle);
+    let call = client::model_call(&lines);
+    assert_eq!(call["end"], "answered");
+    assert_eq!(call["payer"], "plan");
+    assert!(call.get("cost").is_none());
+}
+
+#[test]
+fn an_unreadable_plan_list_offers_only_known_plan_models_even_with_a_key() {
+    let machine = Machine::new();
+    let (result, _) = service::catalog::refresh(
+        machine.home.path(),
+        &[("/openai/v1/models", service::catalog::ids(&["gpt-5.5"]))],
+    );
+    assert_eq!(result["failed"], json!({}));
+    machine.openai.know(|known| known.models = Value::Null);
+    assert!(
+        machine
+            .sign_in(|answer| answer.append_pair("code", "yes"))
+            .status
+            .success()
+    );
+    let listed = machine.attnx(&["models"]).stdout;
+    let listed: Vec<Value> = serde_json::from_slice(&listed).unwrap();
+    let ids: Vec<_> = listed
+        .iter()
+        .filter(|model| model["provider"] == "openai")
+        .map(|model| &model["id"])
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "gpt-6.1-terra",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6-luna"
+        ]
+    );
 }

@@ -9,6 +9,7 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use serde_json::{Value, json};
 
+use crate::billing::{Billing, Payer};
 use crate::catalog::{Catalog, Facts, Source};
 use crate::events::Events;
 use crate::provider::{
@@ -56,6 +57,10 @@ impl Anthropic {
     }
 
     async fn call(&self, request: Request, answer: &Answer) -> Result<(), CallError> {
+        answer.billing.set(Billing {
+            payer: Payer::Key,
+            ..Billing::default()
+        });
         let source = Source::Anthropic;
         let facts = self.catalog.facts(source, &request.model);
         let url = format!("{}/v1/messages", self.base.trim_end_matches('/'));

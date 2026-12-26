@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use futures::StreamExt;
@@ -5,6 +6,7 @@ use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use serde::{Deserialize, Serialize};
 
+use crate::billing::Billing;
 use crate::catalog::{Api, Facts};
 use crate::growing::Growing;
 use crate::message::{AssistantMessage, Message};
@@ -188,7 +190,20 @@ impl CallError {
 }
 
 /// An answer that streams in. The provider writes it, and the host looks at it meanwhile.
-pub type Answer = Growing<AssistantMessage>;
+pub struct Answer {
+    pub message: Growing<AssistantMessage>,
+    /// A change here is not a new piece of the answer and does not wake the reader.
+    pub billing: Cell<Billing>,
+}
+
+impl Answer {
+    pub fn new(message: AssistantMessage) -> Self {
+        Answer {
+            message: Growing::new(message),
+            billing: Cell::default(),
+        }
+    }
+}
 
 /// Sends requests for the providers.
 pub trait Http {

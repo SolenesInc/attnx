@@ -136,7 +136,7 @@ impl Task for Compaction {
             cache: false,
         };
         let called = service.answer(request, &answer).await;
-        let mut message = answer.into_inner();
+        let mut message = answer.message.into_inner();
         let summary = called.and_then(|()| summary(&message));
         let remedy = match &summary {
             Ok(_) => Remedy::None,
@@ -149,6 +149,7 @@ impl Task for Compaction {
         let call = ModelCall {
             attempt,
             answer: &message,
+            billing: answer.billing.get(),
             first_piece: None,
             now: session.now(),
         };

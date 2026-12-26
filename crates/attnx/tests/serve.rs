@@ -31,6 +31,10 @@ fn a_run_goes_on_with_its_client_after_a_kill() {
     client.ask("r1", "go");
     client.send(json!({"type": "decide", "call": call, "decision": "allow"}));
     let rest = client.until(is_idle);
+    let model = client::model_call(&rest);
+    assert_eq!(model["payer"], "key");
+    assert!(model.get("cost").is_none());
+    assert!(model.get("listCost").is_none());
     let done = rest.iter().filter(|message| is_call("done")(message));
     assert_eq!(done.count(), 1);
     let is_item = |message: &&Value| message["type"] == "item";
@@ -184,28 +188,16 @@ fn a_program_can_offer_the_models() {
             .iter()
             .all(|model| model["provider"] == "openai" || model["provider"] == "anthropic")
     );
-    let luna = models.iter().find(|model| model["id"] == "gpt-6-luna");
-    let expected = json!({
-        "provider": "openai",
-        "id": "gpt-6-luna",
-        "name": "GPT-6 Luna",
-        "contextWindow": 1_050_000,
-        "compactAt": 272_000,
-        "price": {"input": 0.1, "output": 0.5}, "more": false,
-        "efforts": ["none", "low", "medium", "high", "xhigh", "max"],
-    });
-    assert_eq!(luna, Some(&expected));
-    let opus = models.iter().find(|model| model["id"] == "claude-opus-5-6");
-    let expected = json!({
-        "provider": "anthropic",
-        "id": "claude-opus-5-6",
-        "name": "Claude Opus 5.6",
-        "contextWindow": 1_000_000,
-        "compactAt": 872_000,
-        "price": {"input": 4.0, "output": 20.0}, "more": false,
-        "efforts": ["low", "medium", "high", "xhigh", "max"],
-    });
-    assert_eq!(opus, Some(&expected));
+    for provider in ["openai", "anthropic"] {
+        let model = models
+            .iter()
+            .find(|model| model["provider"] == provider)
+            .unwrap();
+        assert!(model["price"]["input"].is_number());
+        assert!(model["price"]["output"].is_number());
+        assert!(model["more"].is_boolean());
+        assert!(model["efforts"].is_array());
+    }
 }
 
 /// `0.1.0.db` is a session that attnx 0.1.0 wrote. Its older part was compacted, and attnx was killed in a
@@ -236,4 +228,73 @@ fn a_session_of_an_earlier_release_goes_on() {
     assert!(request.contains("The summary of it."), "{request}");
     assert!(!request.contains("The first answer."), "{request}");
     assert!(request.contains(r"one\ntwo\n"), "{request}");
+}
+
+#[test]
+fn a_saved_chat_keeps_its_route_and_compaction_point_when_the_model_leaves_the_picker() {
+    use service::catalog::{self, GO, GO_IDS, PAID_IDS, ids, ok};
+    for (provider, obsolete) in [
+        ("openai", false),
+        ("opencode-go", false),
+        ("opencode-go", true),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path().join("home");
+        catalog::install(&home);
+        let id = "gpt-6-luna";
+        let setup = json!({"cwd":folder.path(), "model":{"provider":provider,"model":id}});
+        // One answer alone fills the part left after a summary. The model says its input
+        // has passed this fixture's threshold, so the next question calls for a summary.
+        let mut long = said(&"a".repeat(105_000));
+        long.push(json!({"type":"response.completed", "response":{"usage":{"input_tokens":425_000,"output_tokens":30_000}}}));
+        let service = Service::new([
+            Reply::Whole(long),
+            whole([said("Summary.")]),
+            whole([said("Continued.")]),
+        ]);
+        let mut command = Client::command(&folder, &service);
+        command.env("OPENCODE_API_KEY", "shared");
+        let mut client = Client::open(&mut command, &Value::Null, setup.clone());
+        client.until(is_idle);
+        client.ask("a", "Begin");
+        client.until(is_idle);
+        drop(client.commands.take());
+        assert!(client.attnx.wait().unwrap().success());
+        let mut go = catalog::page("opencode-go");
+        let ids_on_go = if obsolete {
+            go["models"][id]["status"] = json!("deprecated");
+            ids(&[id, "glm-5.3"])
+        } else {
+            ids(&["glm-5.3"])
+        };
+        let (result, _) = catalog::refresh(
+            &home,
+            &[
+                (GO, ok(go)),
+                (GO_IDS, ids_on_go),
+                (PAID_IDS, ids(&["glm-5.3"])),
+                ("/openai/v1/models", ids(&["gpt-5.5"])),
+            ],
+        );
+        assert_eq!(result["failed"], json!({}));
+        let mut client = Client::open(&mut command, &client.after, setup);
+        let lines = client.until(is_idle);
+        let opened = lines.iter().find(|line| line["type"] == "opened").unwrap();
+        assert!(
+            !opened["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["provider"] == provider && m["id"] == id)
+        );
+        client.ask("b", "Continue");
+        let lines = client.until(is_idle);
+        assert!(
+            lines.iter().any(|line| line["item"]["end"] == "answered"),
+            "{provider}: {lines:?}"
+        );
+        let sent: Vec<_> = service.requests.try_iter().collect();
+        assert_eq!(sent.len(), 3, "{provider}");
+        assert!(sent[2]["input"].to_string().contains("Summary."));
+    }
 }

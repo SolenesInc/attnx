@@ -213,7 +213,7 @@ impl Chat {
             cache: self.cache_key.is_some(),
         };
         let ended = block_on(self.provider.answer(request, &answer));
-        (answer.into_inner(), ended)
+        (answer.message.into_inner(), ended)
     }
 
     pub fn answer(&mut self) -> AssistantMessage {

@@ -174,17 +174,17 @@ impl Generation {
             cache: true,
         };
         let changed = async || {
-            answer.changed().await;
+            answer.message.changed().await;
             first_piece.get_or_init(|| session.now());
         };
         let show = |live: &mut Live| {
             if let Some(attempt) = &mut live.attempt {
-                attempt.message = Some(answer.now().clone());
+                attempt.message = Some(answer.message.now().clone());
             }
         };
         let called = show_while(run, service.answer(request, &answer), changed, show).await?;
         let now = session.now();
-        let mut message = answer.into_inner();
+        let mut message = answer.message.into_inner();
         if !message.content.is_empty() {
             first_piece.get_or_init(|| now);
         }
@@ -199,6 +199,7 @@ impl Generation {
         let call = ModelCall {
             attempt,
             answer: &message,
+            billing: answer.billing.get(),
             first_piece: first_piece.get().copied(),
             now,
         };

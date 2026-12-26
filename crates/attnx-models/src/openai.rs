@@ -11,6 +11,7 @@ use futures::future::LocalBoxFuture;
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use serde_json::{Map, Value, json};
 
+use crate::billing::{Billing, Payer};
 use crate::catalog::{Catalog, Facts, Source};
 use crate::events::Events;
 use crate::provider::{
@@ -41,7 +42,7 @@ pub trait Plan {
 }
 
 #[derive(Clone)]
-enum Payer {
+enum Access {
     Key(String),
     Plan(Rc<dyn Plan>),
 }
@@ -49,7 +50,7 @@ enum Payer {
 #[derive(Clone)]
 pub struct OpenAi {
     http: Rc<dyn Http>,
-    payer: Payer,
+    payer: Access,
     catalog: Rc<Catalog>,
     base: String,
 }
@@ -59,15 +60,15 @@ impl OpenAi {
     pub const BASE: &'static str = "https://api.openai.com/v1";
 
     pub fn new(http: Rc<dyn Http>, key: impl Into<String>, catalog: Rc<Catalog>) -> Self {
-        OpenAi::paid_by(Payer::Key(key.into()), http, catalog)
+        OpenAi::paid_by(Access::Key(key.into()), http, catalog)
     }
 
     /// Has the models answer on a person's ChatGPT plan.
     pub fn on_plan(http: Rc<dyn Http>, plan: Rc<dyn Plan>, catalog: Rc<Catalog>) -> Self {
-        OpenAi::paid_by(Payer::Plan(plan), http, catalog)
+        OpenAi::paid_by(Access::Plan(plan), http, catalog)
     }
 
-    fn paid_by(payer: Payer, http: Rc<dyn Http>, catalog: Rc<Catalog>) -> Self {
+    fn paid_by(payer: Access, http: Rc<dyn Http>, catalog: Rc<Catalog>) -> Self {
         OpenAi {
             http,
             payer,
@@ -85,14 +86,22 @@ impl OpenAi {
     }
 
     async fn call(&self, request: Request, answer: &Answer) -> Result<(), CallError> {
+        let (service, payer) = match self.payer {
+            Access::Key(_) => (Service::OpenAi, Payer::Key),
+            Access::Plan(_) => (Service::ChatGpt, Payer::Plan),
+        };
+        answer.billing.set(Billing {
+            payer,
+            ..Billing::default()
+        });
         let response = match &self.payer {
-            Payer::Key(key) => {
+            Access::Key(key) => {
                 let facts = self.catalog.facts(Source::OpenAi, &request.model);
                 let url = format!("{}/responses", self.base.trim_end_matches('/'));
                 let post = responses(url, key, Source::OpenAi, request, facts);
                 self.http.send(post).await.map_err(CallError::passing)?
             }
-            Payer::Plan(plan) => {
+            Access::Plan(plan) => {
                 // A plan takes no more than 1 MiB as it is, and compressed it takes more
                 // (`chatgpt.ts` in opencode).
                 let mut headers = vec![("content-encoding", "zstd".into())];
@@ -121,10 +130,6 @@ impl OpenAi {
                     response
                 }
             }
-        };
-        let service = match self.payer {
-            Payer::Key(_) => Service::OpenAi,
-            Payer::Plan(_) => Service::ChatGpt,
         };
         read(response, answer, service).await
     }
@@ -191,13 +196,36 @@ impl Provider for OpenAi {
     }
 
     fn models(&self) -> Vec<Model> {
-        if let Payer::Plan(plan) = &self.payer {
-            let models = plan.models();
-            if !models.is_empty() {
-                return models;
-            }
+        let Access::Plan(plan) = &self.payer else {
+            return self.catalog.models(Source::OpenAi);
+        };
+        let models = plan.models();
+        if !models.is_empty() {
+            return models;
         }
-        self.catalog.models(Source::OpenAi)
+        // If the account's list failed, keep the four known plan models of attnx 0.1.6.
+        // A key's list neither grants nor takes away access on a plan.
+        let mut shipped = Catalog::shipped().models(Source::OpenAi);
+        let known = [
+            "gpt-6.1-terra",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6-luna",
+        ];
+        shipped.retain(|model| known.contains(&model.id.as_str()));
+        for model in &mut shipped {
+            model.price = None;
+        }
+        shipped
+    }
+
+    fn compact_at(&self, id: &str) -> Option<u64> {
+        if matches!(self.payer, Access::Plan(_))
+            && let Some(model) = self.models().iter().find(|model| model.id == id)
+        {
+            return Some(model.compact_at);
+        }
+        Some(self.catalog.facts(Source::OpenAi, id)?.compact_at())
     }
 
     fn answer<'a>(

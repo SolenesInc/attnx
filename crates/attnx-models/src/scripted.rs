@@ -146,13 +146,13 @@ impl Provider for Scripted {
             let Turn { blocks, usage, end } =
                 turn.ok_or_else(|| CallError::lasting("the script has ended"))?;
             for block in blocks {
-                answer.change(|message| message.content.push(block));
+                answer.message.change(|message| message.content.push(block));
             }
             match end {
                 End::Never => pending().await,
                 End::Failed(error) => Err(error),
                 End::Whole | End::CutShort => {
-                    answer.change(|message| {
+                    answer.message.change(|message| {
                         message.usage = usage;
                         message.finish(matches!(end, End::CutShort));
                     });

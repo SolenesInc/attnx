@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use attnx_kernel::{ConversationId, StorageCall};
-use attnx_models::Usage;
+use attnx_models::{Billing, Usage};
 use serde::{Deserialize, Serialize};
 
 /// What happened in an agent. It holds numbers, closed lists and names that the host chose, so no
@@ -34,6 +34,8 @@ pub enum Event {
         /// Until the first piece of the answer came. None when none did.
         first_piece_milliseconds: Option<u64>,
         usage: Usage,
+        #[serde(flatten)]
+        billing: Billing,
     },
     ToolCalled {
         conversation: ConversationId,

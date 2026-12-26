@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use attnx_kernel::ConversationId;
-use attnx_models::{AssistantMessage, Model, Provider, Setup, StopReason, ToolSpec};
+use attnx_models::{AssistantMessage, Billing, Model, Provider, Setup, StopReason, ToolSpec};
 use attnx_telemetry::{Event, ModelCallEnd, Telemetry};
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, join_all, ready};
@@ -32,6 +32,7 @@ pub struct Offer {
 pub(crate) struct ModelCall<'a> {
     pub attempt: u32,
     pub answer: &'a AssistantMessage,
+    pub billing: Billing,
     pub first_piece: Option<u64>,
     pub now: u64,
 }
@@ -154,6 +155,7 @@ impl Host {
         let ModelCall {
             attempt,
             answer,
+            billing,
             first_piece,
             now,
         } = call;
@@ -170,6 +172,7 @@ impl Host {
             milliseconds: now.saturating_sub(began),
             first_piece_milliseconds: first_piece.map(|at| at.saturating_sub(began)),
             usage: answer.usage,
+            billing,
         });
     }
 

@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::input::{TextSignature, call_id};
+use crate::billing::Billing;
 use crate::message::{AssistantMessage, Block, ToolCall, Usage};
 use crate::provider::{Answer, CallError};
 use crate::refusal::{Report, Service};
@@ -99,6 +100,10 @@ struct Incomplete {
 
 #[derive(Deserialize)]
 struct Tokens {
+    #[serde(default)]
+    cost: Value,
+    #[serde(default)]
+    opencode: Value,
     input_tokens: u64,
     output_tokens: u64,
     input_tokens_details: Option<InputDetails>,
@@ -180,7 +185,7 @@ impl Reader {
                     return Ok(false);
                 };
                 match self.open.remove(&output_index) {
-                    Some(at) => answer.change(|message| {
+                    Some(at) => answer.message.change(|message| {
                         let previous = &mut message.content[at];
                         // Some gateways send the text only in deltas and the seal only at the end.
                         if let Block::Thinking { thinking, .. } = &mut whole
@@ -207,7 +212,9 @@ impl Reader {
 
     fn extend(&self, output_index: usize, answer: &Answer, change: impl FnOnce(&mut Block)) {
         if let Some(&at) = self.open.get(&output_index) {
-            answer.change(|message| change(&mut message.content[at]));
+            answer
+                .message
+                .change(|message| change(&mut message.content[at]));
         }
     }
 
@@ -217,6 +224,13 @@ impl Reader {
         answer: &Answer,
         service: Service,
     ) -> Result<bool, CallError> {
+        if service == Service::OpenCode
+            && let Some(usage) = &response.usage
+        {
+            answer
+                .billing
+                .set(Billing::opencode(&usage.cost, &usage.opencode));
+        }
         let reason = response.incomplete_details.and_then(|why| why.reason);
         let incomplete = response.status.as_deref() == Some("incomplete");
         let cut_short = incomplete && reason.as_deref() == Some("max_output_tokens");
@@ -225,7 +239,7 @@ impl Reader {
             let message = format!("{} ended the answer early: {reason}", service.name());
             return Err(CallError::lasting(message));
         }
-        answer.change(|message| {
+        answer.message.change(|message| {
             let is_call = |at: &usize| matches!(message.content[*at], Block::ToolCall(_));
             if !cut_short && self.open.values().any(is_call) {
                 let cut = format!("{}'s answer ended inside a tool call", service.name());
@@ -240,7 +254,7 @@ impl Reader {
 }
 
 fn add(answer: &Answer, block: Block) -> usize {
-    answer.change(|message: &mut AssistantMessage| {
+    answer.message.change(|message: &mut AssistantMessage| {
         message.content.push(block);
         message.content.len() - 1
     })

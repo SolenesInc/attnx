@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::input::Seal;
+use crate::billing::Billing;
 use crate::message::{AssistantMessage, Block, ToolCall, Usage};
 use crate::provider::{Answer, CallError};
 use crate::refusal::{Report, Service};
@@ -94,6 +96,10 @@ struct StopDetails {
 /// Each event has the whole counts until then, or leaves out those that did not change.
 #[derive(Default, Deserialize)]
 pub(super) struct Tokens {
+    #[serde(default)]
+    cost: Value,
+    #[serde(default)]
+    opencode: Value,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
@@ -151,7 +157,7 @@ impl Reader {
         service: Service,
     ) -> Result<bool, CallError> {
         match event {
-            Event::MessageStart { message } => answer.change(|answer| {
+            Event::MessageStart { message } => answer.message.change(|answer| {
                 answer.response_id = message.id;
                 message.usage.count(&mut answer.usage);
             }),
@@ -160,7 +166,7 @@ impl Reader {
                 content_block,
             } => {
                 if let Some(block) = block(content_block) {
-                    let at = answer.change(|answer| {
+                    let at = answer.message.change(|answer| {
                         answer.content.push(block);
                         answer.content.len() - 1
                     });
@@ -180,7 +186,14 @@ impl Reader {
             }
             Event::MessageDelta { delta, usage } => {
                 self.ending = delta;
-                answer.change(|answer| usage.count(&mut answer.usage));
+                if service == Service::OpenCode {
+                    answer
+                        .billing
+                        .set(Billing::opencode(&usage.cost, &usage.opencode));
+                }
+                answer
+                    .message
+                    .change(|answer| usage.count(&mut answer.usage));
             }
             Event::MessageStop => return self.end(answer, service),
             Event::Error(report) => return Err(report.in_stream(service)),
@@ -204,7 +217,7 @@ impl Reader {
         }
         let cut_short = ["max_tokens", "model_context_window_exceeded"];
         let cut_short = reason.is_some_and(|reason| cut_short.contains(&reason));
-        answer.change(|answer| answer.finish(cut_short));
+        answer.message.change(|answer| answer.finish(cut_short));
         Ok(true)
     }
 }
@@ -240,7 +253,9 @@ impl Open {
     }
 
     fn change(&self, answer: &Answer, change: impl FnOnce(&mut Block)) {
-        answer.change(|answer: &mut AssistantMessage| change(&mut answer.content[self.at]));
+        answer
+            .message
+            .change(|answer: &mut AssistantMessage| change(&mut answer.content[self.at]));
     }
 }
 

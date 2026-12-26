@@ -105,3 +105,11 @@ pub fn is_call(status: &'static str) -> impl Fn(&Value) -> bool {
 pub fn is_idle(message: &Value) -> bool {
     message["type"] == "status" && message["working"] == false
 }
+
+pub fn model_call(lines: &[Value]) -> &Value {
+    lines
+        .iter()
+        .map(|line| &line["event"])
+        .find(|event| event["event"] == "modelCalled")
+        .unwrap()
+}
