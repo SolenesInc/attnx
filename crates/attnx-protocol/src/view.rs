@@ -116,6 +116,10 @@ impl View {
                 }
                 // They can be newer than the live state, which waits for the next look.
                 for entry in entries {
+                    let is_message = matches!(Note::of(&entry), Some(Note::Input { .. }));
+                    if let (true, Some(after)) = (is_message && !lines.is_empty(), self.after) {
+                        lines.push(Message::Position { after });
+                    }
                     let nested = nested.remove(&entry.id);
                     self.entry(entry, nested, &mut lines)?;
                 }

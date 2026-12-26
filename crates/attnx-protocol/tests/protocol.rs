@@ -24,6 +24,7 @@ struct Lab {
     machine: Machine,
     commands: UnboundedSender<String>,
     client: Rc<RefCell<Client>>,
+    model: Rc<Scripted>,
 }
 
 /// What a client keeps.
@@ -247,8 +248,9 @@ impl Lab {
             let send = send.clone();
             move |event| send(Message::Event { event })
         });
+        let model = Rc::new(Scripted::new(turns));
         let host = Host::default()
-            .provider(Scripted::new(turns))
+            .provider(model.clone())
             .tool(Nap(clock))
             .tool(Each)
             .telemetry(telemetry);
@@ -259,7 +261,50 @@ impl Lab {
             machine,
             commands,
             client,
+            model,
         }
+    }
+
+    /// The process is killed, and a new client opens `conversation` as `more` says.
+    fn open_other(
+        self,
+        conversation: &Value,
+        more: Value,
+        turns: impl IntoIterator<Item = Turn>,
+    ) -> Self {
+        self.machine.crash();
+        self.machine.release_disk();
+        let lab = Lab::start(self.machine, Rc::default(), turns);
+        let mut open = json!({
+            "type": "open", "protocol": VERSION, "conversation": conversation, "setup": setup(&["nap"]),
+        });
+        let open_fields = open.as_object_mut().unwrap();
+        open_fields.extend(more.as_object().unwrap().clone());
+        lab.send(open);
+        lab
+    }
+
+    /// The conversation that is open, as the server names it.
+    fn conversation(&self) -> Value {
+        let client = self.client.borrow();
+        let opened = client
+            .heard
+            .iter()
+            .find(|message| message["type"] == "opened");
+        opened.unwrap()["conversation"].clone()
+    }
+
+    /// What the model was asked last, without the setup.
+    fn asked(&self) -> Vec<String> {
+        let requests = self.model.requests();
+        let said = requests.last().unwrap().messages.iter();
+        let said = said.filter_map(|message| match message {
+            attnx_models::Message::System(_) => None,
+            attnx_models::Message::User(user) => Some(words(&user.content)),
+            attnx_models::Message::Assistant(answer) => Some(answer.text()),
+            attnx_models::Message::ToolResult(result) => Some(words(&result.content)),
+        });
+        said.collect()
     }
 
     fn send(&self, command: Value) {
@@ -990,4 +1035,242 @@ fn a_client_never_differs_from_a_new_one() {
         }
         lab.done();
     }
+}
+
+fn words(parts: &[Part]) -> String {
+    let texts = parts.iter().map(|part| match part {
+        Part::Text { text } => text.as_str(),
+        Part::Image { .. } => "<image>",
+    });
+    texts.collect::<Vec<_>>().join(" + ")
+}
+
+/// Two messages and their answers, and the position before the second message.
+fn two_exchanges() -> (Lab, EntryId) {
+    let lab = Lab::new([Turn::say("One."), Turn::say("Two.")]);
+    lab.ask("r1", "first");
+    let before = lab.client.borrow().after.unwrap();
+    lab.ask("r2", "second");
+    (lab, before)
+}
+
+#[test]
+fn a_fork_holds_exactly_what_came_before_it_and_asks_with_the_same_cache_key() {
+    let (lab, before) = two_exchanges();
+    let first = lab.conversation();
+    let whole = lab.shown();
+    let key = lab.model.requests()[0].cache_key().map(str::to_owned);
+    assert!(key.is_some());
+
+    let fork = json!({"after": before, "fork": true});
+    let lab = lab.open_other(&first, fork, [Turn::say("Three.")]);
+    let forked = lab.conversation();
+    assert_ne!(forked, first);
+    assert_eq!(lab.shown(), Vec::<String>::new());
+    lab.ask("r2", "third");
+    assert_eq!(lab.asked(), ["first", "One.", "third"]);
+    assert_eq!(lab.model.requests()[0].cache_key(), key.as_deref());
+
+    let lab = lab.open_other(&forked, json!({}), []);
+    let of_fork = [
+        &whole[..3],
+        &["r2 asks third", "model says Three.", "answered after 0"].map(String::from),
+    ]
+    .concat();
+    assert_eq!(lab.shown(), of_fork);
+    let lab = lab.open_other(&first, json!({}), [Turn::say("Four.")]);
+    assert_eq!(lab.shown(), whole);
+    lab.ask("r4", "fourth");
+    assert_eq!(lab.asked(), ["first", "One.", "second", "Two.", "fourth"]);
+    assert_eq!(lab.model.requests()[0].cache_key(), key.as_deref());
+}
+
+#[test]
+fn a_client_can_fork_before_each_message_also_one_that_waited() {
+    let lab = Lab::new([nap("a", &[100]), Turn::say("One."), Turn::say("Two.")]);
+    lab.ask("r1", "first");
+    lab.ask("r2", "second");
+    lab.client.borrow_mut().types.clear();
+    lab.pass(100);
+    let first = lab.conversation();
+    let positions = lab.client.borrow().positions.clone();
+    let second = lab
+        .client
+        .borrow()
+        .items
+        .iter()
+        .find(|(_, item)| line(item) == "r2 asks second")
+        .map(|(id, _)| number(id));
+    let before = positions
+        .into_iter()
+        .rfind(|position| position.0 < second.unwrap())
+        .unwrap();
+    let lab = lab.open_other(
+        &first,
+        json!({"after": before, "fork": true}),
+        [Turn::say("Three.")],
+    );
+    lab.ask("r3", "third");
+    assert_eq!(lab.asked(), ["first", "", "slept", "One.", "third"]);
+}
+
+#[test]
+fn the_work_of_a_conversation_ends_when_another_one_is_opened() {
+    let lab = Lab::new([Turn::say("One."), nap_on("a", 9000), nap("b", &[9000])]);
+    lab.ask("r1", "first");
+    let before = lab.client.borrow().after.unwrap();
+    lab.ask("r2", "second");
+    lab.ask("r3", "waits");
+    let first = lab.conversation();
+    let fork = json!({"after": before, "fork": true});
+    let lab = lab.open_other(&first, fork, [Turn::say("Three.")]);
+    lab.pass(20_000);
+    assert_eq!(lab.model.requests().len(), 0);
+    assert_eq!(lab.shown(), Vec::<String>::new());
+    lab.ask("r4", "third");
+    assert_eq!(lab.asked(), ["first", "One.", "third"]);
+
+    let lab = lab.open_other(&first, json!({}), [Turn::say("Four.")]);
+    lab.pass(20_000);
+    assert_eq!(lab.model.requests().len(), 0);
+    let shown = lab.shown();
+    assert!(shown.contains(&"aborted after 2".to_owned()), "{shown:?}");
+    assert!(lab.client.borrow().background.is_empty());
+    lab.ask("r5", "fourth");
+    let gone = |line: &String| line.contains("does not run any more");
+    assert_eq!(lab.asked().iter().filter(|line| gone(line)).count(), 1);
+}
+
+#[test]
+fn a_fork_hears_of_what_ran_in_the_background_at_its_position() {
+    for (rests, ended) in [(1000, false), (9000, true)] {
+        let turns = [
+            nap_on("a", 5000),
+            Turn::say("It naps."),
+            Turn::say("Two."),
+            Turn::say("It is up."),
+        ];
+        let lab = Lab::new(turns);
+        lab.ask("r1", "first");
+        let before = lab.client.borrow().after.unwrap();
+        lab.ask("r2", "second");
+        lab.pass(rests);
+        assert_eq!(lab.client.borrow().background.is_empty(), ended);
+        let first = lab.conversation();
+        let fork = json!({"after": before, "fork": true});
+        let lab = lab.open_other(&first, fork, [Turn::say("Three.")]);
+        lab.pass(20_000);
+        assert_eq!(lab.model.requests().len(), 0);
+        lab.ask("r3", "third");
+        let asked = lab.asked();
+        assert_eq!(asked[..4], ["first", "", "slept", "It naps."]);
+        assert!(asked[4].contains("does not run any more"), "{asked:?}");
+        assert_eq!(asked[5..], ["third"]);
+    }
+}
+
+#[test]
+fn a_question_beside_a_compacted_conversation_has_the_tools_too() {
+    let turns = [
+        long(),
+        long(),
+        Turn::say("The summary."),
+        Turn::say("Aside."),
+    ];
+    let lab = Lab::new(turns);
+    lab.ask("r1", "one");
+    lab.ask("r2", "two");
+    lab.send(json!({"type": "compact", "request": "c1"}));
+    lab.send(json!({"type": "askBeside", "request": "q1", "question": "What was that?"}));
+    let requests = lab.model.requests();
+    let setup = |at: usize| attnx_models::Setup::of(&requests[at].messages);
+    assert!(!setup(0).tools.is_empty());
+    assert_eq!(setup(3), setup(0));
+}
+
+#[test]
+fn a_fork_needs_a_position_that_the_conversation_holds() {
+    let (lab, _) = two_exchanges();
+    let first = lab.conversation();
+    let lab = lab.open_other(&first, json!({"fork": true}), []);
+    let why = "a fork needs the position that it goes on from";
+    assert_eq!(lab.heard(), [json!({"type": "refused", "why": why})]);
+    let lab = lab.open_other(&first, json!({"fork": true, "after": 9999}), []);
+    assert_eq!(lab.heard()[0], json!({"type": "lost", "after": 9999}));
+    let lab = lab.open_other(&json!(9999), json!({}), []);
+    assert_eq!(lab.heard()[0]["type"], "refused");
+}
+
+#[test]
+fn a_question_beside_the_conversation_changes_nothing_in_it() {
+    let turns = [
+        Turn::say("One."),
+        nap("a", &[100]),
+        Turn::say("Aside."),
+        Turn::say("Two."),
+    ];
+    let lab = Lab::new(turns);
+    lab.ask("r1", "first");
+    let (shown, after) = (lab.shown(), lab.client.borrow().after);
+    lab.heard();
+    lab.send(json!({"type": "askBeside", "request": "q1", "question": "What was that?"}));
+    let answer = json!({"type": "beside", "request": "q1", "status": "answered", "text": "Aside."});
+    assert_eq!(lab.heard(), [answer]);
+    assert_eq!((lab.shown(), lab.client.borrow().after), (shown, after));
+    {
+        let requests = lab.model.requests();
+        let [asked, beside, again] = &requests[..] else {
+            panic!("{requests:?}");
+        };
+        // All that came before is the same, the tools included, so the provider's cache has it.
+        assert_eq!(beside.messages[..asked.messages.len()], asked.messages);
+        assert_eq!(
+            (beside.cache_key(), &beside.model, &beside.effort),
+            (asked.cache_key(), &asked.model, &asked.effort)
+        );
+        assert_eq!(again.messages[..beside.messages.len()], beside.messages);
+    }
+    let refused = "Answer this in words. No tool runs for it.";
+    assert_eq!(
+        lab.asked()[2..],
+        [&format!("What was that? + {refused}"), "", refused]
+    );
+    lab.ask("r2", "second");
+    assert_eq!(lab.asked(), ["first", "One.", "second"]);
+    lab.done();
+}
+
+#[test]
+fn a_client_hears_why_a_question_beside_the_conversation_has_no_answer() {
+    let failure = Turn::default().and_fail(CallError::lasting("no more credit"));
+    let lab = Lab::new([Turn::say("One."), failure]);
+    let ask = json!({"type": "askBeside", "request": "q1", "question": "What was that?"});
+    lab.heard();
+    lab.send(ask.clone());
+    let failed = |why| json!({"type": "beside", "request": "q1", "status": "failed", "why": why});
+    assert_eq!(lab.heard(), [failed("The conversation is empty.")]);
+    lab.ask("r1", "first");
+    lab.heard();
+    lab.send(ask);
+    assert_eq!(lab.heard(), [failed("no more credit")]);
+    lab.done();
+}
+
+#[test]
+fn a_conversation_goes_on_while_the_model_answers_beside_it() {
+    let busy = Turn::default().and_fail(CallError::passing("busy"));
+    let lab = Lab::new([
+        Turn::say("One."),
+        busy,
+        Turn::say("Two."),
+        Turn::say("Aside."),
+    ]);
+    lab.ask("r1", "first");
+    lab.send(json!({"type": "askBeside", "request": "q1", "question": "What was that?"}));
+    lab.ask("r2", "second");
+    assert_eq!(lab.shown()[4], "model says Two.");
+    lab.heard();
+    lab.pass(2000);
+    let answer = json!({"type": "beside", "request": "q1", "status": "answered", "text": "Aside."});
+    assert_eq!(lab.heard(), [answer]);
 }

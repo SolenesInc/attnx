@@ -1,7 +1,7 @@
 use attnx_agent::{
     CompactionEnd, CompactionReason, Decision, Mode, ModelRef, Offer, RunReport, SlotStatus,
 };
-use attnx_kernel::{EntryId, InputProgress, TaskId};
+use attnx_kernel::{ConversationId, EntryId, InputProgress, TaskId};
 use attnx_models::Part;
 use attnx_telemetry::{Event, ToolCallEnd};
 use serde::{Deserialize, Serialize};
@@ -19,11 +19,18 @@ pub const VERSION: u32 = 1;
     rename_all_fields = "camelCase"
 )]
 pub enum Command {
-    /// The first message. Work that the last process left goes on after it.
+    /// The first message. Work that the last process left in the conversation goes on after it, and
+    /// work in the session's other conversations stops.
     Open {
         protocol: u32,
         /// The last position that the client has stored. None shows the conversation from its start.
         after: Option<EntryId>,
+        /// The one from `Message::Opened`. None is the conversation that every session starts with.
+        conversation: Option<ConversationId>,
+        /// Opens a new conversation, in the same session, that goes on from `after` and knows
+        /// nothing of what came later. The other one stays as it is, and can be opened again.
+        #[serde(default)]
+        fork: bool,
         setup: Setup,
     },
     /// Changes how the conversation works, from the next model call on.
@@ -43,6 +50,10 @@ pub enum Command {
         /// What the summary should pay attention to.
         instructions: Option<String>,
     },
+    /// Asks the model something that stays out of the conversation: no other answer knows of it, and
+    /// nothing of it is stored. No tool runs for it. `Message::Beside` answers it, unless attnx ends
+    /// first.
+    AskBeside { request: String, question: String },
     /// Takes back a message that still waits.
     Withdraw { request: String },
     /// Decides whether a call runs whose status is `asking`. Only the first decision counts, and
@@ -93,7 +104,13 @@ pub enum Message {
     /// that the client knows. `Refused` follows, and attnx ends.
     Lost { after: EntryId },
     /// The answer to `Command::Open`.
-    Opened { protocol: u32, models: Vec<Offer> },
+    Opened {
+        protocol: u32,
+        /// What to open next time. An older attnx does not say it: it knows neither `Open::fork` nor
+        /// `Command::AskBeside`, and has opened the first conversation whatever the client named.
+        conversation: ConversationId,
+        models: Vec<Offer>,
+    },
     /// An item as it is now, new or changed. Its ID starts with a number, which is higher than that of
     /// every item of an earlier run.
     Item { id: String, item: Item },
@@ -108,7 +125,8 @@ pub enum Message {
     /// `{answer}.1` and so on. Items of the answer after these are gone: they come from an attempt
     /// that failed or was cut off, and another has taken its place.
     Answer { answer: TaskId, texts: usize },
-    /// The client has everything up to here, and can open the conversation after it.
+    /// The client has everything up to here, and can open the conversation after it. The last one
+    /// before a message of the user is where a fork leaves that message out.
     Position { after: EntryId },
     /// What happens now.
     Status {
@@ -125,10 +143,23 @@ pub enum Message {
         #[serde(flatten)]
         progress: InputProgress,
     },
+    /// What became of a question beside the conversation.
+    Beside {
+        request: String,
+        #[serde(flatten)]
+        end: BesideEnd,
+    },
     /// What a program can count. It holds no text of the conversation.
     Event { event: Event },
     /// A command that has no effect, and why.
     Refused { why: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum BesideEnd {
+    Answered { text: String },
+    Failed { why: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

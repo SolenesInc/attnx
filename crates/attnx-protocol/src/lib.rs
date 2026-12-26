@@ -9,4 +9,4 @@ mod view;
 mod wire;
 
 pub use server::serve;
-pub use wire::{Command, Item, Message, Setup, VERSION};
+pub use wire::{BesideEnd, Command, Item, Message, Setup, VERSION};

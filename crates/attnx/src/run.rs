@@ -51,6 +51,7 @@ async fn talk(options: Run, host: Host) -> Result<ExitCode, Box<dyn Error>> {
     })
     .await?;
     eprintln!("Session: {}", path.display());
+    chat.stop_others().await?;
     let mut printer = Printer::new(chat.clone()).await?;
     match options.prompt {
         Some(prompt) => {

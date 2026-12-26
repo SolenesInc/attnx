@@ -6,11 +6,14 @@ use attnx_kernel::{
     SubmissionRecord, TaskId, Tasks, Tx, Watch,
 };
 use attnx_models::Part;
-use attnx_telemetry::Event;
+use attnx_telemetry::{Event, ToolCallEnd};
 
+use crate::beside;
 use crate::compaction::Compaction;
 use crate::context;
-use crate::documents::{Ask, Decision, Inbox, Live, Mode, ModelRef, Queued, Settings, Totals};
+use crate::documents::{
+    Ask, Decision, Inbox, Live, Mode, ModelRef, Note, Queued, Settings, Totals,
+};
 use crate::generation::Generation;
 use crate::host::{Host, Offer};
 use crate::runs;
@@ -236,12 +239,62 @@ impl Conversation {
     /// background does not stop.
     pub async fn abort(&self) -> Result<Vec<Queued>, SessionError> {
         self.session()
+            .commit(async |tx| self.stop(tx, false).await)
+            .await
+    }
+
+    /// Starts a conversation that goes on from `at`, an entry of this one, and knows nothing of what
+    /// came after it. It only hears which calls no longer run that went on in the background at that
+    /// point. This one stays as it is.
+    pub async fn fork(&self, at: EntryId) -> Result<Conversation, SessionError> {
+        let later = self.entries(Some(at)).await?;
+        let ended = later.iter().filter_map(|entry| match Note::of(entry) {
+            Some(Note::Background { background, end }) => Some((background, end)),
+            _ => None,
+        });
+        let ended: Vec<_> = ended.collect();
+        let fork = self.session().commit(async |tx| {
+            let live = tx.existing_doc::<Live>(self.id).await?;
+            let running = live.map(|live| live.background.clone()).unwrap_or_default();
+            let running = running.into_iter().map(|call| (call, ToolCallEnd::Aborted));
+            let calls = ended.into_iter().chain(running);
+            let fork = tx.fork_conversation(self.id, at, None).await?;
+            for (call, end) in calls.filter(|(call, _)| call.id.0 < at.0) {
+                runs::tell_gone(tx, fork, call, end).await?;
+            }
+            Ok::<_, SessionError>(fork)
+        });
+        Ok(self.agent.conversation(fork.await?))
+    }
+
+    /// Stops all work of the session's other conversations, also what goes on in the background, and
+    /// takes back the messages that wait there. Without this, the runner goes on with them too.
+    pub async fn stop_others(&self) -> Result<(), SessionError> {
+        self.session()
             .commit(async |tx| {
-                tx.abort_conversation(self.id, false);
-                let is_asked = |item: &Queued| !matches!(item.ask, Ask::Hear { .. });
-                self.withdraw_from(tx, "aborted", is_asked).await
+                for id in tx.conversations_at_work() {
+                    if id == self.id {
+                        continue;
+                    }
+                    self.agent.conversation(id).stop(tx, true).await?;
+                    let live = tx.doc(id, Live::default).await?;
+                    for call in std::mem::take(&mut live.background) {
+                        runs::tell_gone(tx, id, call, ToolCallEnd::Aborted).await?;
+                    }
+                }
+                Ok(())
             })
             .await
+    }
+
+    /// Asks the model something beside the conversation, which it knows up to here. Neither the
+    /// question nor the answer joins the conversation, and nothing is stored, so a crash forgets
+    /// both. Telemetry has what it cost. The inner error says why there is no answer.
+    pub async fn ask_beside(
+        &self,
+        question: impl Into<String>,
+    ) -> Result<Result<String, String>, SessionError> {
+        beside::ask(&self.agent.host, self.session(), self.id, question.into()).await
     }
 
     /// What became of the input with this request ID. None when it never came.
@@ -290,6 +343,12 @@ impl Conversation {
 
     pub fn session(&self) -> &Session {
         &self.agent.session
+    }
+
+    async fn stop(&self, tx: &mut Tx<'_>, background: bool) -> Result<Vec<Queued>, SessionError> {
+        tx.abort_conversation(self.id, background);
+        let is_asked = |item: &Queued| !matches!(item.ask, Ask::Hear { .. });
+        self.withdraw_from(tx, "aborted", is_asked).await
     }
 
     async fn withdraw_from(

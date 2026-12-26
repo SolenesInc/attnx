@@ -144,7 +144,7 @@ is one line of JSON. The program sends:
 and gets, among others:
 
 ```json
-{"type": "opened", "protocol": 1, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "compactAt": 272000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"], "price": {"input": 0.1, "output": 0.5}, "more": false}]}
+{"type": "opened", "protocol": 1, "conversation": 1, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "compactAt": 272000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"], "price": {"input": 0.1, "output": 0.5}, "more": false}]}
 {"type": "item", "id": "5", "item": {"kind": "user", "request": "1", "text": "How many files are here?", "images": 0}}
 {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "asking", "text": "", "images": 0}}
 {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "done", "end": "done", "text": "3\n", "images": 0, "details": {"exitCode": 0}}}
@@ -159,6 +159,32 @@ crash, the program starts attnx again, opens the session after the last position
 sends again each message that it is not sure of, because one `request` counts once. When the session
 does not hold that position, attnx says `lost` and ends, and the program starts it again and opens the
 session from its beginning.
+
+A program can let a person go back to an earlier message and go on from there. It starts attnx again on
+the same file, and opens the session with `fork` at the last `position` that came before that message:
+
+```json
+{"type": "open", "protocol": 1, "conversation": 1, "after": 12, "fork": true, "setup": {"cwd": "/work", "model": {"provider": "openai", "model": "gpt-6-luna"}, "freeTools": ["read"]}}
+```
+
+No position comes before the first message of a session. To go back to that one, start a new session.
+
+A fork starts a new conversation in the file. The model knows what came before the position and nothing of
+what came after it, and the provider's cache still has the part that stays. `opened` gives the
+`conversation` that is open now. The program stores it, and names it each time it opens the session. The
+earlier conversation stays whole, so the program can go back to it by naming that one, without `fork`. Only
+one conversation works at a time: opening one stops the work of the others, also their commands in the
+background. The model hears in each conversation which of its commands no longer run.
+
+`askBeside`, with a `request` and a `question`, asks the model something that stays out of the conversation.
+The model knows everything up to there, but no tool runs, and attnx stores neither the question nor the
+answer. The message `beside` has the same `request` and a `status`: `answered` with the `text`, or `failed`
+with `why`.
+
+An older attnx ignores `conversation` and `fork`, and opens the first conversation. It leaves
+`conversation` out of `opened`, so the program can tell. The program then has to end attnx before it
+submits anything, if it asked for another conversation or for a fork. When it named a position of another
+conversation, an older attnx can say `lost` instead, although the file still holds that conversation.
 
 `opened.models` includes both OpenCode lists after the others only when `OPENCODE_API_KEY` is set.
 A `modelCalled` event gives the `payer`: `plan` for ChatGPT, `key` for a direct API key, or `go`,

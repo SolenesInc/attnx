@@ -516,8 +516,8 @@ fn a_fork_before_a_result_does_not_claim_that_the_call_did_nothing() {
     let fork = lab.fork(at);
     lab.machine.run(fork.submit(Input::text("other"))).unwrap();
     lab.machine.work();
-    let unknown = "tool#a error Nothing is known of this call here, because the conversation left \
-                   another one before the call had ended. It may have done its work.";
+    let unknown = "tool#a error This call had not ended at this point of the conversation, so \
+                   nothing more is known of it here. It may still run, or may have done its work.";
     assert_eq!(lab.seen()[3], unknown);
 }
 

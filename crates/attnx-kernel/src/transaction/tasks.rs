@@ -1,5 +1,5 @@
 use std::collections::btree_map::Entry;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::rc::Rc;
 
 use indexmap::IndexMap;
@@ -142,6 +142,13 @@ impl Tx<'_> {
             self.mark(*task, None);
         });
         inside
+    }
+
+    /// The conversations that have a task which has not ended, in the background too.
+    pub fn conversations_at_work(&self) -> BTreeSet<ConversationId> {
+        let live = self.all_live().into_iter();
+        let tasks = live.filter_map(|(id, _)| self.live(id));
+        tasks.map(|task| task.conversation_id).collect()
     }
 
     /// Hands a value to the task. It wakes the task when it sleeps on the key, and otherwise waits

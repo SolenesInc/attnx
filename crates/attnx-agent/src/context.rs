@@ -209,8 +209,8 @@ fn arrange<'a>(messages: impl Iterator<Item = &'a Message>) -> Vec<Message> {
                 let missing = match answer.stop_reason {
                     StopReason::Length => "The call did not run, because the answer was cut short.",
                     _ => {
-                        "Nothing is known of this call here, because the conversation left another \
-                         one before the call had ended. It may have done its work."
+                        "This call had not ended at this point of the conversation, so nothing more \
+                         is known of it here. It may still run, or may have done its work."
                     }
                 };
                 let results: Vec<_> = answer

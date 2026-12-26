@@ -2,11 +2,12 @@ use std::pin::pin;
 
 use attnx_agent::{Agent, Compact, Conversation, Input, Settings};
 use attnx_kernel::{Delivery, SessionError, SubmissionProgress};
-use futures::future::{Either, select};
+use futures::future::{Either, pending, select};
+use futures::stream::FuturesUnordered;
 use futures::{Stream, StreamExt};
 
 use crate::view::{View, asking};
-use crate::wire::{Command, Message, Setup, VERSION};
+use crate::wire::{BesideEnd, Command, Message, Setup, VERSION};
 
 const EVERY_TOOL: &str = "*";
 
@@ -17,14 +18,13 @@ pub async fn serve(
     lines: impl Stream<Item = String>,
     send: impl Fn(Message),
 ) -> Result<(), SessionError> {
-    let chat = agent.root();
     let mut lines = pin!(lines);
     let Some(line) = lines.next().await else {
         return Ok(());
     };
     let refuse = |why: String| send(Message::Refused { why });
-    let mut view = match open(agent, &chat, &line, &send).await {
-        Ok(view) => view,
+    let (chat, mut view) = match open(agent, &line, &send).await {
+        Ok(opened) => opened,
         Err(error) => {
             if let SessionError::Rejected(why) = &error {
                 refuse(why.clone());
@@ -34,18 +34,35 @@ pub async fn serve(
     };
     send(Message::Opened {
         protocol: VERSION,
+        conversation: chat.id(),
         models: agent.models(),
     });
     let talk = async {
+        let mut questions = FuturesUnordered::new();
         loop {
-            let news = match select(lines.next(), pin!(view.next())).await {
-                Either::Left((None, _)) => return Ok(()),
-                Either::Left((Some(line), _)) => match read(&line) {
-                    Ok(command) => obey(agent, &chat, command).await,
-                    Err(error) => Err(error),
-                },
-                Either::Right((news, _)) => news,
+            let mut asked = None;
+            let news = {
+                let answer = async {
+                    match questions.next().await {
+                        Some(answer) => answer,
+                        None => pending().await,
+                    }
+                };
+                let (seen, answer) = (pin!(view.next()), pin!(answer));
+                match select(lines.next(), select(seen, answer)).await {
+                    Either::Left((None, _)) => return Ok(()),
+                    Either::Left((Some(line), _)) => match read(&line) {
+                        Ok(Command::AskBeside { request, question }) => {
+                            asked = Some(ask_beside(&chat, request, question));
+                            Ok(Vec::new())
+                        }
+                        Ok(command) => obey(agent, &chat, command).await,
+                        Err(error) => Err(error),
+                    },
+                    Either::Right((Either::Left((news, _)) | Either::Right((news, _)), _)) => news,
+                }
             };
+            questions.extend(asked);
             match news {
                 Ok(news) => news.into_iter().for_each(&send),
                 Err(SessionError::Rejected(why)) => refuse(why),
@@ -61,13 +78,14 @@ pub async fn serve(
 
 async fn open(
     agent: &Agent,
-    chat: &Conversation,
     line: &str,
     send: impl Fn(Message),
-) -> Result<View, SessionError> {
+) -> Result<(Conversation, View), SessionError> {
     let Command::Open {
         protocol,
         after,
+        conversation,
+        fork,
         setup,
     } = read(line)?
     else {
@@ -76,15 +94,36 @@ async fn open(
     if protocol != VERSION {
         return rejected(format!("attnx speaks protocol {VERSION}, not {protocol}"));
     }
-    let view = View::open(chat.clone(), after).await?;
+    let mut chat = conversation.map_or_else(|| agent.root(), |id| agent.conversation(id));
+    let mut view = View::open(chat.clone(), after).await?;
     if let Some(after) = after
         && !view.is_after(after)
     {
         send(Message::Lost { after });
         return rejected(format!("the session does not hold position {after}"));
     }
-    configure(agent, chat, setup).await?;
-    Ok(view)
+    if fork {
+        let Some(at) = after else {
+            return rejected("a fork needs the position that it goes on from");
+        };
+        chat = chat.fork(at).await?;
+        view = View::open(chat.clone(), after).await?;
+    }
+    configure(agent, &chat, setup).await?;
+    chat.stop_others().await?;
+    Ok((chat, view))
+}
+
+async fn ask_beside(
+    chat: &Conversation,
+    request: String,
+    question: String,
+) -> Result<Vec<Message>, SessionError> {
+    let end = match chat.ask_beside(question).await? {
+        Ok(text) => BesideEnd::Answered { text },
+        Err(why) => BesideEnd::Failed { why },
+    };
+    Ok(vec![Message::Beside { request, end }])
 }
 
 fn read(line: &str) -> Result<Command, SessionError> {
@@ -102,6 +141,7 @@ async fn obey(
             configure(agent, chat, setup).await?;
             Ok(Vec::new())
         }
+        Command::AskBeside { .. } => unreachable!("the loop takes it, to go on meanwhile"),
         Command::Submit {
             request,
             content,

@@ -4,15 +4,15 @@ use attnx_kernel::{
     ConversationId, EntryId, InputProgress, NewEntry, NewSubmission, SessionError, Settlement,
     SubmissionId, SubmissionProgress, TaskId, TaskOwner, Tx, Unanswered,
 };
-use attnx_models::{AssistantMessage, Message, StopReason, Usage, UserMessage};
-use attnx_telemetry::RunEnd;
+use attnx_models::{AssistantMessage, Message, Part, StopReason, Usage, UserMessage};
+use attnx_telemetry::{RunEnd, ToolCallEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::compaction::{Compaction, CompactionInput};
 use crate::documents::{
-    Ask, Attempt, CompactionReason, Inbox, Live, LiveCompaction, LiveRun, Mode, ModelFailure, Note,
-    Queued, RunFailure, RunReport, Totals,
+    Ask, Attempt, BackgroundCall, CompactionReason, Inbox, Live, LiveCompaction, LiveRun, Mode,
+    ModelFailure, Note, Queued, RunFailure, RunReport, Totals,
 };
 use crate::generation::{Generation, GenerationInput};
 
@@ -158,6 +158,29 @@ async fn place(
     let entry = tx.append_entry(conversation, entry).await?;
     tx.place_submission(id, entry).await?;
     Ok(id)
+}
+
+/// Tells the model that a call in the background has ended without its hearing of it. No run starts
+/// for that.
+pub(crate) async fn tell_gone(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+    background: BackgroundCall,
+    end: ToolCallEnd,
+) -> Result<(), SessionError> {
+    let BackgroundCall { id, name, .. } = &background;
+    let text = format!(
+        "This message comes from attnx, not from the user. The call of {name} that ran in the \
+         background as {id} does not run any more, and no other message comes about it. It may \
+         have done its work, or a part of it."
+    );
+    let message = Message::User(UserMessage {
+        content: vec![Part::text(text)],
+        timestamp: tx.now(),
+    });
+    let note = Note::Background { background, end };
+    append(tx, conversation, "background", &message, Some(note)).await?;
+    Ok(())
 }
 
 /// Starts a run that answers the inputs.
