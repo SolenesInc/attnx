@@ -12,6 +12,7 @@ cd "$(dirname "$0")/.."
 
 model=${1:-openai/gpt-6-luna}
 provider=${model%%/*}
+provider=${provider%-go}
 key=${provider^^}_API_KEY
 cargo build --release --locked -p attnx
 attnx=$PWD/target/release/attnx

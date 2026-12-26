@@ -12,7 +12,7 @@ use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::catalog::{Catalog, Source};
+use crate::catalog::{Catalog, Facts, Source};
 use crate::events::Events;
 use crate::provider::{
     Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Remedy, Request,
@@ -97,66 +97,96 @@ impl OpenAi {
         }
     }
 
-    async fn send(
-        &self,
-        secret: &str,
-        mut headers: Vec<(&'static str, String)>,
-        body: Vec<u8>,
-    ) -> Result<HttpResponse, CallError> {
-        headers.extend([
-            ("authorization", format!("Bearer {secret}")),
-            ("content-type", "application/json".into()),
-            ("accept", "text/event-stream".into()),
-        ]);
-        let sent = self.http.send(HttpRequest {
-            url: format!("{}/responses", self.base.trim_end_matches('/')),
-            headers,
-            body: Some(body),
-        });
-        sent.await.map_err(CallError::passing)
-    }
-
     async fn call(&self, request: Request, answer: &Answer) -> Result<(), CallError> {
         let response = match &self.payer {
             Payer::Key(key) => {
                 let facts = self.catalog.facts(Source::OpenAi, &request.model);
-                let explicit = facts.is_some_and(|facts| facts.explicit_cache);
-                let body = body(&request, explicit).to_string().into_bytes();
-                self.send(key, Vec::new(), body).await?
+                let url = format!("{}/responses", self.base.trim_end_matches('/'));
+                let post = responses(url, key, Source::OpenAi, request, facts);
+                self.http.send(post).await.map_err(CallError::passing)?
             }
             Payer::Plan(plan) => {
                 // A plan takes no more than 1 MiB as it is, and compressed it takes more
                 // (`chatgpt.ts` in opencode).
                 let mut headers = vec![("content-encoding", "zstd".into())];
                 // The plan's cache goes by it (`responses_session_id` in Codex's `client.rs`).
-                headers.extend(request.cache_key.clone().map(|key| ("session-id", key)));
+                headers.extend(
+                    request
+                        .cache_key()
+                        .map(|key| ("session-id", key.to_owned())),
+                );
                 let body = body_on_plan(&request).to_string();
                 let body = compress_to_vec(body.as_bytes(), CompressionLevel::Fastest);
+                let send = |token: &str, headers, body| {
+                    let url = format!("{}/responses", self.base.trim_end_matches('/'));
+                    self.http.send(post(url, token, headers, body))
+                };
                 let token = plan.token(None).await?;
-                let response = self.send(&token, headers.clone(), body.clone()).await?;
+                let response = send(&token, headers.clone(), body.clone())
+                    .await
+                    .map_err(CallError::passing)?;
                 if response.status == UNKNOWN {
                     let another = plan.token(Some(&token)).await?;
-                    self.send(&another, headers, body).await?
+                    send(&another, headers, body)
+                        .await
+                        .map_err(CallError::passing)?
                 } else {
                     response
                 }
             }
         };
-        if response.status != 200 {
-            return Err(refused(response).await);
-        }
-        let mut events = Events::new(response.body);
-        let mut stream = stream::Reader::default();
-        while let Some(event) = events.next().await.map_err(CallError::passing)? {
-            let event = serde_json::from_str(&event)
-                .map_err(|error| CallError::passing(format!("OpenAI sent no event: {error}")))?;
-            if stream.read(event, answer)? {
-                return Ok(());
-            }
-        }
-        let cut = "OpenAI's stream ended before the answer did";
-        Err(CallError::passing(cut))
+        read(response, answer).await
     }
+}
+
+pub(crate) fn responses(
+    url: String,
+    key: &str,
+    source: Source,
+    mut request: Request,
+    facts: Option<&Facts>,
+) -> HttpRequest {
+    if let Some(facts) = facts {
+        request.adapt(facts);
+    }
+    let explicit = source == Source::OpenAi && facts.is_some_and(|facts| facts.explicit_cache);
+    let body = body(&request, source, explicit).to_string().into_bytes();
+    post(url, key, vec![], body)
+}
+
+fn post(
+    url: String,
+    key: &str,
+    mut headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+) -> HttpRequest {
+    headers.extend([
+        ("authorization", format!("Bearer {key}")),
+        ("content-type", "application/json".into()),
+        ("accept", "text/event-stream".into()),
+    ]);
+    HttpRequest {
+        url,
+        headers,
+        body: Some(body),
+    }
+}
+
+pub(crate) async fn read(response: HttpResponse, answer: &Answer) -> Result<(), CallError> {
+    if response.status != 200 {
+        return Err(refused(response).await);
+    }
+    let mut events = Events::new(response.body);
+    let mut stream = stream::Reader::default();
+    while let Some(event) = events.next().await.map_err(CallError::passing)? {
+        let event = serde_json::from_str(&event)
+            .map_err(|error| CallError::passing(format!("OpenAI sent no event: {error}")))?;
+        if stream.read(event, answer)? {
+            return Ok(());
+        }
+    }
+    let cut = "OpenAI's stream ended before the answer did";
+    Err(CallError::passing(cut))
 }
 
 impl Provider for OpenAi {
@@ -186,7 +216,7 @@ impl Provider for OpenAi {
 /// A plan takes tools only as part of the input, and knows no options for its cache.
 /// https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
 fn body_on_plan(request: &Request) -> Value {
-    let mut body = body(request, false);
+    let mut body = body(request, Source::OpenAi, false);
     let fields = body.as_object_mut().expect("the body is an object");
     let tools = fields.shift_remove("tools").unwrap_or_default();
     if tools.as_array().is_some_and(|tools| !tools.is_empty()) {
@@ -201,7 +231,7 @@ fn body_on_plan(request: &Request) -> Value {
     body
 }
 
-fn body(request: &Request, explicit_cache: bool) -> Value {
+fn body(request: &Request, source: Source, explicit_cache: bool) -> Value {
     let tools = Setup::of(&request.messages)
         .tools
         .into_values()
@@ -217,7 +247,7 @@ fn body(request: &Request, explicit_cache: bool) -> Value {
         });
     let mut body = json!({
         "model": request.model,
-        "input": input::items(&request.messages, &request.model),
+        "input": input::items(&request.messages, source, &request.model),
         "tools": tools.collect::<Vec<_>>(),
         "tool_choice": "auto",
         "parallel_tool_calls": true,
@@ -226,7 +256,7 @@ fn body(request: &Request, explicit_cache: bool) -> Value {
         "store": false,
         "stream": true,
     });
-    match &request.cache_key {
+    match request.cache_key() {
         Some(key) => body["prompt_cache_key"] = json!(key),
         // OpenAI asks a quarter more for input that it keeps. Models before GPT-5.6 do not, and
         // know no such option.

@@ -153,6 +153,13 @@ fn a_client_that_names_no_model_gets_the_first_one() {
     let opened = client.until(|message| message["type"] == "opened").pop();
     let models = opened.unwrap()["models"].take();
     assert!(models.as_array().unwrap().len() > 1);
+    assert!(
+        models
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|model| matches!(model["provider"].as_str(), Some("openai" | "anthropic")))
+    );
     client.send(json!({"type": "configure", "setup": {"cwd": folder.path()}}));
     client.ask("r1", "hi");
     assert_eq!(service.requests.recv().unwrap()["model"], models[0]["id"]);

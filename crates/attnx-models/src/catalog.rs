@@ -70,7 +70,7 @@ pub(crate) struct Facts {
     hidden: bool,
     expensive_above: Option<u64>,
     price: Price,
-    efforts: Vec<String>,
+    pub efforts: Vec<String>,
     pub api: Api,
     pub system_updates: bool,
     pub tool_updates: bool,

@@ -250,7 +250,7 @@ while read -r line; do
         *'"initialize"'*) answer='"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"greeter","version":"1"}}' ;;
         *'"tools/list"'*) answer='"result":{"tools":[{"name":"greet","inputSchema":{"type":"object"}},{"name":"leave","inputSchema":{"type":"object"}}]}' ;;
         *'"leave"'*) exit ;;
-        *'"tools/call"'*) answer='"result":{"content":[{"type":"text","text":"Hello '$OPENAI_API_KEY$ATTNX_MCP_SERVERS'."}]}' ;;
+        *'"tools/call"'*) answer='"result":{"content":[{"type":"text","text":"Hello '$OPENAI_API_KEY$OPENCODE_API_KEY$ATTNX_MCP_SERVERS'."}]}' ;;
         *) continue ;;
     esac
     echo '{"jsonrpc":"2.0","id":'$id,$answer'}'
@@ -268,7 +268,11 @@ fn a_program_that_ended_starts_again_and_ends_with_attnx() {
         whole([said("Done.")]),
     ]);
     let servers = json!({"greeter": greeter});
-    let mut client = Client::start_with(&folder, &service, &Value::Null, &servers);
+    let mut command = Client::command(&folder, &service);
+    command
+        .env("ATTNX_MCP_SERVERS", servers.to_string())
+        .env("OPENCODE_API_KEY", "shared");
+    let mut client = Client::open(&mut command, &Value::Null, json!({"cwd":folder.path()}));
     client.ask("r1", "go");
     let left = allow_until_done(&mut client);
     assert_eq!(left["end"], "failed", "{left}");

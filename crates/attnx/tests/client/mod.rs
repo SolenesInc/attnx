@@ -26,7 +26,20 @@ impl Client {
 
     /// Starts attnx with MCP servers too.
     pub fn start_with(folder: &TempDir, service: &Service, after: &Value, servers: &Value) -> Self {
-        let mut attnx = Command::new(env!("CARGO_BIN_EXE_attnx"))
+        let setup = json!({
+            "cwd": folder.path(),
+            "model": {"provider": "openai", "model": "one"},
+            "instructions": "Be kind.",
+            "freeTools": ["read"],
+        });
+        let mut command = Self::command(folder, service);
+        command.env("ATTNX_MCP_SERVERS", servers.to_string());
+        Self::open(&mut command, after, setup)
+    }
+
+    pub fn command(folder: &TempDir, service: &Service) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_attnx"));
+        command
             .args(["serve", "--stdio", "--session"])
             .arg(folder.path().join("session.db"))
             .env("HOME", folder.path().join("home"))
@@ -37,23 +50,21 @@ impl Client {
             .env("OPENAI_API_KEY", "secret key")
             .env("OPENAI_BASE_URL", &service.url)
             .env_remove("ANTHROPIC_API_KEY")
-            .env("ATTNX_MCP_SERVERS", servers.to_string())
+            .env_remove("ATTNX_MCP_SERVERS")
+            .env("ATTNX_OPENCODE_URL", service.url.trim_end_matches("/v1"))
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::piped());
+        command
+    }
+
+    pub fn open(command: &mut Command, after: &Value, setup: Value) -> Self {
+        let mut attnx = command.spawn().unwrap();
         let mut client = Client {
             commands: attnx.stdin.take(),
             messages: BufReader::new(attnx.stdout.take().unwrap()).lines(),
             attnx,
             after: after.clone(),
         };
-        let setup = json!({
-            "cwd": folder.path(),
-            "model": {"provider": "openai", "model": "one"},
-            "instructions": "Be kind.",
-            "freeTools": ["read"],
-        });
         client.send(json!({
             "type": "open", "protocol": VERSION, "after": after, "setup": setup,
         }));

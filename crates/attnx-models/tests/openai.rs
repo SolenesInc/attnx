@@ -95,6 +95,17 @@ fn a_model_gets_its_own_reasoning_back_and_another_model_does_not() {
         reasoning: 12,
     };
     assert_eq!(answer.usage, usage);
+    // A previous response from the same model can predate a change from Messages to Responses.
+    let Some(Message::Assistant(previous)) = chat.messages.last_mut() else {
+        unreachable!()
+    };
+    previous.content.insert(
+        0,
+        Block::Thinking {
+            thinking: "Old thinking".into(),
+            thinking_signature: Some(json!({"signature":"old"}).to_string()),
+        },
+    );
     chat.tell(&answer.tool_calls().next().unwrap().id, "README.md\n");
     assert_eq!(chat.answer().text(), "One file.");
     chat.model = "gpt-6.2-sol";

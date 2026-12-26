@@ -132,7 +132,8 @@ impl Task for Compaction {
             model: model.clone(),
             effort: settings.effort.clone(),
             messages: question(&cut.before, instructions, began),
-            cache_key: None,
+            session: settings.cache_key,
+            cache: false,
         };
         let called = service.answer(request, &answer).await;
         let mut message = answer.into_inner();

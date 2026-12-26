@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use attnx::Client;
-use attnx_models::{Anthropic, Catalog, Http, HttpRequest, Source};
+use attnx_models::{Anthropic, Catalog, Http, HttpRequest, OpenCode, Source};
 use futures::TryStreamExt;
 use futures::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -98,7 +98,7 @@ async fn ids(client: &Client, source: Source, key: &str) -> Result<BTreeSet<Stri
         last_id: Option<String>,
     }
 
-    let base = base(source);
+    let base = base(source)?;
     let url = match source {
         Source::OpenAi => format!("{base}/models"),
         _ => format!("{base}/v1/models"),
@@ -109,7 +109,11 @@ async fn ids(client: &Client, source: Source, key: &str) -> Result<BTreeSet<Stri
             ("x-api-key", key.to_owned()),
             ("anthropic-version", Anthropic::VERSION.into()),
         ],
-        _ => vec![("authorization", format!("Bearer {key}"))],
+        Source::OpenAi => vec![("authorization", format!("Bearer {key}"))],
+        Source::OpenCode | Source::OpenCodeGo => vec![
+            ("authorization", format!("Bearer {key}")),
+            ("user-agent", OpenCode::USER_AGENT.into()),
+        ],
     };
     let mut ids = BTreeSet::new();
     loop {

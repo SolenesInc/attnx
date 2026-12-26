@@ -5,8 +5,10 @@ use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use serde::{Deserialize, Serialize};
 
+use crate::catalog::{Api, Facts};
 use crate::growing::Growing;
 use crate::message::{AssistantMessage, Message};
+use crate::setup::Setup;
 
 /// A service whose models answer conversations.
 pub trait Provider {
@@ -16,6 +18,15 @@ pub trait Provider {
     /// The models that a person can choose from, first the one to start with. A request can name
     /// another one.
     fn models(&self) -> Vec<Model>;
+
+    /// Also for a model in a saved conversation that is no longer offered.
+    fn compact_at(&self, id: &str) -> Option<u64> {
+        self.models()
+            .into_iter()
+            .filter(|model| model.id == id)
+            .map(|model| model.compact_at)
+            .min()
+    }
 
     /// Writes the model's answer into `answer` while it streams in, and returns once it is whole.
     /// Dropping the future ends the call.
@@ -33,6 +44,10 @@ impl<P: Provider + ?Sized> Provider for Rc<P> {
 
     fn models(&self) -> Vec<Model> {
         (**self).models()
+    }
+
+    fn compact_at(&self, id: &str) -> Option<u64> {
+        (**self).compact_at(id)
     }
 
     fn answer<'a>(
@@ -75,9 +90,41 @@ pub struct Request {
     /// How hard the model thinks, in the provider's own words. Without it the provider decides.
     pub effort: Option<String>,
     pub messages: Vec<Message>,
-    /// Is the same for all requests of a conversation, so that the provider can find the work that
-    /// it did for the ones before. None when no other request starts as this one does.
-    pub cache_key: Option<String>,
+    /// Identifies the conversation, also on a request to compact it.
+    pub session: String,
+    /// Whether a later request can start as this one does.
+    pub cache: bool,
+}
+
+impl Request {
+    pub fn cache_key(&self) -> Option<&str> {
+        self.cache.then_some(&self.session)
+    }
+
+    /// Some APIs take one setup at the front. Others accept new words but no new tools inline.
+    /// Change the request, never the history that another model may see later.
+    pub(crate) fn adapt(&mut self, facts: &Facts) {
+        if facts.efforts.is_empty() {
+            self.effort = None;
+        }
+        if !facts.system_updates {
+            let setup = Setup::of(&self.messages);
+            self.messages
+                .retain(|message| !matches!(message, Message::System(_)));
+            if let Some(first) = Setup::default().change_to(&setup, 0) {
+                self.messages.insert(0, Message::System(first));
+            }
+        } else if facts.api == Api::Messages && !facts.tool_updates {
+            let tools = Setup::of(&self.messages).tools.into_values().collect();
+            let mut first = Some(tools);
+            for message in &mut self.messages {
+                if let Message::System(change) = message {
+                    change.tools_added = first.take().unwrap_or_default();
+                    change.tools_removed.clear();
+                }
+            }
+        }
+    }
 }
 
 /// Why a call has no whole answer.

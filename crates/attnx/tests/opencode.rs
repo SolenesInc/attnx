@@ -1,0 +1,239 @@
+//! Both OpenCode routes through `serve`, including the second request after a real tool ran.
+
+mod client;
+mod service;
+
+use client::{Client, is_idle};
+use serde_json::{Value, json};
+use service::{Reply, Service, called, said, whole};
+use tempfile::TempDir;
+
+fn setup(folder: &TempDir, provider: &str, model: &str) -> Value {
+    json!({"cwd": folder.path(), "model": {"provider": provider, "model": model},
+        "effort":"low", "instructions":"First setup", "freeTools":["read"]})
+}
+
+fn open(folder: &TempDir, service: &Service, setup: Value) -> Client {
+    let mut command = Client::command(folder, service);
+    command
+        .env_remove("OPENAI_API_KEY")
+        .env("OPENCODE_API_KEY", "shared");
+    Client::open(&mut command, &Value::Null, setup)
+}
+
+fn session(service: &Service, path: &str) -> String {
+    let (what, headers) = service.heads.recv().unwrap();
+    assert_eq!(what, format!("POST /inference{path}"));
+    assert_eq!(headers["authorization"], "Bearer shared");
+    assert_eq!(
+        headers["user-agent"],
+        concat!("attnx/", env!("CARGO_PKG_VERSION"))
+    );
+    if path.ends_with("messages") {
+        assert_eq!(headers["x-api-key"], "shared");
+        assert!(headers.contains_key("anthropic-version"));
+    }
+    let session = &headers["x-opencode-session"];
+    assert!(!session.is_empty());
+    session.clone()
+}
+
+fn ask(client: &mut Client, request: &str, text: &str) -> Vec<Value> {
+    client.ask(request, text);
+    let lines = client.until(is_idle);
+    let end = lines
+        .iter()
+        .find(|line| line["item"]["kind"] == "end")
+        .unwrap();
+    assert_eq!(end["item"]["end"], "answered", "{end}");
+    lines
+}
+
+#[test]
+fn one_key_offers_both_prefixes_last_and_never_chooses_them() {
+    let folder = tempfile::tempdir().unwrap();
+    let service = Service::new([]);
+    let mut client = open(&folder, &service, json!({"cwd": folder.path()}));
+    let lines = client.until(is_idle);
+    let opened = lines.iter().find(|line| line["type"] == "opened").unwrap();
+    assert_eq!(opened["protocol"], 1);
+    let mut providers: Vec<_> = opened["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| &m["provider"])
+        .collect();
+    providers.dedup();
+    assert_eq!(
+        providers,
+        ["openai", "anthropic", "opencode-go", "opencode"]
+    );
+    client.ask("r1", "hello");
+    let end = client
+        .until(|line| line["item"]["kind"] == "end")
+        .pop()
+        .unwrap();
+    assert!(
+        end["item"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("OPENAI_API_KEY")
+    );
+}
+
+#[test]
+fn translated_responses_return_reasoning_and_an_image_only_to_the_right_plan() {
+    let folder = tempfile::tempdir().unwrap();
+    image::RgbImage::new(1, 1)
+        .save(folder.path().join("pixel.png"))
+        .unwrap();
+    let reasoning = json!({"type":"reasoning", "summary":[], "encrypted_content":"seal",
+        "content":[{"type":"reasoning_text","text":"Check the image."}]});
+    let thought = vec![
+        json!({"type":"response.output_item.added","item":{"type":"reasoning","summary":[]}}),
+        json!({"type":"response.reasoning_text.delta","delta":"Check the image."}),
+        json!({"type":"response.output_item.done","item":reasoning}),
+    ];
+    let service = Service::new([
+        whole([thought, called("a", "read", json!({"path":"pixel.png"}))]),
+        whole([said("Black.")]),
+        whole([said("Yes.")]),
+    ]);
+    let model = "deepseek-v4.1-flash";
+    let mut client = open(&folder, &service, setup(&folder, "opencode-go", model));
+    client.until(is_idle);
+    let lines = ask(&mut client, "r1", "Read the pixel");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line["item"] == json!({"kind":"thinking","text":"Check the image."}))
+    );
+    let path = "/go/openai/v1/responses";
+    let conversation = session(&service, path);
+    assert_eq!(session(&service, path), conversation);
+    let first = service.requests.recv().unwrap();
+    assert_eq!(first["model"], model);
+    assert_eq!(first["prompt_cache_key"], conversation);
+    assert_eq!(first["reasoning"]["effort"], "low");
+    let second = service.requests.recv().unwrap();
+    let items = second["input"].as_array().unwrap();
+    assert!(items.contains(&reasoning));
+    let output = items.last().unwrap();
+    assert_eq!(output["call_id"], "a");
+    assert!(
+        output["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|part| part["type"] == "input_image")
+    );
+
+    client.send(json!({"type":"configure", "setup":setup(&folder, "opencode", model)}));
+    ask(&mut client, "r2", "Are you sure?");
+    assert_eq!(session(&service, "/openai/v1/responses"), conversation);
+    let third = service.requests.recv().unwrap();
+    assert!(!third.to_string().contains("\"seal\""));
+}
+
+fn messages(blocks: Vec<Value>, reason: &str) -> Reply {
+    let mut events = vec![json!({"type":"message_start","message":{"id":"msg_1"}})];
+    events.extend(blocks);
+    events.push(
+        json!({"type":"message_delta","delta":{"stop_reason":reason},"usage":{"output_tokens":20}}),
+    );
+    events.push(json!({"type":"message_stop"}));
+    Reply::Whole(events)
+}
+
+#[test]
+fn messages_keep_signed_thinking_and_observe_the_output_limit() {
+    let folder = tempfile::tempdir().unwrap();
+    image::RgbImage::new(1, 1)
+        .save(folder.path().join("pixel.png"))
+        .unwrap();
+    let call = messages(
+        vec![
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"Look."}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"read"}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"pixel.png\"}"}}),
+            json!({"type":"content_block_stop","index":1}),
+        ],
+        "tool_use",
+    );
+    let answer = || {
+        messages(
+            vec![
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Black."}}),
+                json!({"type":"content_block_stop","index":0}),
+            ],
+            "end_turn",
+        )
+    };
+    let service = Service::new([call, answer(), answer()]);
+    let mut client = open(
+        &folder,
+        &service,
+        setup(&folder, "opencode", "claude-haiku-5-5"),
+    );
+    client.until(is_idle);
+    ask(&mut client, "r1", "Read the pixel");
+    let path = "/anthropic/v1/messages";
+    let conversation = session(&service, path);
+    assert_eq!(session(&service, path), conversation);
+    let first = service.requests.recv().unwrap();
+    assert_eq!(first["max_tokens"], 128_000);
+    let second = service.requests.recv().unwrap();
+    assert_eq!(second["messages"][1]["content"][0]["signature"], "signed");
+    let result = &second["messages"][2]["content"][0];
+    assert_eq!(result["tool_use_id"], "a");
+    assert!(
+        result["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|part| part["type"] == "image")
+    );
+
+    let mut next = setup(&folder, "opencode", "claude-haiku-4-5");
+    next["instructions"] = json!("New setup");
+    client.send(json!({"type":"configure", "setup":next}));
+    ask(&mut client, "r2", "Try again");
+    let third = service.requests.recv().unwrap();
+    assert_eq!(third["max_tokens"], 64_000);
+    assert!(third.get("thinking").is_none());
+    assert!(third.get("output_config").is_none());
+    assert!(third["system"].to_string().contains("New setup"));
+    assert!(!third["messages"].to_string().contains("setup"));
+    assert!(!third.to_string().contains("\"signed\""));
+}
+
+#[test]
+fn go_compacts_on_the_same_session_without_requesting_cache_storage() {
+    let folder = tempfile::tempdir().unwrap();
+    // Each answer alone is longer than the 20,000 tokens left after a summary.
+    let service = Service::new([
+        whole([said(&"a".repeat(105_000))]),
+        whole([said(&"b".repeat(105_000))]),
+        whole([said("Summary.")]),
+    ]);
+    let mut client = open(
+        &folder,
+        &service,
+        setup(&folder, "opencode-go", "gpt-6-luna"),
+    );
+    client.until(is_idle);
+    ask(&mut client, "r1", "One");
+    ask(&mut client, "r2", "Two");
+    client.send(json!({"type":"compact", "request":"r3"}));
+    let lines = client.until(is_idle);
+    assert!(lines.iter().any(|line| line["item"]["end"] == "compacted"));
+    let path = "/go/openai/v1/responses";
+    let conversation = session(&service, path);
+    assert_eq!(session(&service, path), conversation);
+    assert_eq!(session(&service, path), conversation);
+    let summary = service.requests.iter().last().unwrap();
+    assert!(summary.get("prompt_cache_key").is_none());
+    assert!(summary.get("prompt_cache_options").is_none());
+}

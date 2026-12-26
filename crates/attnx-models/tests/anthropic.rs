@@ -141,11 +141,11 @@ fn a_conversation_goes_on_that_another_provider_began() {
             text_signature: Some("msg_1".into()),
         },
         call("call_1|fc_1", "bash", json!({"command": "ls"})),
-        call("call_2|fc_2", "read", json!({"path": "a.png"})),
+        call("functions.read:0", "read", json!({"path": "a.png"})),
     ];
     chat.messages.push(Message::Assistant(answer));
     chat.tell("call_1|fc_1", "\n");
-    chat.tell("call_2|fc_2", "A picture");
+    chat.tell("functions.read:0", "A picture");
     let Some(Message::ToolResult(result)) = chat.messages.last_mut() else {
         unreachable!()
     };
@@ -242,4 +242,13 @@ fn only_an_error_that_can_pass_is_tried_again() {
         let error = CallError::new(format!("Anthropic: {message}"), remedy);
         assert_eq!(error_of(recording), error);
     }
+}
+
+#[test]
+fn a_model_without_inline_tools_gets_the_current_tools_and_only_the_changed_words_inline() {
+    let mut chat = chat("current_tools", "claude-sonnet-5");
+    chat.set_up(&[("folder", "/old")], &["look"]);
+    chat.say("go");
+    chat.set_up(&[("folder", "/new")], &["run"]);
+    assert_eq!(chat.answer().text(), "Done.");
 }

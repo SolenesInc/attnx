@@ -1,0 +1,5 @@
+{"type":"transcript_start","provider":"anthropic","scenario":"Sonnet 5 allows system changes but no inline tools"}
+{"type":"expect_outbound","frame":{"model":"claude-sonnet-5","tools":[{"name":"run"}],"messages":[{"role":"user","content":[{"text":"go"}]},{"role":"system","content":[{"type":"text","text":"From here on, this is <folder>:\n\n<folder>\n/new\n</folder>"}]}]}}
+{"type":"emit_inbound","frame":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Done."}}}
+{"type":"emit_inbound","frame":{"type":"content_block_stop","index":0}}
+{"type":"emit_inbound","frame":{"type":"message_stop"}}

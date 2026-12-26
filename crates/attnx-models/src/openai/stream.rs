@@ -176,11 +176,23 @@ impl Reader {
                 }
             }),
             Event::Done(ItemAt { output_index, item }) => {
-                let Some(whole) = block(item) else {
+                let Some(mut whole) = block(item) else {
                     return Ok(false);
                 };
                 match self.open.remove(&output_index) {
-                    Some(at) => answer.change(|message| message.content[at] = whole),
+                    Some(at) => answer.change(|message| {
+                        let previous = &mut message.content[at];
+                        // Some gateways send the text only in deltas and the seal only at the end.
+                        if let Block::Thinking { thinking, .. } = &mut whole
+                            && thinking.is_empty()
+                            && let Block::Thinking {
+                                thinking: streamed, ..
+                            } = previous
+                        {
+                            *thinking = std::mem::take(streamed);
+                        }
+                        *previous = whole;
+                    }),
                     None => drop(add(answer, whole)),
                 }
             }
@@ -282,7 +294,11 @@ fn signature(signature: &TextSignature) -> String {
 }
 
 fn summary(reasoning: &Map<String, Value>) -> String {
-    let parts = reasoning.get("summary").and_then(Value::as_array);
+    // Translated Responses can carry reasoning_text in content and an empty summary.
+    let parts = ["summary", "content"]
+        .into_iter()
+        .filter_map(|field| reasoning.get(field)?.as_array())
+        .find(|parts| !parts.is_empty());
     let texts = parts
         .into_iter()
         .flatten()

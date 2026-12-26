@@ -5,7 +5,9 @@ use std::rc::Rc;
 use attnx::{Bash, ChatGptAccount, Client, LocalFiles, McpProblem, McpServers, coding_sections};
 use attnx_agent::{Host, Offer};
 use attnx_codemode::CodeMode;
-use attnx_models::{Answer, Anthropic, CallError, Model, OpenAi, Plan, Provider, Request, Source};
+use attnx_models::{
+    Answer, Anthropic, CallError, Model, OpenAi, OpenCode, Provider, Request, Source,
+};
 use attnx_tools::{bash, bash_with_background, file_tools, project_sections};
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, ready};
@@ -28,6 +30,7 @@ const MCP_SERVERS: &str = "ATTNX_MCP_SERVERS";
 /// What no command and no other program gets to see.
 const SECRETS: [&str; 4] = [OPENAI_KEY, ANTHROPIC_KEY, OPENCODE_KEY, MCP_SERVERS];
 
+#[derive(Default)]
 pub struct Keys {
     openai: Option<String>,
     anthropic: Option<String>,
@@ -53,24 +56,29 @@ impl Keys {
     }
 }
 
-pub fn base(source: Source) -> String {
+/// A substitute for OpenCode in tests. No key goes to an address from the catalog.
+fn opencode_root() -> Result<String, String> {
+    let Ok(root) = std::env::var("ATTNX_OPENCODE_URL") else {
+        return Ok(OpenCode::ROOT.into());
+    };
+    if root
+        .strip_prefix("http://127.0.0.1:")
+        .is_some_and(|port| port.parse::<u16>().is_ok())
+    {
+        return Ok(root);
+    }
+    Err("ATTNX_OPENCODE_URL must be a loopback test server".into())
+}
+
+pub fn base(source: Source) -> Result<String, String> {
     let url = match source {
         Source::OpenAi => std::env::var(OPENAI_URL).unwrap_or_else(|_| OpenAi::BASE.into()),
         Source::Anthropic => {
             std::env::var(ANTHROPIC_URL).unwrap_or_else(|_| Anthropic::BASE.into())
         }
-        Source::OpenCode | Source::OpenCodeGo => {
-            let root = std::env::var("ATTNX_OPENCODE_URL")
-                .unwrap_or_else(|_| "https://opencode.ai".into());
-            let go = if source == Source::OpenCodeGo {
-                "/go"
-            } else {
-                ""
-            };
-            format!("{}/inference{go}", root.trim_end_matches('/'))
-        }
+        Source::OpenCode | Source::OpenCodeGo => OpenCode::base(&opencode_root()?, source),
     };
-    url.trim_end_matches('/').to_owned()
+    Ok(url.trim_end_matches('/').to_owned())
 }
 
 /// OpenAI's models on the ChatGPT plan of who is signed in, and on the API key otherwise. An account
@@ -99,6 +107,10 @@ impl Provider for OpenAiHere {
         self.chosen().models()
     }
 
+    fn compact_at(&self, id: &str) -> Option<u64> {
+        self.chosen().compact_at(id)
+    }
+
     fn answer<'a>(
         &'a self,
         request: Request,
@@ -124,6 +136,10 @@ impl<P: Provider> Provider for Keyed<P> {
         self.provider.models()
     }
 
+    fn compact_at(&self, id: &str) -> Option<u64> {
+        self.provider.compact_at(id)
+    }
+
     fn answer<'a>(
         &'a self,
         request: Request,
@@ -141,10 +157,12 @@ impl<P: Provider> Provider for Keyed<P> {
 pub fn host(background: Background) -> Result<Host, Box<dyn Error>> {
     let keys = Keys::from_env();
     let signed_in = account()?.signed_in()?.is_some();
-    if keys.openai.is_none() && keys.anthropic.is_none() && !signed_in {
-        return Err(format!("{NO_OPENAI} {NO_ANTHROPIC}").into());
+    if keys.openai.is_none() && keys.anthropic.is_none() && keys.opencode.is_none() && !signed_in {
+        return Err(format!("{NO_OPENAI} {NO_ANTHROPIC} For OpenCode, set {OPENCODE_KEY}.").into());
     }
-    host_with(keys, background)
+    let opencode = keys.opencode.is_some();
+    let host = providers(keys, opencode)?;
+    Ok(with_tools(host, background))
 }
 
 /// The user's ChatGPT account.
@@ -172,33 +190,10 @@ pub enum Background {
 
 /// The account's list is kept at sign-in and on token renewal. Discovery itself stays offline.
 pub fn models(all: bool) -> Result<Vec<Offer>, Box<dyn Error>> {
-    let catalog = crate::catalog::load();
-    let plan = account()?;
-    let signed_in = plan.signed_in()?.is_some();
-    let mut offers = Vec::new();
-    for source in Source::ALL {
-        if !all && matches!(source, Source::OpenCode | Source::OpenCodeGo) {
-            continue;
-        }
-        let models = if source == Source::OpenAi && signed_in {
-            plan.models()
-        } else {
-            Vec::new()
-        };
-        let models = if models.is_empty() {
-            catalog.models(source)
-        } else {
-            models
-        };
-        offers.extend(models.into_iter().map(|model| Offer {
-            provider: source.name().into(),
-            model,
-        }));
-    }
-    Ok(offers)
+    Ok(providers(Keys::default(), all)?.models())
 }
 
-fn host_with(keys: Keys, background: Background) -> Result<Host, Box<dyn Error>> {
+fn providers(keys: Keys, opencode: bool) -> Result<Host, Box<dyn Error>> {
     let catalog = Rc::new(crate::catalog::load());
     let http = Rc::new(Client::new()?);
     let account = Rc::new(account()?);
@@ -214,15 +209,19 @@ fn host_with(keys: Keys, background: Background) -> Result<Host, Box<dyn Error>>
             Err(_) => on_plan,
         },
         on_key: Keyed {
-            provider: on_key.at(base(Source::OpenAi)),
+            provider: on_key.at(base(Source::OpenAi)?),
             missing: keys.openai.is_none().then_some(NO_OPENAI),
         },
         account,
     };
     let can_openai = openai.on_key.missing.is_none() || openai.account.signed_in()?.is_some();
-    let anthropic = Anthropic::new(http, keys.anthropic.clone().unwrap_or_default(), catalog);
+    let anthropic = Anthropic::new(
+        http.clone(),
+        keys.anthropic.clone().unwrap_or_default(),
+        catalog.clone(),
+    );
     let anthropic = Keyed {
-        provider: anthropic.at(base(Source::Anthropic)),
+        provider: anthropic.at(base(Source::Anthropic)?),
         missing: keys.anthropic.is_none().then_some(NO_ANTHROPIC),
     };
     // A session that names no model starts with the first one.
@@ -230,6 +229,15 @@ fn host_with(keys: Keys, background: Background) -> Result<Host, Box<dyn Error>>
         None if !can_openai => Host::default().provider(anthropic).provider(openai),
         _ => Host::default().provider(openai).provider(anthropic),
     };
+    if !opencode {
+        return Ok(host);
+    }
+    let service =
+        OpenCode::new(http, keys.opencode.unwrap_or_default(), catalog).at(opencode_root()?);
+    Ok(host.provider(service.clone().go()).provider(service))
+}
+
+fn with_tools(host: Host, background: Background) -> Host {
     let shell = Rc::new(SECRETS.into_iter().fold(Bash::default(), Bash::hide));
     let commands = match background {
         Background::Offered => Vec::from(bash_with_background(shell)),
@@ -241,7 +249,7 @@ fn host_with(keys: Keys, background: Background) -> Result<Host, Box<dyn Error>>
     for section in coding_sections().into_iter().chain(of_project) {
         host = host.section(section);
     }
-    Ok(host)
+    host
 }
 
 /// Adds the tools of the MCP servers.

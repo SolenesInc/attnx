@@ -10,7 +10,7 @@ use futures::future::LocalBoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::catalog::{Catalog, Source};
+use crate::catalog::{Catalog, Facts, Source};
 use crate::events::Events;
 use crate::provider::{
     Answer, CallError, Http, HttpRequest, HttpResponse, Model, Provider, Remedy, Request,
@@ -56,33 +56,53 @@ impl Anthropic {
     }
 
     async fn call(&self, request: Request, answer: &Answer) -> Result<(), CallError> {
-        let sent = self.http.send(HttpRequest {
-            url: format!("{}/v1/messages", self.base.trim_end_matches('/')),
-            headers: vec![
-                ("x-api-key", self.key.clone()),
-                ("anthropic-version", Self::VERSION.into()),
-                ("anthropic-beta", BETAS.into()),
-                ("content-type", "application/json".into()),
-                ("accept", "text/event-stream".into()),
-            ],
-            body: Some(body(&request).to_string().into_bytes()),
-        });
-        let response = sent.await.map_err(CallError::passing)?;
-        if response.status != 200 {
-            return Err(refused(response).await);
-        }
-        let mut events = Events::new(response.body);
-        let mut stream = stream::Reader::default();
-        while let Some(event) = events.next().await.map_err(CallError::passing)? {
-            let event = serde_json::from_str(&event)
-                .map_err(|error| CallError::passing(format!("Anthropic sent no event: {error}")))?;
-            if stream.read(event, answer)? {
-                return Ok(());
-            }
-        }
-        let cut = "Anthropic's stream ended before the answer did";
-        Err(CallError::passing(cut))
+        let source = Source::Anthropic;
+        let facts = self.catalog.facts(source, &request.model);
+        let url = format!("{}/v1/messages", self.base.trim_end_matches('/'));
+        let post = messages(url, &self.key, source, request, facts);
+        let response = self.http.send(post).await.map_err(CallError::passing)?;
+        read(response, answer).await
     }
+}
+
+pub(crate) fn messages(
+    url: String,
+    key: &str,
+    source: Source,
+    mut request: Request,
+    facts: Option<&Facts>,
+) -> HttpRequest {
+    if let Some(facts) = facts {
+        request.adapt(facts);
+    }
+    HttpRequest {
+        url,
+        headers: vec![
+            ("x-api-key", key.to_owned()),
+            ("anthropic-version", Anthropic::VERSION.into()),
+            ("anthropic-beta", BETAS.into()),
+            ("content-type", "application/json".into()),
+            ("accept", "text/event-stream".into()),
+        ],
+        body: Some(body(&request, source, facts).to_string().into_bytes()),
+    }
+}
+
+pub(crate) async fn read(response: HttpResponse, answer: &Answer) -> Result<(), CallError> {
+    if response.status != 200 {
+        return Err(refused(response).await);
+    }
+    let mut events = Events::new(response.body);
+    let mut stream = stream::Reader::default();
+    while let Some(event) = events.next().await.map_err(CallError::passing)? {
+        let event = serde_json::from_str(&event)
+            .map_err(|error| CallError::passing(format!("Anthropic sent no event: {error}")))?;
+        if stream.read(event, answer)? {
+            return Ok(());
+        }
+    }
+    let cut = "Anthropic's stream ended before the answer did";
+    Err(CallError::passing(cut))
 }
 
 impl Provider for Anthropic {
@@ -94,6 +114,10 @@ impl Provider for Anthropic {
         self.catalog.models(Source::Anthropic)
     }
 
+    fn compact_at(&self, id: &str) -> Option<u64> {
+        Some(self.catalog.facts(Source::Anthropic, id)?.compact_at())
+    }
+
     fn answer<'a>(
         &'a self,
         request: Request,
@@ -103,26 +127,33 @@ impl Provider for Anthropic {
     }
 }
 
-fn body(request: &Request) -> Value {
+fn body(request: &Request, source: Source, facts: Option<&Facts>) -> Value {
     let Conversation {
         system,
         tools,
         messages,
-    } = Conversation::of(&request.messages);
+    } = Conversation::of(&request.messages, source, &request.model);
+    let max_tokens = facts.map_or(LONGEST_ANSWER, Facts::max_tokens);
     let mut body = json!({
         "model": request.model,
-        "max_tokens": LONGEST_ANSWER,
+        "max_tokens": max_tokens,
         "stream": true,
         "messages": messages,
-        "thinking": {
+    });
+    // Opus 4.5 accepts an effort, but only a budget for thinking, not adaptive thinking.
+    // https://platform.claude.com/docs/en/build-with-claude/effort
+    if !request.model.starts_with("claude-opus-4-5")
+        && facts.is_none_or(|facts| !facts.efforts.is_empty())
+    {
+        body["thinking"] = json!({
             "type": "adaptive",
             "display": "summarized",
             // Claude's thinking is bound to all that came before it, and a compaction replaces that.
             "block_binding": {"prefix_mismatch_behavior": "drop_block"},
-        },
-    });
+        });
+    }
     let mut system = system.map(|text| json!([{"type": "text", "text": text}]));
-    if request.cache_key.is_some() {
+    if request.cache && facts.is_none_or(|facts| facts.explicit_cache) {
         let kept = json!({"type": "ephemeral"});
         // Conversations that start in the same way share what is kept up to here.
         if let Some(system) = &mut system {

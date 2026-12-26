@@ -131,7 +131,7 @@ fn a_small_task_gets_done() {
         whole([called(
             "c",
             "bash",
-            json!({"command": "bash add.sh 1 2; sleep 1.2; echo \"[$OPENAI_API_KEY$ATTNX_MCP_SERVERS]\""}),
+            json!({"command": "bash add.sh 1 2; sleep 1.2; echo \"[$OPENAI_API_KEY$OPENCODE_API_KEY$ATTNX_MCP_SERVERS]\""}),
         )]),
         whole([called(
             "d",
@@ -140,7 +140,11 @@ fn a_small_task_gets_done() {
         )]),
         whole([said("It adds now.")]),
     ]);
-    let output = place.run(&service, Some("Fix add.sh."));
+    let output = place
+        .attnx(&service, Some("Fix add.sh."))
+        .env("OPENCODE_API_KEY", "shared")
+        .output()
+        .unwrap();
     let shown = text(&output.stderr);
     assert!(output.status.success(), "{shown}");
     assert_eq!(text(&output.stdout), "I look.\nIt adds now.\n");

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::OpenAi;
+use crate::Source;
 use crate::message::{AssistantMessage, Block, Message, Part, SystemMessage, ToolCall};
 
 /// What a text block keeps of the message that it came in. OpenAI needs both back to know its own
@@ -31,7 +31,7 @@ fn split_call_id(id: &str) -> (&str, Option<&str>) {
     }
 }
 
-pub(super) fn items(messages: &[Message], model: &str) -> Vec<Value> {
+pub(super) fn items(messages: &[Message], source: Source, model: &str) -> Vec<Value> {
     let mut items = Vec::new();
     // The conversation starts with what the model has to know. What changes later stays where it is,
     // because OpenAI's cache holds a request up to the first difference.
@@ -50,7 +50,7 @@ pub(super) fn items(messages: &[Message], model: &str) -> Vec<Value> {
             })),
             Message::Assistant(answer) => {
                 // Another model cannot read this one's reasoning, or items that refer to it.
-                let own = answer.provider == OpenAi::NAME && answer.model == model;
+                let own = answer.provider == source.name() && answer.model == model;
                 items.extend(blocks(answer, own));
             }
             Message::ToolResult(result) => items.push(json!({
@@ -80,7 +80,9 @@ fn blocks(answer: &AssistantMessage, own: bool) -> impl Iterator<Item = Value> {
             thinking_signature, ..
         } => {
             let item = thinking_signature.as_ref().filter(|_| own)?;
-            serde_json::from_str(item).ok()
+            // The same OpenCode model may have spoken Messages before a catalog refresh.
+            let item: Value = serde_json::from_str(item).ok()?;
+            (item["type"] == "reasoning").then_some(item)
         }
         Block::Text {
             text,

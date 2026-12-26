@@ -209,7 +209,8 @@ impl Chat {
             model: self.model.into(),
             effort: self.effort.map(Into::into),
             messages: self.messages.clone(),
-            cache_key: self.cache_key.map(Into::into),
+            session: self.cache_key.unwrap_or("chat").into(),
+            cache: self.cache_key.is_some(),
         };
         let ended = block_on(self.provider.answer(request, &answer));
         (answer.into_inner(), ended)

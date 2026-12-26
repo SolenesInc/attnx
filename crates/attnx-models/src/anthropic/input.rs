@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::Anthropic;
+use crate::Source;
 use crate::message::{AssistantMessage, Block, Message, Part, SystemMessage, ToolSpec};
 
 /// What a thinking block needs to be read again.
@@ -23,7 +23,7 @@ pub(super) struct Conversation {
 }
 
 impl Conversation {
-    pub fn of(messages: &[Message]) -> Self {
+    pub fn of(messages: &[Message], source: Source, model: &str) -> Self {
         let mut conversation = Conversation::default();
         let is_setup = |message: &Message| matches!(message, Message::System(_));
         let setup = messages.iter().position(is_setup);
@@ -53,7 +53,9 @@ impl Conversation {
                     conversation.add("user", vec![result]);
                 }
                 Message::Assistant(answer) => {
-                    let blocks = blocks(answer);
+                    let own = answer.provider == source.name()
+                        && (source == Source::Anthropic || answer.model == model);
+                    let blocks = blocks(answer, own);
                     if !blocks.is_empty() {
                         conversation.add("system", std::mem::take(&mut changes));
                         conversation.add("assistant", blocks);
@@ -109,9 +111,7 @@ fn told(change: &SystemMessage) -> impl Iterator<Item = Value> {
     words.into_iter().chain(removed).chain(added)
 }
 
-fn blocks(answer: &AssistantMessage) -> Vec<Value> {
-    // Each model gets the thinking of every other one. Anthropic leaves out what it cannot read.
-    let own = answer.provider == Anthropic::NAME;
+fn blocks(answer: &AssistantMessage, own: bool) -> Vec<Value> {
     let blocks = answer.finished_blocks().iter();
     let blocks = blocks.filter_map(|block| match block {
         Block::Thinking {
@@ -137,9 +137,14 @@ fn blocks(answer: &AssistantMessage) -> Vec<Value> {
     blocks.collect()
 }
 
-/// OpenAI's IDs have more behind a bar, which Anthropic takes in no ID.
-fn call_id(id: &str) -> &str {
-    id.split_once('|').map_or(id, |(call, _)| call)
+/// Drop the Responses item ID. Other providers use punctuation, as in `functions.read:0`.
+/// Messages has the same restricted alphabet for a call and for its result.
+fn call_id(id: &str) -> String {
+    let call = id.split_once('|').map_or(id, |(call, _)| call);
+    call.replace(
+        |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'),
+        "_",
+    )
 }
 
 fn parts(content: &[Part]) -> Vec<Value> {

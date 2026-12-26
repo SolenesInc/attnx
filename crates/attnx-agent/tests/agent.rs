@@ -498,7 +498,7 @@ fn a_fork_works_as_its_parent_did_and_starts_with_no_work() {
         ["user hi", SYSTEM, "model Hello.", "user other"]
     );
     let requests = lab.model.requests();
-    assert_eq!(requests[0].cache_key, requests[2].cache_key);
+    assert_eq!(requests[0].cache_key(), requests[2].cache_key());
     assert!(lab.live().run.is_some());
 }
 
@@ -1008,7 +1008,7 @@ fn someone_can_ask_for_a_summary() {
     let lab = long_chat([Turn::say("The first."), Turn::say("Three.")]);
     let id = compact(&lab, Some("the numbers"));
     let asked = lab.model.requests()[2].clone();
-    assert_eq!(asked.cache_key, None);
+    assert_eq!(asked.cache_key(), None);
     assert!(line(&asked.messages[1]).ends_with("\n\nAdditional focus: the numbers"));
     assert_eq!(runs(&lab), ["started", "compacted"]);
     let lab = lab.crash([Turn::say("Three.")]);

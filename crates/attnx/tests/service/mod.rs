@@ -1,4 +1,4 @@
-//! A service in place of OpenAI's.
+//! A service in place of a model provider.
 
 #![allow(dead_code)]
 
@@ -26,6 +26,7 @@ pub enum Reply {
 pub struct Service {
     pub url: String,
     pub requests: Receiver<Value>,
+    pub heads: Receiver<(String, HashMap<String, String>)>,
 }
 
 impl Service {
@@ -33,15 +34,24 @@ impl Service {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let (heard, requests) = channel();
+        let (head, heads) = channel();
         let replies: Vec<Reply> = replies.into_iter().collect();
         thread::spawn(move || {
             for reply in replies {
-                let (mut stream, _) = listener.accept().unwrap();
-                heard.send(request(&mut stream).1).unwrap();
+                let (stream, _) = listener.accept().unwrap();
+                let asked = Asked::read(&stream);
+                head.send((asked.what, asked.headers)).unwrap();
+                heard
+                    .send(serde_json::from_slice(&asked.body).unwrap())
+                    .unwrap();
                 thread::spawn(move || answer(stream, reply));
             }
         });
-        Service { url, requests }
+        Service {
+            url,
+            requests,
+            heads,
+        }
     }
 }
 

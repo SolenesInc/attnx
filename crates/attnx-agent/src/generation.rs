@@ -145,12 +145,9 @@ impl Generation {
         let change = Setup::of(&messages).change_to(&wanted, began);
         let change = change.map(Message::System);
         let can_shrink = || !compacted && context.cut().is_some();
-        let models = service.models().into_iter();
-        let most = models
-            .filter(|known| known.id == *model)
-            .map(|known| known.compact_at);
+        let most = service.compact_at(model);
         let tokens = context.tokens() + context::tokens(&change);
-        if most.min().is_some_and(|most| tokens > most) && can_shrink() {
+        if most.is_some_and(|most| tokens > most) && can_shrink() {
             return self
                 .compact(run, this, CompactionReason::Threshold, None)
                 .await;
@@ -171,7 +168,8 @@ impl Generation {
             model: model.clone(),
             effort: settings.effort.clone(),
             messages,
-            cache_key: Some(settings.cache_key.clone()),
+            session: settings.cache_key,
+            cache: true,
         };
         let changed = async || {
             answer.changed().await;
