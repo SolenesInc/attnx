@@ -22,7 +22,8 @@ attnx run "Find out why the tests fail, and fix it."
 
 The [releases](https://github.com/SolenesInc/attnx/releases/latest) have the program for Linux and macOS
 too. [Below](#sign-in-with-chatgpt) is more about the sign-in. Without a plan, OpenAI's models need an API key in
-`OPENAI_API_KEY`. Claude needs one in `ANTHROPIC_API_KEY`.
+`OPENAI_API_KEY`. Claude needs one in `ANTHROPIC_API_KEY`. OpenCode uses `OPENCODE_API_KEY` for
+both its Go plan and its balance.
 
 The answer goes to the standard output while the model writes it. Everything else goes to the error
 output, starting with the file that keeps the session. Give that file to go on with the session, also
@@ -33,8 +34,17 @@ attnx run --session FILE                       # goes on where it was cut off, o
 attnx run --session FILE "Now add a test."     # sends another message
 ```
 
-`attnx models` lists the models. A new session starts with the one that you name, as in
-`--model anthropic/claude-opus-5-6`, or else with the first one that can answer.
+A new session starts with the model that you name, as in `--model anthropic/claude-opus-5-6`.
+Without one, it starts with OpenAI or Claude, never OpenCode. For OpenCode, name the plan too:
+
+```sh
+attnx run --model opencode-go/deepseek-v4.1-flash "Explain this project."  # Go
+attnx run --model opencode/deepseek-v4.1-flash "Explain this project."     # balance
+```
+
+The same model can have a different price, context window or API on each plan. attnx never changes
+plans for you. OpenCode itself can use the balance when Go reaches a limit if you allowed that in
+OpenCode Console.
 
 Only one process at a time can work on a session.
 
@@ -42,11 +52,42 @@ The agent works as you, without asking: it can change any file that you can chan
 command. The keys are not in the environment of a command, but a command that looks for them, or for the
 sign-in, can still find them.
 
+## List and refresh models
+
+`attnx models` prints OpenAI and Anthropic models as JSON. It leaves out OpenCode even with a key,
+for programs that cannot connect it. `attnx models --all` includes both OpenCode lists. Neither
+command needs a key or the network. A model's `price`, when known, is in US dollars per million
+input and output tokens. `more: false` marks the newest model of each family. Older models and
+variants such as `glm-5.3-fast` have `more: true`.
+
+`attnx refresh` asks [models.dev](https://models.dev) for each provider's model facts. It sends a
+key only to the provider it belongs to, to list the model IDs that key can use. It takes keys only
+from the environment, not from a ChatGPT sign-in. It sends no prompt. For example, when one list
+fails, it can print:
+
+```json
+{"changed":true,"failed":{"anthropic":"anthropic answered 401"}}
+```
+
+The other lists still update. A failed list keeps its last good copy. Without a key, attnx keeps
+that provider's last list of IDs, or offers all suitable models if the provider has never given a
+list. Being listed does not guarantee access or credit. The catalog is shared on this machine in
+`$XDG_CACHE_HOME/attnx/catalog.json` (by default `~/.cache/attnx/catalog.json`). Without a readable
+copy from this version, attnx uses the one in the release. A new process picks up a refresh.
+A saved chat keeps its model's compaction point and API while its facts are known, even after the
+model leaves the list. The provider can still refuse the request.
+
+OpenCode takes Responses or Messages, whichever the model speaks. For models that speak neither,
+OpenCode translates Responses. A model without tool support, a beta or deprecated model, or a free
+model restricted to OpenCode's own app does not appear. For an Anthropic key the model must also
+accept an effort and changes to the instructions during a conversation.
+
 ## Sign in with ChatGPT
 
 `attnx sign-in` opens your browser, where you let attnx use your ChatGPT plan. When the browser is on
 another machine, it ends on a page that does not load. Paste the address of that page into the terminal.
-`attnx models` then lists the models of your account.
+`attnx models` then lists the models of your account. If the sign-in could not read that list,
+attnx offers the four GPT models it knew in 0.1.6, not the models of an API key.
 
 - While you are signed in, OpenAI's models answer only on the plan. attnx does not use `OPENAI_API_KEY`,
   also when the plan has nothing left or the sign-in has ended.
@@ -103,7 +144,7 @@ is one line of JSON. The program sends:
 and gets, among others:
 
 ```json
-{"type": "opened", "protocol": 1, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "compactAt": 272000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"]}]}
+{"type": "opened", "protocol": 1, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "compactAt": 272000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"], "price": {"input": 0.1, "output": 0.5}, "more": false}]}
 {"type": "item", "id": "5", "item": {"kind": "user", "request": "1", "text": "How many files are here?", "images": 0}}
 {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "asking", "text": "", "images": 0}}
 {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "done", "end": "done", "text": "3\n", "images": 0, "details": {"exitCode": 0}}}
@@ -118,6 +159,16 @@ crash, the program starts attnx again, opens the session after the last position
 sends again each message that it is not sure of, because one `request` counts once. When the session
 does not hold that position, attnx says `lost` and ends, and the program starts it again and opens the
 session from its beginning.
+
+`opened.models` includes both OpenCode lists after the others only when `OPENCODE_API_KEY` is set.
+A `modelCalled` event gives the `payer`: `plan` for ChatGPT, `key` for a direct API key, or `go`,
+`go-plus`, `balance`, `byok` or `free` as reported by OpenCode. An unknown payer is `other`.
+`listCost` is the list price of this call and `cost` the charge, both in US dollars. OpenCode can
+estimate `cost` for `byok`. A zero charge on Go is `0`. An unknown amount is absent.
+
+On an `end` item, a refused key still gives `end: "signedOut"`, and a model error `end: "modelError"`.
+Look for `failure.kind` to tell `keyRefused`, `limit`, `noCredit` and `notOffered` apart. A limit
+can have `failure.resetsAt`, in milliseconds since 1970. `detail` includes the provider's words.
 
 When a conversation takes up more than the `compactAt` tokens of its model, a summary takes the place of
 its older part before the model is asked again. The program can ask for that earlier with `compact`, which
@@ -156,7 +207,7 @@ call runs twice. Limits on steps, time and memory stop a program that never ends
 | Crate | What it holds |
 | --- | --- |
 | `attnx-kernel` | The session, its tasks and their scheduler, its records, the storage contract, storage in memory, and storage in any SQLite that a host has |
-| `attnx-models` | Messages, the interface to a provider, OpenAI's Responses API, Sign in with ChatGPT, and Anthropic's Messages API |
+| `attnx-models` | The catalog and messages, the provider interface, OpenAI Responses, Sign in with ChatGPT, Anthropic Messages and OpenCode |
 | `attnx-telemetry` | The events that a host can listen to |
 | `attnx-agent` | Runs, tool calls, the messages that wait, and the interface for tools |
 | `attnx-tools` | The tools read, write, edit, bash and stop, on the files and the shell that a host gives |
@@ -169,7 +220,8 @@ call runs twice. Limits on steps, time and memory stop a program that never ends
 ## Work on it
 
 `scripts/gate.sh` runs every check. It needs [rustup](https://rustup.rs) and Node 22 or later, and
-downloads the other tools that it uses. `scripts/live.sh` runs attnx on a real model and costs a few
+downloads the other tools that it uses. `scripts/catalog.sh` updates the shipped catalog from
+models.dev without any keys. `scripts/live.sh` runs attnx on a real model and costs a few
 cents.
 
 ## Credit

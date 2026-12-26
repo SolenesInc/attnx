@@ -175,6 +175,50 @@ fn a_small_task_gets_done() {
 }
 
 #[test]
+fn the_same_model_id_takes_different_apis_on_go_and_on_the_balance() {
+    let go = Reply::Whole(vec![
+        json!({"type":"content_block_start", "index":0,"content_block":{"type":"text","text":"On Go."}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_stop"}),
+    ]);
+    let service = Service::new([go, whole([said("From the balance.")])]);
+    let place = Place::new();
+    service::catalog::install(&place.path("home"));
+    let run = |args: &[&str]| {
+        place
+            .attnx(&service, Some("Go."))
+            .env_remove("OPENAI_API_KEY")
+            .env("OPENCODE_API_KEY", "shared")
+            .env("ATTNX_OPENCODE_URL", service.url.trim_end_matches("/v1"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    // Merely setting the key must not spend any of it.
+    let unnamed = run(&[]);
+    assert!(!unnamed.status.success());
+    assert!(text(&unnamed.stderr).contains("OPENAI_API_KEY"));
+    for (model, expected, route) in [
+        (
+            "opencode-go/qwen3.8-max",
+            "On Go.\n",
+            "POST /inference/go/anthropic/v1/messages",
+        ),
+        (
+            "opencode/qwen3.8-max",
+            "From the balance.\n",
+            "POST /inference/openai/v1/responses",
+        ),
+    ] {
+        let output = run(&["--model", model]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(text(&output.stdout), expected);
+        assert_eq!(service.heads.recv().unwrap().0, route);
+        assert_eq!(service.requests.recv().unwrap()["model"], "qwen3.8-max");
+    }
+}
+
+#[test]
 fn claude_works_with_a_key_of_its_own() {
     let events = |block: Value, delta: Value, reason: &str| {
         Reply::Whole(vec![

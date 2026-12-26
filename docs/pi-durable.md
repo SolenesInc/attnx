@@ -30,7 +30,7 @@ Nothing in attnx needs these yet:
 | Rounds that run one call after the other | A host has a tool that needs it |
 | In code mode: a tool search, namespaces, results with a structure, images and long output in files, a store between programs, and model calls from a program | A model needs one of them for a task that it does today |
 | `maxTurns` | A host wants to limit a run by its number of model calls |
-| A cost for each model call | A host needs it here. The events and the totals hold the tokens |
+| A cost worked out from the tokens | A host needs an estimate. `modelCalled` gives the payer and the amounts the provider reports, because the same model can cost money or draw on a plan. The totals hold tokens |
 
 ## Stored differently
 
@@ -81,7 +81,7 @@ The agent:
 | Why an input has no answer, when a person took it back or the run was cut off too often | `aborted`, `restart_limit` | `withdrawn`, `faulted` |
 | Asking a person before a tool runs | A hook of an extension, `beforeTool`, which runs again each time its task wakes | A setting that names the tools which run without asking. The task of any other call waits for a signal with the decision |
 | An answer with two calls that share an ID | Its specification has no rule | Counts as a call that failed, and the model is asked again. A person who allows one of them could not tell which |
-| How a program hears how a run ended | Hooks, `afterRun` and `onRunEnd` | An entry at the end of each run, so a program that was away reads it later. The model does not see it |
+| How a program hears how a run ended | Hooks, `afterRun` and `onRunEnd` | An entry at the end of each run, so a program that was away reads it later. It keeps the reason for a provider's refusal and any reset time, so that the program can offer the right next step. The model does not see it |
 | Which tools run again after a crash | Those that say `replay: "safe"`. None of its own tools does | Those whose `can_repeat` says so, which is only `read` |
 | Work that goes on after the result of its call | The tool creates a task in the background, which sends what it finds as a message that follows up | The tool says so in its result, and the agent calls its `go_on` in the background. What that finds joins a run as a message that steers does, or starts one |
 | What came from the background when a person stops the run, or when the run fails | Goes with the messages that wait, unless its sender said to keep it. After a failure it waits | Joins the conversation and starts no run, so the model hears of it with the next message |
@@ -100,7 +100,7 @@ Compaction (`§8.7`):
 
 | What | pi-durable | attnx |
 | --- | --- | --- |
-| When a conversation is too long | At the model's window less 16,384 tokens | At a number that the provider gives for each model it lists. For OpenAI it is 272,000 of 1,050,000, because a request with more costs twice as much. For Claude it is 872,000 of 1,000,000, which leaves room for the longest answer, and 100,000 for Claude Haiku, because a request with more costs five times as much. For any other model, when the provider refuses the request |
+| When a conversation is too long | At the model's window less 16,384 tokens | For a model in the catalog, the least of 90% of its window, its input limit, the point where long input costs more and, for Messages, the window less the output tokens requested. This leaves room for the answer and avoids a price increase. For a ChatGPT account's own list, 90% of the window as in Codex. For a model with no known window, when the provider refuses the request |
 | A compaction that someone asks for | Goes on beside the run. Its summary joins as a write once the run has ended | Waits for its turn as a message does, and is a run of its own. So nothing joins the conversation while a summary is written |
 | What asks for the summary | A request that is fixed at the first attempt, with a limit on the length of the answer | Each attempt takes the model that the conversation has then. Without a limit |
 | A compaction that failed | Shows in the live document until another one works | Leaves an entry, as a run that ended does |

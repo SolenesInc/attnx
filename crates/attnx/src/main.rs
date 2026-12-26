@@ -42,7 +42,7 @@ struct Run {
     /// The file that keeps the session. Without it, a new session starts.
     #[arg(long, value_name = "FILE")]
     session: Option<std::path::PathBuf>,
-    /// Such as openai/gpt-6.1-terra, which is what a new session starts with.
+    /// Such as openai/gpt-6.1-terra or opencode-go/deepseek-v4.1-flash. OpenCode is never the default.
     #[arg(long, value_name = "PROVIDER/MODEL")]
     model: Option<attnx_agent::ModelRef>,
     /// How hard the model thinks, such as low, medium or high.
