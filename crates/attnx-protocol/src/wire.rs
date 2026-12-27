@@ -100,9 +100,15 @@ pub enum Message {
     /// The agent lacks something, because an MCP server does not work as it should. These come before
     /// `Opened`.
     Problem { server: String, why: String },
-    /// The session does not hold the position after which the client opens it, so it is not the one
-    /// that the client knows. `Refused` follows, and attnx ends.
-    Lost { after: EntryId },
+    /// The session does not hold the conversation, or the position in it, that the client opens, so it
+    /// is not the one that the client knows. `Refused` follows, and attnx ends.
+    Lost {
+        /// An older attnx does not say it, and has looked in the first conversation whatever the
+        /// client named.
+        conversation: ConversationId,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after: Option<EntryId>,
+    },
     /// The answer to `Command::Open`.
     Opened {
         protocol: u32,

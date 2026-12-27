@@ -95,12 +95,25 @@ async fn open(
         return rejected(format!("attnx speaks protocol {VERSION}, not {protocol}"));
     }
     let mut chat = conversation.map_or_else(|| agent.root(), |id| agent.conversation(id));
+    let conversation = chat.id();
+    let lost = |what: String| {
+        send(Message::Lost {
+            conversation,
+            after,
+        });
+        rejected(format!("the session does not hold {what}"))
+    };
+    let known = agent
+        .session()
+        .read(|session| session.conversation(conversation));
+    if known.await?.is_none() {
+        return lost(format!("conversation {conversation}"));
+    }
     let mut view = View::open(chat.clone(), after).await?;
     if let Some(after) = after
         && !view.is_after(after)
     {
-        send(Message::Lost { after });
-        return rejected(format!("the session does not hold position {after}"));
+        return lost(format!("position {after}"));
     }
     if fork {
         let Some(at) = after else {

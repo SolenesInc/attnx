@@ -863,7 +863,8 @@ fn a_session_that_was_lost_is_not_taken_for_the_old_one() {
     let refused = json!({"type": "refused", "why": why});
     let mut heard = lab.heard();
     heard.dedup();
-    assert_eq!(heard, [json!({"type": "lost", "after": after}), refused]);
+    let lost = json!({"type": "lost", "conversation": 1, "after": after});
+    assert_eq!(heard, [lost, refused]);
 }
 
 #[test]
@@ -1196,9 +1197,30 @@ fn a_fork_needs_a_position_that_the_conversation_holds() {
     let why = "a fork needs the position that it goes on from";
     assert_eq!(lab.heard(), [json!({"type": "refused", "why": why})]);
     let lab = lab.open_other(&first, json!({"fork": true, "after": 9999}), []);
-    assert_eq!(lab.heard()[0], json!({"type": "lost", "after": 9999}));
+    let lost = json!({"type": "lost", "conversation": first, "after": 9999});
+    assert_eq!(lab.heard()[0], lost);
     let lab = lab.open_other(&json!(9999), json!({}), []);
-    assert_eq!(lab.heard()[0]["type"], "refused");
+    let lost = json!({"type": "lost", "conversation": 9999});
+    assert_eq!(lab.heard()[0], lost);
+}
+
+#[test]
+fn a_fork_whose_session_was_lost_is_lost_and_not_only_refused() {
+    let (lab, before) = two_exchanges();
+    let first = lab.conversation();
+    let lab = lab.open_other(&first, json!({"after": before, "fork": true}), []);
+    let forked = lab.conversation();
+    for more in [json!({}), json!({"fork": true})] {
+        let mut open = json!({
+            "type": "open", "protocol": VERSION, "conversation": forked, "after": before, "setup": setup(&[]),
+        });
+        let fields = open.as_object_mut().unwrap();
+        fields.extend(more.as_object().unwrap().clone());
+        let new = Lab::start(Machine::new(), Rc::default(), []);
+        new.send(open);
+        let lost = json!({"type": "lost", "conversation": forked, "after": before});
+        assert_eq!(new.heard()[0], lost);
+    }
 }
 
 #[test]

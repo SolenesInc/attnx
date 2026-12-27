@@ -157,8 +157,8 @@ The program shows the items as a list. A tool that is not in `freeTools` waits f
 `codemode` made has the ID of the `codemode` call as `by`, and waits for `decide` as any other. After a
 crash, the program starts attnx again, opens the session after the last position that it stored, and
 sends again each message that it is not sure of, because one `request` counts once. When the session
-does not hold that position, attnx says `lost` and ends, and the program starts it again and opens the
-session from its beginning.
+does not hold that position, or the conversation that the program names, attnx says `lost` and ends. The
+program then starts it again and opens the session with neither `after` nor `conversation`.
 
 A program can let a person go back to an earlier message and go on from there. It starts attnx again on
 the same file, and opens the session with `fork` at the last `position` that came before that message:
@@ -184,7 +184,8 @@ with `why`.
 An older attnx ignores `conversation` and `fork`, and opens the first conversation. It leaves
 `conversation` out of `opened`, so the program can tell. The program then has to end attnx before it
 submits anything, if it asked for another conversation or for a fork. When it named a position of another
-conversation, an older attnx can say `lost` instead, although the file still holds that conversation.
+conversation, an older attnx can say `lost` instead, although the file still holds that conversation. That
+`lost` has no `conversation` either.
 
 `opened.models` includes both OpenCode lists after the others only when `OPENCODE_API_KEY` is set.
 A `modelCalled` event gives the `payer`: `plan` for ChatGPT, `key` for a direct API key, or `go`,
