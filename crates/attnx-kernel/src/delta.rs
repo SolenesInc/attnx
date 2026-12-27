@@ -118,7 +118,7 @@ fn apply_one(root: &mut Value, op: Op) -> Result<(), Misfit> {
             let (parent, last) = parent(root, &path)?;
             match (parent, last) {
                 (Value::Object(object), Segment::Key(key)) => {
-                    object.swap_remove(key);
+                    object.remove(key);
                 }
                 (Value::Array(array), Segment::Index(index)) if *index < array.len() => {
                     array.remove(*index);

@@ -573,9 +573,9 @@ fn a_document_reads_the_same_in_this_process_and_the_next() {
     .unwrap();
     host.run(session.commit(async |tx| {
         let free = tx.doc((), Free::default).await?;
-        let first = free.fields.shift_remove("a").unwrap();
+        let first = free.fields.remove("a").unwrap();
         free.fields.insert("a".into(), first);
-        free.fields.shift_remove("b");
+        free.fields.remove("b");
         free.ratio = 0.5;
         Ok::<_, SessionError>(())
     }))

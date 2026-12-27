@@ -15,7 +15,8 @@ futures.workspace = true
 indexmap.workspace = true
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 serde.workspace = true
-serde_json.workspace = true
+# A provider's cache holds only while a request repeats its bytes, so the order of keys counts.
+serde_json = { workspace = true, features = ["preserve_order"] }
 sha2 = "0.11"
 thiserror.workspace = true
 

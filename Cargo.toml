@@ -31,6 +31,6 @@ futures = { version = "0.3", default-features = false, features = ["std", "async
 indexmap = { version = "2", features = ["serde"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
+serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
 tempfile = "3"
 thiserror = "2"
