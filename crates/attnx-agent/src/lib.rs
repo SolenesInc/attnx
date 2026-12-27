@@ -12,6 +12,7 @@ mod tail;
 mod tool;
 
 pub use agent::{Agent, Compact, Conversation, Input};
+pub use beside::Beside;
 pub use calls::{Calls, Heard};
 pub use documents::{
     Ask, Attempt, BackgroundCall, CompactionEnd, CompactionReason, CompactionReport, Decision,

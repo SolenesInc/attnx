@@ -8,7 +8,7 @@ use attnx_kernel::{
 use attnx_models::Part;
 use attnx_telemetry::{Event, ToolCallEnd};
 
-use crate::beside;
+use crate::beside::{self, Beside};
 use crate::compaction::Compaction;
 use crate::context;
 use crate::documents::{
@@ -289,11 +289,8 @@ impl Conversation {
 
     /// Asks the model something beside the conversation, which it knows up to here. Neither the
     /// question nor the answer joins the conversation, and nothing is stored, so a crash forgets
-    /// both. Telemetry has what it cost. The inner error says why there is no answer.
-    pub async fn ask_beside(
-        &self,
-        question: impl Into<String>,
-    ) -> Result<Result<String, String>, SessionError> {
+    /// both.
+    pub async fn ask_beside(&self, question: impl Into<String>) -> Result<Beside, SessionError> {
         beside::ask(&self.agent.host, self.session(), self.id, question.into()).await
     }
 

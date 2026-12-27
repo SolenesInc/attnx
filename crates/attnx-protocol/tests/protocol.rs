@@ -1223,12 +1223,20 @@ fn a_fork_whose_session_was_lost_is_lost_and_not_only_refused() {
     }
 }
 
+fn used(input: u64, cache_read: u64) -> Usage {
+    Usage {
+        input,
+        cache_read,
+        ..Usage::default()
+    }
+}
+
 #[test]
 fn a_question_beside_the_conversation_changes_nothing_in_it() {
     let turns = [
         Turn::say("One."),
-        nap("a", &[100]),
-        Turn::say("Aside."),
+        nap("a", &[100]).using(used(1, 2)),
+        Turn::say("Aside.").using(used(10, 20)),
         Turn::say("Two."),
     ];
     let lab = Lab::new(turns);
@@ -1236,7 +1244,10 @@ fn a_question_beside_the_conversation_changes_nothing_in_it() {
     let (shown, after) = (lab.shown(), lab.client.borrow().after);
     lab.heard();
     lab.send(json!({"type": "askBeside", "request": "q1", "question": "What was that?"}));
-    let answer = json!({"type": "beside", "request": "q1", "status": "answered", "text": "Aside."});
+    let answer = json!({
+        "type": "beside", "request": "q1", "status": "answered", "text": "Aside.",
+        "usage": used(11, 22),
+    });
     assert_eq!(lab.heard(), [answer]);
     assert_eq!((lab.shown(), lab.client.borrow().after), (shown, after));
     {
@@ -1265,16 +1276,28 @@ fn a_question_beside_the_conversation_changes_nothing_in_it() {
 #[test]
 fn a_client_hears_why_a_question_beside_the_conversation_has_no_answer() {
     let failure = Turn::default().and_fail(CallError::lasting("no more credit"));
-    let lab = Lab::new([Turn::say("One."), failure]);
+    let lab = Lab::new([
+        Turn::say("One."),
+        nap("a", &[100]).using(used(1, 2)),
+        failure,
+    ]);
     let ask = json!({"type": "askBeside", "request": "q1", "question": "What was that?"});
     lab.heard();
     lab.send(ask.clone());
-    let failed = |why| json!({"type": "beside", "request": "q1", "status": "failed", "why": why});
-    assert_eq!(lab.heard(), [failed("The conversation is empty.")]);
+    let failed = |why, usage: Usage| {
+        json!({
+            "type": "beside", "request": "q1", "status": "failed", "why": why,
+            "usage": usage,
+        })
+    };
+    assert_eq!(
+        lab.heard(),
+        [failed("The conversation is empty.", used(0, 0))]
+    );
     lab.ask("r1", "first");
     lab.heard();
     lab.send(ask);
-    assert_eq!(lab.heard(), [failed("no more credit")]);
+    assert_eq!(lab.heard(), [failed("no more credit", used(1, 2))]);
     lab.done();
 }
 
@@ -1293,6 +1316,9 @@ fn a_conversation_goes_on_while_the_model_answers_beside_it() {
     assert_eq!(lab.shown()[4], "model says Two.");
     lab.heard();
     lab.pass(2000);
-    let answer = json!({"type": "beside", "request": "q1", "status": "answered", "text": "Aside."});
+    let answer = json!({
+        "type": "beside", "request": "q1", "status": "answered", "text": "Aside.",
+        "usage": used(0, 0),
+    });
     assert_eq!(lab.heard(), [answer]);
 }

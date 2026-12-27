@@ -132,11 +132,17 @@ async fn ask_beside(
     request: String,
     question: String,
 ) -> Result<Vec<Message>, SessionError> {
-    let end = match chat.ask_beside(question).await? {
+    let beside = chat.ask_beside(question).await?;
+    let end = match beside.answer {
         Ok(text) => BesideEnd::Answered { text },
         Err(why) => BesideEnd::Failed { why },
     };
-    Ok(vec![Message::Beside { request, end }])
+    let usage = beside.usage;
+    Ok(vec![Message::Beside {
+        request,
+        end,
+        usage,
+    }])
 }
 
 fn read(line: &str) -> Result<Command, SessionError> {

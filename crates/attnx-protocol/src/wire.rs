@@ -2,7 +2,7 @@ use attnx_agent::{
     CompactionEnd, CompactionReason, Decision, Mode, ModelRef, Offer, RunReport, SlotStatus,
 };
 use attnx_kernel::{ConversationId, EntryId, InputProgress, TaskId};
-use attnx_models::Part;
+use attnx_models::{Part, Usage};
 use attnx_telemetry::{Event, ToolCallEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -154,6 +154,8 @@ pub enum Message {
         request: String,
         #[serde(flatten)]
         end: BesideEnd,
+        /// What it used in all, also when it failed. No run counts it.
+        usage: Usage,
     },
     /// What a program can count. It holds no text of the conversation.
     Event { event: Event },

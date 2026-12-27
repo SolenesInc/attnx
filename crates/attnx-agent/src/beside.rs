@@ -1,7 +1,7 @@
 use attnx_kernel::{ConversationId, Session, SessionError};
 use attnx_models::{
     Answer, AssistantMessage, Message, Part, Request, Setup, StopReason, ToolCall,
-    ToolResultMessage, UserMessage,
+    ToolResultMessage, Usage, UserMessage,
 };
 
 use crate::context::Context;
@@ -14,13 +14,33 @@ const NO_TOOLS: &str = "Answer this in words. No tool runs for it.";
 /// How many answers in a row may call tools. A model that has heard it so often does not listen.
 const DEAF_ANSWERS: usize = 3;
 
-/// Asks the model something after all that the conversation holds, and stores nothing of it. The
-/// inner error says why there is no answer.
+/// What became of a question beside the conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Beside {
+    /// The error says why there is no answer.
+    pub answer: Result<String, String>,
+    /// What all calls of the model for it used, which no run counts.
+    pub usage: Usage,
+}
+
+/// Asks the model something after all that the conversation holds, and stores nothing of it.
 pub(crate) async fn ask(
     host: &Host,
     session: &Session,
     conversation: ConversationId,
     question: String,
+) -> Result<Beside, SessionError> {
+    let mut usage = Usage::default();
+    let answer = answer(host, session, conversation, question, &mut usage).await?;
+    Ok(Beside { answer, usage })
+}
+
+async fn answer(
+    host: &Host,
+    session: &Session,
+    conversation: ConversationId,
+    question: String,
+    usage: &mut Usage,
 ) -> Result<Result<String, String>, SessionError> {
     let settings = session.snapshot::<Settings>(conversation).await?;
     let settings = settings.unwrap_or_default();
@@ -64,6 +84,7 @@ pub(crate) async fn ask(
             now: session.now(),
         };
         host.report_call(conversation, call);
+        *usage += message.usage;
         if let Err(error) = called {
             let Some(wait) = generation::wait(attempt, error.remedy) else {
                 return Ok(Err(error.message));

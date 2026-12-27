@@ -179,7 +179,7 @@ background. The model hears in each conversation which of its commands no longer
 `askBeside`, with a `request` and a `question`, asks the model something that stays out of the conversation.
 The model knows everything up to there, but no tool runs, and attnx stores neither the question nor the
 answer. The message `beside` has the same `request` and a `status`: `answered` with the `text`, or `failed`
-with `why`.
+with `why`. Its `usage` has the tokens of every model call for it, which no run counts.
 
 An older attnx ignores `conversation` and `fork`, and opens the first conversation. It leaves
 `conversation` out of `opened`, so the program can tell. The program then has to end attnx before it
