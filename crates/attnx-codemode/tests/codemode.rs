@@ -400,6 +400,13 @@ fn a_program_that_never_ends_is_stopped_also_when_it_awaits() {
 }
 
 #[test]
+fn a_regular_expression_that_never_ends_is_stopped() {
+    // Of all that take too many steps, one that a build without optimization is through with at once.
+    let result = result_of(r"return /^(a+)\1*?b/.test('a'.repeat(100_000))");
+    assert!(result.contains("It computed for too long"), "{result}");
+}
+
+#[test]
 fn a_program_cannot_make_calls_that_hold_too_much() {
     let code = r#"
         const text = "x".repeat(1_000_000);

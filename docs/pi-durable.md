@@ -134,14 +134,20 @@ Code mode (`§7.6`):
 
 The engine is a fork of PsychoScript 0.10.3, `SolenesInc/psychoscript`. The release collects garbage by
 the number of values, so a loop that made and dropped 1 MB of text each turn passed 16 GB. The fork
-also collects by bytes. attnx goes back to a release once one does that.
+also collects by bytes. And the release lets a regular expression compute without a limit. The fork
+counts its steps with those of the program. attnx goes back to a release once one does both.
 
 The engine looks at the clock and at the memory only between the turns of a loop and when a function
-starts. So a single call of a built-in function can outrun the limits:
+starts. So a single call of a built-in function can outrun these two limits. What ends a regular
+expression is the limit on steps:
 
-| Program | What it did |
-| --- | --- |
-| `/(a\|a)*b/` on 26 letters | Computed for 5 seconds. Each letter more doubles that |
-| `text.replace(/\s+$/, '')` on 200,000 spaces | Computed for 104 seconds |
+| Program | In the release | In the fork |
+| --- | --- | --- |
+| `/^(a+)+$/` on 60 letters and another | Has no end that anyone could wait for | Is stopped after 1.5 seconds |
+| `text.replace(/\s+$/, '')` on 200,000 spaces | Computed for 104 seconds | Is stopped after 3 seconds |
+| `text.match(/\w+/g)` on a log of 1.8 MB | Took 0.13 seconds | Takes 0.17 seconds |
+
+What a match remembers in order to go back is outside the limit on memory: `/^(?:a|b)*$/` on 1 MB of text
+takes about 100 MB while it runs.
 
 When the host stops such a process, the program is given up after five attempts, as any task.

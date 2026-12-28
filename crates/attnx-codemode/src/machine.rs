@@ -15,7 +15,8 @@ use serde_json::{Map, Value};
 /// How many steps a program computes until its next call. The largest healthy one that was measured, a
 /// diff of 1,500 by 1,500 lines, takes 117 million. A loop without an end reaches the limit after
 /// 0.8 s, and in wasm after 6 s. There it can be the only limit on time, because Cloudflare stops the
-/// clock while a program computes.
+/// clock while a program computes. For a regular expression it is the only one everywhere: the slowest
+/// on plain text that was measured reached it after 3.6 s of computing.
 const STEPS: u64 = 250_000_000;
 /// How many milliseconds that can take, for steps that are long: 10 million of a loop that writes and
 /// parses JSON take 20 s. The healthy programs took up to 0.2 s. The engine looks at the clock only
