@@ -11,7 +11,7 @@ use attnx_kernel::{
 use attnx_models::{AssistantMessage, Part, Usage};
 use attnx_telemetry::{RunEnd, ToolCallEnd};
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::tail::Tail;
@@ -285,13 +285,18 @@ pub enum SlotStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunFailure {
     pub reason: RunEnd,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known"
+    )]
     pub model_failure: Option<ModelFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
-/// Why asking the same model again would not help.
+/// Why asking the same model again would not help. A release that is taken back leaves its sessions to
+/// the one before it, so a new kind comes only after a release that has `known`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -307,6 +312,13 @@ pub enum ModelFailure {
     },
     NoCredit,
     NotOffered,
+}
+
+/// When a release is taken back, the one before it goes on with sessions that can hold a newer kind of
+/// failure. That one is left out, because the rest still says that the run failed, and why.
+fn known<'de, D: Deserializer<'de>>(stored: D) -> Result<Option<ModelFailure>, D::Error> {
+    let stored = Value::deserialize(stored)?;
+    Ok(serde_json::from_value(stored).ok())
 }
 
 impl Slot {
@@ -457,7 +469,11 @@ pub enum CompactionEnd {
 pub struct RunReport {
     pub end: RunEnd,
     /// More about a modelError or a signedOut. Clients of protocol 1 can still use `end` alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known"
+    )]
     pub failure: Option<ModelFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,

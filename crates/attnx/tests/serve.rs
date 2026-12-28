@@ -11,6 +11,10 @@ use client::{Client, is_call, is_idle};
 use serde_json::{Value, json};
 use service::{Reply, Service, called, said, whole};
 
+fn is_end(message: &Value) -> bool {
+    message["item"]["kind"] == "end"
+}
+
 #[test]
 fn a_run_goes_on_with_its_client_after_a_kill() {
     let folder = tempfile::tempdir().unwrap();
@@ -228,6 +232,45 @@ fn a_session_of_an_earlier_release_goes_on() {
     assert!(request.contains("The summary of it."), "{request}");
     assert!(!request.contains("The first answer."), "{request}");
     assert!(request.contains(r"one\ntwo\n"), "{request}");
+}
+
+/// When a release is taken back, the one before it gets the sessions that it wrote.
+#[test]
+fn a_session_goes_on_that_holds_a_kind_of_failure_from_a_later_release() {
+    let folder = tempfile::tempdir().unwrap();
+    let refused = Reply::Refuse(401, json!({"error": {"message": "Who is it?"}}));
+    let service = Service::new([refused, whole([said("Done.")])]);
+    let mut client = Client::start(&folder, &service, &Value::Null);
+    client.ask("r1", "go");
+    client.until(is_end);
+    client.commands.take();
+    assert!(client.attnx.wait().unwrap().success());
+
+    let path = folder.path().join("session.db");
+    let (known, later) = (b"keyRefused", b"laterKind!");
+    let mut session = fs::read(&path).unwrap();
+    let mut places = Vec::new();
+    for at in 0..session.len() - known.len() {
+        if session[at..].starts_with(known) {
+            places.push(at);
+        }
+    }
+    assert!(!places.is_empty());
+    for at in places {
+        session[at..at + later.len()].copy_from_slice(later);
+    }
+    fs::write(&path, session).unwrap();
+
+    let mut client = Client::start(&folder, &service, &Value::Null);
+    let shown = client.until(|message| is_idle(message) || message["type"] == "refused");
+    let end = shown.iter().find(|message| is_end(message));
+    let end = &end.unwrap_or_else(|| panic!("no end in {shown:?}"))["item"];
+    assert_eq!(end["end"], "signedOut");
+    assert_eq!(end.get("failure"), None);
+    assert_eq!(end["detail"], "OpenAI: Who is it?");
+    client.ask("r2", "again");
+    let shown = client.until(is_end);
+    assert_eq!(shown.last().unwrap()["item"]["end"], "answered");
 }
 
 #[test]
