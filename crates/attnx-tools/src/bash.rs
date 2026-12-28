@@ -4,7 +4,7 @@ use std::pin::pin;
 use std::rc::Rc;
 
 use attnx_agent::{Call, MAX_BYTES, MAX_LINES, Tool, ToolError, ToolOutput};
-use attnx_models::{Part, ToolSpec};
+use attnx_models::{Part, ToolCall, ToolSpec};
 use futures::FutureExt;
 use futures::future::{Either, LocalBoxFuture, select};
 use serde::Deserialize;
@@ -37,6 +37,10 @@ const BACKGROUND: &str = "Set background for a command that takes long or does n
                           once, and a message when it ends. Do not watch it. When nothing else is \
                           left to do before it ends, end your turn: the message starts the next \
                           one. The tool stop ends it.";
+
+/// How many characters of a command the model reads after a summary. With so many, four models stopped
+/// the right commands of a long chat in 21 of 24 tries, and in 14 of 24 without the list.
+const RECALLED: usize = 200;
 
 impl Tool for Bash {
     fn spec(&self) -> ToolSpec {
@@ -133,6 +137,14 @@ impl Tool for Bash {
             })
         }
         .boxed_local()
+    }
+
+    fn recall(&self, call: &ToolCall, with: &Value) -> String {
+        let command = call.arguments.get("command").and_then(Value::as_str);
+        let words: Vec<&str> = command.unwrap_or_default().split_whitespace().collect();
+        let command: String = words.join(" ").chars().take(RECALLED).collect();
+        let file = with.as_str().unwrap_or_default();
+        format!("`{command}`, output in {file}")
     }
 }
 

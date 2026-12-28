@@ -45,6 +45,12 @@ pub trait Tool {
         let why = ToolError::Failed("this tool does nothing in the background".into());
         ready(Err(why)).boxed_local()
     }
+
+    /// What the model has to know of a call that goes on in the background, when a summary takes the
+    /// place of the call and its result. `with` is what `go_on` got.
+    fn recall(&self, call: &ToolCall, _with: &Value) -> String {
+        call.name.clone()
+    }
 }
 
 impl<T: Tool + ?Sized> Tool for Rc<T> {
@@ -66,6 +72,10 @@ impl<T: Tool + ?Sized> Tool for Rc<T> {
         with: &'a Value,
     ) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
         (**self).go_on(call, with)
+    }
+
+    fn recall(&self, call: &ToolCall, with: &Value) -> String {
+        (**self).recall(call, with)
     }
 }
 
@@ -673,6 +683,32 @@ async fn store(
     }
     let result = None;
     Ok(Stored { result, started })
+}
+
+/// What the model reads after a summary of the calls that go on in the background. None when no call
+/// does.
+pub(crate) async fn recall(
+    tx: &mut Tx<'_>,
+    host: &Host,
+    conversation: ConversationId,
+) -> Result<Option<String>, SessionError> {
+    let live = tx.existing_doc::<Live>(conversation).await?;
+    let background = live.map(|live| live.background.clone()).unwrap_or_default();
+    if background.is_empty() {
+        return Ok(None);
+    }
+    let mut text =
+        "These commands still run in the background. A message comes when one ends.".to_owned();
+    for BackgroundCall { id, name, task, .. } in background {
+        let input = tx.task(task).await?.map(|task| task.input.clone());
+        let input = input.and_then(|input| serde_json::from_value(input).ok());
+        let what = match (input, host.tool_named(&name)) {
+            (Some(ToolInput::Background { call, with }), Some(tool)) => tool.recall(&call, &with),
+            _ => name,
+        };
+        text += &format!("\n- {id}: {what}");
+    }
+    Ok(Some(text))
 }
 
 /// Tells the model how a call ended in the background, unless someone stopped it. Returns whether a

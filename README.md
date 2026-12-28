@@ -200,7 +200,9 @@ can have `failure.resetsAt`, in milliseconds since 1970. `detail` includes the p
 When a conversation takes up more than the `compactAt` tokens of its model, a summary takes the place of
 its older part before the model is asked again. The program can ask for that earlier with `compact`, which
 has a `request` as a message has. The list then has an item of the kind `compaction`, and keeps all that
-came before it.
+came before it. attnx writes the summary beside the run, some time before the conversation needs it, and
+nothing shows that. The `usage` of an `end` item leaves out a summary that ended after the run, but its
+`modelCalled` event comes all the same.
 
 A call of `bash` with `background` is done at once, and its command goes on. The message `background` has
 the IDs of the calls that do so, and comes whenever they change. When the command ends, the model hears

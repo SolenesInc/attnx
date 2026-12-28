@@ -13,7 +13,8 @@ use attnx_telemetry::{Event, Resumed, RunEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::from_value;
 
-use crate::compaction::{Compaction, CompactionInput};
+use crate::ahead::{self, Ahead, Draft};
+use crate::compaction::{self, Compaction, CompactionInput, Written};
 use crate::context::{self, Context};
 use crate::documents::{
     Attempt, CompactionReason, Live, ModelFailure, ModelRef, Retry, Settings, Slot,
@@ -149,14 +150,47 @@ impl Generation {
         let can_shrink = || !compacted && context.cut().is_some();
         let most = service.compact_at(model);
         let tokens = context.tokens() + context::tokens(&change);
-        if most.is_some_and(|most| tokens > most) && can_shrink() {
-            return self
-                .compact(run, this, CompactionReason::Threshold, None)
-                .await;
+        let ahead = Ahead::of(session, conversation, &context).await?;
+        if let Some(most) = most.filter(|most| tokens > *most)
+            && can_shrink()
+        {
+            return match &ahead.draft {
+                Draft::Written { text, last }
+                    if let Some(kept) = context.kept_after(*last, ahead::most_after(most)) =>
+                {
+                    let summary = Written {
+                        context: &context,
+                        text,
+                        kept,
+                    };
+                    self.place(run, this, summary, &wanted).await
+                }
+                Draft::Writing { .. } => {
+                    let then = At::Prepare(this);
+                    run.commit(async |tx| ahead::wait(tx, conversation, run.id(), then).await)
+                        .await?;
+                    Ok(())
+                }
+                _ => {
+                    self.compact(run, this, CompactionReason::Threshold, None)
+                        .await
+                }
+            };
         }
+        let is_due = most.is_some_and(|most| ahead.is_due(tokens, most));
+        let summed_up = context
+            .newest()
+            .filter(|last| is_due && context.first_after(*last).is_some());
         run.commit(async |tx| {
+            // The run can have waited for a summary, and then got a model that has more room.
+            compaction::end_shown(tx, conversation).await?;
+            let mut last = summed_up;
             if let Some(change) = &change {
-                runs::append(tx, conversation, "system", change, None).await?;
+                let change = runs::append(tx, conversation, "system", change, None).await?;
+                last = last.map(|_| change);
+            }
+            if let Some(last) = last {
+                ahead.start(tx, conversation, last).await?;
             }
             tx.doc(conversation, Live::default).await?.attempt = Some(Attempt::number(attempt));
             Ok::<_, SessionError>(Step::Go(At::Request(this)))
@@ -213,6 +247,21 @@ impl Generation {
             StopReason::ToolUse => self.call_tools(run, message).await,
             _ => self.answered(run, message).await,
         }
+    }
+
+    /// Puts the summary that is there already in place, and goes on.
+    async fn place(&self, run: &Run<Self>, this: Try, summary: Written<'_>, setup: &Setup) -> Ran {
+        let (conversation, reason) = (run.conversation(), CompactionReason::Threshold);
+        run.commit(async |tx| {
+            compaction::place(tx, &self.0, conversation, run.id(), reason, summary, setup).await?;
+            let next = Try {
+                compacted: true,
+                ..this
+            };
+            Ok::<_, SessionError>(Step::Go(At::Prepare(next)))
+        })
+        .await?;
+        Ok(())
     }
 
     /// Has a summary written, and then goes on.

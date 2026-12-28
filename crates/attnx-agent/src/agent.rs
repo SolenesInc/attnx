@@ -8,6 +8,7 @@ use attnx_kernel::{
 use attnx_models::Part;
 use attnx_telemetry::{Event, ToolCallEnd};
 
+use crate::ahead::Summary;
 use crate::beside::{self, Beside};
 use crate::compaction::Compaction;
 use crate::context;
@@ -86,6 +87,7 @@ impl Agent {
         let tasks = Tasks::default()
             .with(Generation(host.clone()))
             .with(Compaction(host.clone()))
+            .with(Summary(host.clone()))
             .with(ToolTask(host.clone()));
         Ok(Agent {
             runner: Runner::new(session.clone(), tasks),

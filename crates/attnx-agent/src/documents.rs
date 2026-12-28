@@ -154,7 +154,8 @@ pub struct Live {
     /// The model call that goes on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<Attempt>,
-    /// The run waits for a summary, and `attempt` is the call of the model that writes it.
+    /// The run waits for a summary. `attempt` is the call of the model that writes it, unless the
+    /// writing began beside the run: then nothing says how often it was tried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<LiveCompaction>,
     /// The tool calls of the last answer, in its order, until the model is asked again. After them the
@@ -463,7 +464,8 @@ pub struct RunReport {
     /// How many times the model called tools.
     pub rounds: u32,
     pub milliseconds: u64,
-    /// The tokens of all model calls.
+    /// The tokens of all model calls that ended during the run. A summary that is written beside a run
+    /// can end after it, and then counts in the next run or only in `Conversation::usage`.
     pub usage: Usage,
     /// The tokens of the last model call, which are what the conversation takes up in the model's
     /// context. After a compaction it is an estimate, with all of them as `input`.

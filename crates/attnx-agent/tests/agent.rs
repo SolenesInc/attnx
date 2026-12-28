@@ -1061,7 +1061,7 @@ fn what_stays_after_a_summary_is_counted_with_the_setup_that_comes_next() {
         Turn::say(&thousands(20)),
         Turn::say(&thousands(12)),
         Turn::say(&thousands(12)),
-        Turn::say(&thousands(10)),
+        Turn::say(&thousands(5)),
         Turn::say(&thousands(12)),
         Turn::say("The second."),
     ]);
@@ -1082,7 +1082,7 @@ fn what_stays_after_a_summary_is_counted_with_the_setup_that_comes_next() {
     };
     // The setup, the summary and two answers.
     let after = compact();
-    assert!((39_000..39_500).contains(&after), "{after}");
+    assert!((34_000..34_500).contains(&after), "{after}");
     // The next one replaces the first summary and an answer that this had left.
     lab.say("four");
     let after = compact();

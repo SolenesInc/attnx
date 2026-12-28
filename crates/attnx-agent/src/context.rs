@@ -58,7 +58,7 @@ async fn scan(
 /// The part of a conversation that a model sees: all of it, or the newest summary and what that
 /// leaves as it is.
 pub(crate) struct Context {
-    summary: Option<EntryId>,
+    pub summary: Option<EntryId>,
     /// The summary comes first.
     seen: Vec<Seen>,
 }
@@ -109,10 +109,6 @@ impl Context {
         Ok(context)
     }
 
-    pub fn starts_with_summary(&self) -> bool {
-        self.summary.is_some()
-    }
-
     pub fn messages(&self) -> Vec<Message> {
         arrange(messages(&self.seen))
     }
@@ -139,14 +135,50 @@ impl Context {
     pub fn tokens_after(&self, summary: &Message, kept: EntryId, setup: &Setup) -> u64 {
         let setup = Setup::default().change_to(setup, 0);
         let setup = setup.map(Message::System);
-        let stays = |seen: &&Seen| seen.id >= kept && Some(seen.id) != self.summary;
-        let stays = self
+        tokens(setup.iter().chain([summary]).chain(self.from(kept)))
+    }
+
+    /// The messages that stay when a summary takes the place of all before `kept`.
+    fn from(&self, kept: EntryId) -> impl Iterator<Item = &Message> {
+        let stays = move |seen: &&Seen| seen.id >= kept && Some(seen.id) != self.summary;
+        let stays = self.seen.iter().filter(stays);
+        let stays = stays.flat_map(|seen| &seen.messages);
+        stays.filter(|message| !matches!(message, Message::System(_)))
+    }
+
+    /// The conversation as it was when `last` was its newest entry.
+    pub fn until(mut self, last: EntryId) -> Self {
+        self.seen.retain(|seen| seen.id <= last);
+        self
+    }
+
+    pub fn newest(&self) -> Option<EntryId> {
+        self.seen.last().map(|seen| seen.id)
+    }
+
+    /// The first entry after `last` that can follow a summary of all up to it. When there is none, the
+    /// newest message or answer. None when a summary would replace nothing.
+    pub fn first_after(&self, last: EntryId) -> Option<EntryId> {
+        let first = usize::from(self.summary.is_some());
+        let mut turns = self
             .seen
             .iter()
-            .filter(stays)
-            .flat_map(|seen| &seen.messages);
-        let stays = stays.filter(|message| !matches!(message, Message::System(_)));
-        tokens(setup.iter().chain([summary]).chain(stays))
+            .skip(first)
+            .filter(|seen| seen.starts_turn());
+        // A summary has to replace one at least.
+        turns.next()?;
+        let turns: Vec<EntryId> = turns.map(|seen| seen.id).collect();
+        let newer = turns.iter().find(|id| **id > last);
+        newer.or(turns.last()).copied()
+    }
+
+    /// The first entry that stays when a summary of all up to `last` is put in place now. None when more
+    /// than `most` tokens are newer and a new summary would leave less.
+    pub fn kept_after(&self, last: EntryId, most: u64) -> Option<EntryId> {
+        let kept = self.first_after(last)?;
+        let is_best = || self.cut().is_none_or(|cut| cut.kept <= kept);
+        let is_little = tokens(self.from(kept)) <= most;
+        (is_little || is_best()).then_some(kept)
     }
 
     /// None when a summary would replace nothing.
@@ -157,17 +189,21 @@ impl Context {
             kept += tokens(&self.seen[*at].messages);
             kept >= KEPT
         })?;
-        // A result stays with its call.
-        let starts = |at: &usize| {
-            let first = self.seen[*at].messages.first();
-            matches!(first, Some(Message::User(_) | Message::Assistant(_)))
-        };
+        let starts = |at: &usize| self.seen[*at].starts_turn();
         let after = (from..self.seen.len()).find(starts);
         let cut = after.or_else(|| (first..from).rev().find(starts))?;
         (cut > first).then(|| Cut {
             before: arrange(messages(&self.seen[..cut])),
             kept: self.seen[cut].id,
         })
+    }
+}
+
+impl Seen {
+    /// Whether what stays can start here. A result stays with its call.
+    fn starts_turn(&self) -> bool {
+        let first = self.messages.first();
+        matches!(first, Some(Message::User(_) | Message::Assistant(_)))
     }
 }
 

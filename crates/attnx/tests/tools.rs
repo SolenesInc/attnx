@@ -8,7 +8,7 @@ use std::process::Command;
 use std::rc::Rc;
 
 use attnx::{Bash, LocalFiles, SystemClock};
-use attnx_agent::{Agent, Conversation, Host, Input, Live};
+use attnx_agent::{Agent, Compact, Conversation, Host, Input, Live};
 use attnx_models::{Message, Part, Scripted, ToolResultMessage, Turn};
 use attnx_tools::{bash_with_background, file_tools};
 use base64::Engine;
@@ -638,6 +638,49 @@ async fn a_model_can_stop_a_command_in_the_background_with_all_that_it_started()
         let stopped = format!("{number} was stopped.");
         let nothing = format!("Nothing runs in the background as {number}.");
         assert_eq!(results, [stopped, nothing]);
+        fs::remove_file(file).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_model_still_knows_a_command_in_the_background_after_a_summary() {
+    let desk = Desk::new();
+    let model = Rc::new(Scripted::new([]));
+    let agent = desk.agent(model.clone()).await;
+    let chat = agent.root();
+    talk(&agent, async {
+        let command = format!("# wait\nexec  sleep 1000 # {}", "é".repeat(300));
+        let arguments = json!({"command": command, "background": true});
+        let file = start_in_background(&chat, &model, arguments).await;
+        let number = chat.watch().next().await.unwrap().unwrap().background[0]
+            .id
+            .0;
+        let turns = ["Long.", "The summary.", "Next."];
+        model.add(turns.map(Turn::say));
+        // This alone fills what stays, so all before it goes.
+        let long = Input::text("x".repeat(90_000));
+        chat.submit(long).await.unwrap();
+        chat.compact(Compact::default()).await.unwrap();
+        chat.submit(Input::text("next")).await.unwrap();
+        chat.wait_until_idle().await.unwrap();
+        let requests = model.requests();
+        let messages = requests.last().unwrap().messages.iter();
+        let first = messages.filter_map(|message| match message {
+            Message::User(user) => Some(user.content[0].clone()),
+            _ => None,
+        });
+        let Some(Part::Text { text }) = first.into_iter().next() else {
+            panic!("the model got no summary");
+        };
+        let (_, list) = text.split_once("</summary>\n\n").expect(&text);
+        let expected = format!(
+            "These commands still run in the background. A message comes when one ends.\n\
+             - {number}: `# wait exec sleep 1000 # {}`, output in {}",
+            "é".repeat(175),
+            file.display()
+        );
+        assert_eq!(list, expected);
         fs::remove_file(file).unwrap();
     })
     .await;

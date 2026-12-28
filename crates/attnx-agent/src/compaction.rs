@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use attnx_kernel::{
-    ConversationId, EntryId, Head, NewEntry, Run, SessionError, Step, Task, TaskError, TaskRecord,
-    Tx,
+    ConversationId, EntryId, Head, NewEntry, Run, SessionError, Step, Task, TaskError, TaskId,
+    TaskRecord, Tx,
 };
 use attnx_models::{
     Message, Part, Remedy, Request, Setup, SystemMessage, ToolCall, Usage, UserMessage,
@@ -12,15 +12,17 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::ahead;
 use crate::beside::{self, Said};
 use crate::context::Context;
 use crate::documents::{
-    Attempt, CompactionEnd, CompactionReason, CompactionReport, Live, Note, Retry, RunReport,
-    Settings,
+    Attempt, CompactionEnd, CompactionReason, CompactionReport, Live, LiveCompaction, Note, Retry,
+    RunReport, Settings,
 };
 use crate::generation;
 use crate::host::Host;
 use crate::runs::{self, Cause, Outcome, Spent};
+use crate::tool;
 
 /// How many characters of a tool's result the summary is made from. pi-durable takes as many.
 const RESULT: usize = 2000;
@@ -129,9 +131,23 @@ impl Task for Compaction {
         let error = match answer {
             Ok(summary) => {
                 let setup = self.0.setup(&settings).await;
-                return self
-                    .place(run, &summary, &context, &setup, cut.kept, &spent)
-                    .await;
+                let reason = run.input().reason;
+                let summary = Written {
+                    context: &context,
+                    text: &summary,
+                    kept: cut.kept,
+                };
+                let mut ended = Ended::default();
+                run.commit(async |tx| {
+                    runs::count(tx, conversation, &spent).await?;
+                    let entry = place(tx, &self.0, conversation, run.id(), reason, summary, &setup);
+                    let entry = entry.await?;
+                    ended = finish(tx, conversation, reason, Outcome::Compacted(entry)).await?;
+                    Ok::<_, SessionError>(Step::Done(()))
+                })
+                .await?;
+                self.report(conversation, ended);
+                return Ok(());
             }
             Err(error) => error,
         };
@@ -159,10 +175,9 @@ impl Task for Compaction {
         let reason = run.input().reason;
         let mut ended = Ended::default();
         run.commit(async |tx| {
-            let outcome = |_| Outcome::Failed(Cause::Run(RunEnd::Aborted), None);
-            let entry = NewEntry::default();
+            let outcome = Outcome::Failed(Cause::Run(RunEnd::Aborted), None);
             let end = CompactionEnd::Aborted;
-            ended = finish(tx, run.record(), reason, entry, end, outcome).await?;
+            ended = give_up(tx, run.record(), reason, end, outcome).await?;
             Ok::<_, SessionError>(Step::Aborted {
                 reason: None,
                 result: None,
@@ -184,58 +199,14 @@ impl Task for Compaction {
             input.map_err(|error| SessionError::Rejected(error.to_string()))?;
         let why = error.message.clone();
         let end = CompactionEnd::Failed { why: why.clone() };
-        let outcome = |_| Outcome::Failed(Cause::Run(RunEnd::Faulted), Some(why));
-        let ended = finish(tx, task, input.reason, NewEntry::default(), end, outcome).await?;
+        let outcome = Outcome::Failed(Cause::Run(RunEnd::Faulted), Some(why));
+        let ended = give_up(tx, task, input.reason, end, outcome).await?;
         self.report(task.conversation_id, ended);
         Ok(())
     }
 }
 
 impl Compaction {
-    async fn place(
-        &self,
-        run: &Run<Self>,
-        summary: &str,
-        context: &Context,
-        setup: &Setup,
-        kept: EntryId,
-        spent: &Spent,
-    ) -> Ran {
-        let (conversation, reason) = (run.conversation(), run.input().reason);
-        let mut ended = Ended::default();
-        run.commit(async |tx| {
-            runs::count(tx, conversation, spent).await?;
-            let text = format!(
-                "The conversation history before this point was compacted into the following \
-                 summary:\n\n<summary>\n{summary}\n</summary>"
-            );
-            let message = Message::User(UserMessage {
-                content: vec![Part::text(text)],
-                timestamp: tx.now(),
-            });
-            let before = context.tokens();
-            let after = context.tokens_after(&message, kept, setup);
-            let live = tx.doc(conversation, Live::default).await?;
-            if let Some(run) = &mut live.run {
-                run.context = Usage {
-                    input: after,
-                    ..Usage::default()
-                };
-            }
-            let entry = NewEntry {
-                model: Some(vec![json!(message)]),
-                head: Some(Head::At(kept)),
-                ..NewEntry::default()
-            };
-            let end = CompactionEnd::Compacted { before, after };
-            ended = finish(tx, run.record(), reason, entry, end, Outcome::Compacted).await?;
-            Ok::<_, SessionError>(Step::Done(()))
-        })
-        .await?;
-        self.report(conversation, ended);
-        Ok(())
-    }
-
     /// Sleeps, and then makes the next attempt.
     async fn retry(&self, run: &Run<Self>, at: At, wait: u64, error: String, spent: &Spent) -> Ran {
         let conversation = run.conversation();
@@ -273,10 +244,9 @@ impl Compaction {
             if let Some(spent) = &spent {
                 runs::count(tx, conversation, spent).await?;
             }
-            let outcome = |_| Outcome::Failed(end, Some(why.clone()));
+            let outcome = Outcome::Failed(end, Some(why.clone()));
             let failed = CompactionEnd::Failed { why: why.clone() };
-            let entry = NewEntry::default();
-            ended = finish(tx, run.record(), reason, entry, failed, outcome).await?;
+            ended = give_up(tx, run.record(), reason, failed, outcome).await?;
             Ok::<_, SessionError>(Step::Failed {
                 error: TaskError {
                     message: why,
@@ -304,21 +274,74 @@ struct Ended {
     started: bool,
 }
 
-/// Leaves an entry that says how the compaction ended. One that someone asked for is all that its
-/// run does, so the run ends too.
-async fn finish(
+/// A summary of a conversation, and the first entry that stays after it.
+#[derive(Clone, Copy)]
+pub(crate) struct Written<'a> {
+    pub context: &'a Context,
+    pub text: &'a str,
+    pub kept: EntryId,
+}
+
+/// Puts a summary in the place of all before the entry that it names. This is the one place where
+/// that happens, whoever had it written.
+///
+/// The calls that go on in the background follow the summary as they are now, whatever it says of
+/// them: it can be older, and a model that has only its words does not find them again.
+pub(crate) async fn place(
     tx: &mut Tx<'_>,
-    task: &TaskRecord,
+    host: &Host,
+    conversation: ConversationId,
+    task: TaskId,
+    reason: CompactionReason,
+    summary: Written<'_>,
+    setup: &Setup,
+) -> Result<EntryId, SessionError> {
+    let Written {
+        context,
+        text,
+        kept,
+    } = summary;
+    let mut text = format!(
+        "The conversation history before this point was compacted into the following \
+         summary:\n\n<summary>\n{text}\n</summary>"
+    );
+    if let Some(running) = tool::recall(tx, host, conversation).await? {
+        text += &format!("\n\n{running}");
+    }
+    let message = Message::User(UserMessage {
+        content: vec![Part::text(text)],
+        timestamp: tx.now(),
+    });
+    let before = context.tokens();
+    let after = context.tokens_after(&message, kept, setup);
+    let live = tx.doc(conversation, Live::default).await?;
+    if let Some(run) = &mut live.run {
+        run.context = Usage {
+            input: after,
+            ..Usage::default()
+        };
+    }
+    ahead::forget(tx, conversation).await?;
+    let entry = NewEntry {
+        model: Some(vec![json!(message)]),
+        head: Some(Head::At(kept)),
+        ..NewEntry::default()
+    };
+    let end = CompactionEnd::Compacted { before, after };
+    leave(tx, conversation, task, reason, entry, end).await
+}
+
+/// Leaves an entry that says how the compaction ended.
+pub(crate) async fn leave(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+    task: TaskId,
     reason: CompactionReason,
     entry: NewEntry,
     end: CompactionEnd,
-    outcome: impl FnOnce(EntryId) -> Outcome,
-) -> Result<Ended, SessionError> {
-    let conversation = task.conversation_id;
-    let note = Note::Compaction {
-        task: task.id,
-        report: CompactionReport { reason, end },
-    };
+) -> Result<EntryId, SessionError> {
+    let report = CompactionReport { reason, end };
+    let note = Note::Compaction { task, report };
     let entry = NewEntry {
         kind: "compaction".into(),
         data: Some(note.json()),
@@ -328,18 +351,55 @@ async fn finish(
     let live = tx.doc(conversation, Live::default).await?;
     live.compaction = None;
     live.attempt = None;
+    Ok(entry)
+}
+
+/// Ends a compaction that the run no longer waits for, if there is one, so that nobody sees it go on for
+/// ever. The run was stopped, or its model has room again.
+pub(crate) async fn end_shown(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+) -> Result<(), SessionError> {
+    let shown = tx.doc(conversation, Live::default).await?.compaction;
+    if let Some(LiveCompaction { task, reason }) = shown {
+        let (entry, end) = (NewEntry::default(), CompactionEnd::Aborted);
+        leave(tx, conversation, task, reason, entry, end).await?;
+    }
+    Ok(())
+}
+
+/// Leaves an entry for a compaction without a summary, and ends as `finish` does.
+async fn give_up(
+    tx: &mut Tx<'_>,
+    task: &TaskRecord,
+    reason: CompactionReason,
+    end: CompactionEnd,
+    outcome: Outcome,
+) -> Result<Ended, SessionError> {
+    let (id, conversation) = (task.id, task.conversation_id);
+    leave(tx, conversation, id, reason, NewEntry::default(), end).await?;
+    finish(tx, conversation, reason, outcome).await
+}
+
+/// A compaction that someone asked for is all that its run does, so the run ends with it.
+async fn finish(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+    reason: CompactionReason,
+    outcome: Outcome,
+) -> Result<Ended, SessionError> {
     if reason != CompactionReason::Manual {
         return Ok(Ended::default());
     }
     Ok(Ended {
-        run: runs::end(tx, conversation, outcome(entry)).await?,
+        run: runs::end(tx, conversation, outcome).await?,
         started: runs::start_next(tx, conversation).await?,
     })
 }
 
 /// What the model is asked to write.
-fn task(context: &Context) -> &'static str {
-    let task = if context.starts_with_summary() {
+pub(crate) fn task(context: &Context) -> &'static str {
+    let task = if context.summary.is_some() {
         UPDATE
     } else {
         FIRST

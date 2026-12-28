@@ -336,6 +336,10 @@ impl Tool for Bench {
         }
         .boxed_local()
     }
+
+    fn recall(&self, call: &ToolCall, with: &Value) -> String {
+        format!("{} for {with}", call.arguments["text"])
+    }
 }
 
 pub fn call(id: &str, text: &str) -> Turn {

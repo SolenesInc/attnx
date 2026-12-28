@@ -9,7 +9,7 @@ use attnx_telemetry::{RunEnd, ToolCallEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::compaction::{Compaction, CompactionInput};
+use crate::compaction::{self, Compaction, CompactionInput};
 use crate::documents::{
     Ask, Attempt, BackgroundCall, CompactionReason, Inbox, Live, LiveCompaction, LiveRun, Mode,
     ModelFailure, ModelRef, Note, Queued, RunFailure, RunReport, Totals,
@@ -274,6 +274,7 @@ pub(crate) async fn end(
     outcome: Outcome,
 ) -> Result<Option<RunReport>, SessionError> {
     let now = tx.now();
+    compaction::end_shown(tx, conversation).await?;
     let live = tx.doc(conversation, Live::default).await?;
     let Some(run) = clear(live) else {
         return Ok(None);
