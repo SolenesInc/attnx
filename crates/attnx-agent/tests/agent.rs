@@ -857,7 +857,7 @@ fn telemetry_tells_what_a_new_process_took_over() {
 
 /// A text of 30,000 tokens. More than one and a half of them is too much for the scripted model.
 fn long(letter: char) -> String {
-    letter.to_string().repeat(105_000)
+    letter.to_string().repeat(115_500)
 }
 
 /// A conversation of 60,000 tokens.
@@ -972,9 +972,10 @@ fn a_conversation_is_as_long_as_the_provider_says() {
     let CompactionEnd::Compacted { before, after } = end else {
         panic!("{end:?}");
     };
-    // The summary replaced one word. All else that the provider counted stays, such as the tools.
+    // What stays is counted anew, whatever the provider counted before: 115,500 bytes at 3.85 for a
+    // token, and a few hundred for the summary, the short messages and the setup.
     assert!((50_000..50_100).contains(before), "{before}");
-    assert!((50_000..50_200).contains(after), "{after}");
+    assert!((30_000..30_300).contains(after), "{after}");
     // What the provider counted before the summary does not count any more.
     lab.say("four");
     assert_eq!(compactions(&lab).len(), 1);
@@ -988,9 +989,44 @@ fn a_conversation_is_as_long_as_the_provider_says() {
 }
 
 #[test]
+fn what_stays_after_a_summary_is_counted_with_the_setup_that_comes_next() {
+    let thousands = |count: usize| "x".repeat(count * 3850);
+    let lab = Lab::new([
+        Turn::say(&thousands(20)),
+        Turn::say(&thousands(12)),
+        Turn::say(&thousands(12)),
+        Turn::say(&thousands(10)),
+        Turn::say(&thousands(12)),
+        Turn::say("The second."),
+    ]);
+    for text in ["one", "two", "three"] {
+        lab.say(text);
+    }
+    // The model has not heard of these yet.
+    lab.configure(|settings| settings.instructions = Some(thousands(5)));
+    let compact = || {
+        lab.machine
+            .run(lab.chat().compact(Compact::default()))
+            .unwrap();
+        lab.machine.work();
+        match compactions(&lab).pop().unwrap().end {
+            CompactionEnd::Compacted { after, .. } => after,
+            end => panic!("{end:?}"),
+        }
+    };
+    // The setup, the summary and two answers.
+    let after = compact();
+    assert!((39_000..39_500).contains(&after), "{after}");
+    // The next one replaces the first summary and an answer that this had left.
+    lab.say("four");
+    let after = compact();
+    assert!((29_000..29_500).contains(&after), "{after}");
+}
+
+#[test]
 fn a_summary_never_parts_a_result_from_its_call() {
     // The result alone is as long as what stays.
-    let text = "b".repeat(72_000);
+    let text = "b".repeat(80_000);
     let lab = Lab::new([
         call("a", &text),
         call("b", &text),

@@ -5,15 +5,15 @@ use attnx_kernel::{
     Tx,
 };
 use attnx_models::{
-    Answer, AssistantMessage, CallError, Message, Part, Remedy, Request, StopReason, SystemMessage,
-    ToolCall, Usage, UserMessage,
+    Answer, AssistantMessage, CallError, Message, Part, Remedy, Request, Setup, StopReason,
+    SystemMessage, ToolCall, Usage, UserMessage,
 };
 use attnx_telemetry::{Event, Resumed, RunEnd};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::context::{self, Context, Cut};
+use crate::context::Context;
 use crate::documents::{
     Attempt, CompactionEnd, CompactionReason, CompactionReport, Live, ModelRef, Note, Retry,
     RunReport, Settings,
@@ -132,7 +132,7 @@ impl Task for Compaction {
             model: model.clone(),
             effort: settings.effort.clone(),
             messages: question(&cut.before, instructions, began),
-            session: settings.cache_key,
+            session: settings.cache_key.clone(),
             cache: false,
         };
         let called = service.answer(request, &answer).await;
@@ -156,8 +156,9 @@ impl Task for Compaction {
         self.0.report_call(conversation, call);
         match (summary, generation::wait(attempt, remedy)) {
             (Ok(summary), _) => {
-                let before = context.tokens();
-                self.place(run, &summary, &cut, before, &message).await
+                let setup = self.0.setup(&settings).await;
+                self.place(run, &summary, &context, &setup, cut.kept, &message)
+                    .await
             }
             (Err(error), Some(wait)) => {
                 self.retry(run, attempt, wait, error.message, &message)
@@ -211,8 +212,9 @@ impl Compaction {
         &self,
         run: &Run<Self>,
         summary: &str,
-        cut: &Cut,
-        before: u64,
+        context: &Context,
+        setup: &Setup,
+        kept: EntryId,
         answer: &AssistantMessage,
     ) -> Ran {
         let (conversation, reason) = (run.conversation(), run.input().reason);
@@ -227,8 +229,8 @@ impl Compaction {
                 content: vec![Part::text(text)],
                 timestamp: tx.now(),
             });
-            // The provider's count has the tools in it, which no count of the messages has.
-            let after = before.saturating_sub(cut.replaced_tokens) + context::tokens([&message]);
+            let before = context.tokens();
+            let after = context.tokens_after(&message, kept, setup);
             let live = tx.doc(conversation, Live::default).await?;
             if let Some(run) = &mut live.run {
                 run.context = Usage {
@@ -238,7 +240,7 @@ impl Compaction {
             }
             let entry = NewEntry {
                 model: Some(vec![json!(message)]),
-                head: Some(Head::At(cut.kept)),
+                head: Some(Head::At(kept)),
                 ..NewEntry::default()
             };
             let end = CompactionEnd::Compacted { before, after };

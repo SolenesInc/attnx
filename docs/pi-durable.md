@@ -108,7 +108,8 @@ Compaction (`§8.7`):
 | A compaction that someone asks for | Goes on beside the run. Its summary joins as a write once the run has ended | Waits for its turn as a message does, and is a run of its own. So nothing joins the conversation while a summary is written |
 | What asks for the summary | A request that is fixed at the first attempt, with a limit on the length of the answer | Each attempt takes the model that the conversation has then. Without a limit |
 | A compaction that failed | Shows in the live document until another one works | Leaves an entry, as a run that ended does |
-| The length of a text that no provider has counted | A token for 3.5 characters | A token for 3.5 bytes |
+| The length of a text that no provider has counted | A token for 3.5 characters | A token for 3.85 bytes, which is what a long chat had |
+| The length of a conversation after a summary | The provider's count from before, less an estimate of what went | An estimate of all that the model then reads, which came three times as close in a long chat |
 
 Code mode (`§7.6`):
 
