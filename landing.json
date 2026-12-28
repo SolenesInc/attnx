@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "land": "0.16.0",
+  "base": "3f500f8ff91e8ac50bbfffded4753d7f39e553a3",
+  "head": "58b8e0b3ed312e54a7a1b9f1c7f50c55531d1a12",
+  "gate": {
+    "command": "scripts/gate.sh",
+    "seconds": 386.01,
+    "ranOn": "58b8e0b3ed312e54a7a1b9f1c7f50c55531d1a12"
+  },
+  "noMediaReason": "Nothing new is drawn, and the note has a diagram, a table and the text that the model reads",
+  "recordings": []
+}
