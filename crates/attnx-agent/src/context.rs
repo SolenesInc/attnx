@@ -109,6 +109,10 @@ impl Context {
         Ok(context)
     }
 
+    pub fn starts_with_summary(&self) -> bool {
+        self.summary.is_some()
+    }
+
     pub fn messages(&self) -> Vec<Message> {
         arrange(messages(&self.seen))
     }

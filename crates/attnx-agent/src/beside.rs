@@ -1,16 +1,19 @@
+use std::rc::Rc;
+
 use attnx_kernel::{ConversationId, Session, SessionError};
 use attnx_models::{
-    Answer, AssistantMessage, Message, Part, Request, Setup, StopReason, ToolCall,
-    ToolResultMessage, Usage, UserMessage,
+    Answer, AssistantMessage, CallError, Message, Part, Provider, Remedy, Request, Setup,
+    StopReason, ToolCall, ToolResultMessage, Usage, UserMessage,
 };
 
 use crate::context::Context;
 use crate::documents::{ModelRef, Settings};
 use crate::generation;
 use crate::host::{Host, ModelCall};
+use crate::runs::Spent;
 
 /// The tools stay in the request, because without them the provider would find nothing in its cache.
-const NO_TOOLS: &str = "Answer this in words. No tool runs for it.";
+pub(crate) const NO_TOOLS: &str = "Answer this in words. No tool runs for it.";
 /// How many answers in a row may call tools. A model that has heard it so often does not listen.
 const DEAF_ANSWERS: usize = 3;
 
@@ -23,6 +26,12 @@ pub struct Beside {
     pub usage: Usage,
 }
 
+/// What the model said to a question beside the conversation, or why it gave no answer.
+pub(crate) struct Said {
+    pub answer: Result<String, CallError>,
+    pub spent: Spent,
+}
+
 /// Asks the model something after all that the conversation holds, and stores nothing of it.
 pub(crate) async fn ask(
     host: &Host,
@@ -31,46 +40,84 @@ pub(crate) async fn ask(
     question: String,
 ) -> Result<Beside, SessionError> {
     let mut usage = Usage::default();
-    let answer = answer(host, session, conversation, question, &mut usage).await?;
+    let settings = session.snapshot::<Settings>(conversation).await?;
+    let settings = settings.unwrap_or_default();
+    let messages = Context::of(session, conversation).await?.messages();
+    let model = match host.model(&settings) {
+        Ok(_) if messages.is_empty() => Err("The conversation is empty.".into()),
+        found => found,
+    };
+    let model = match model {
+        Ok(model) => model,
+        Err(why) => {
+            let answer = Err(why);
+            return Ok(Beside { answer, usage });
+        }
+    };
+    let question = vec![Part::text(question), Part::text(NO_TOOLS)];
+    let mut request = request(host, session, &settings, model.1, messages, question).await;
+    let mut attempt = 1;
+    let answer = loop {
+        let said = answer(host, session, conversation, model, &mut request, attempt).await;
+        usage += said.spent.usage;
+        match said.answer {
+            Ok(text) => break Ok(text),
+            Err(error) => match generation::wait(attempt, error.remedy) {
+                Some(wait) => session.sleep_until(session.now() + wait).await,
+                None => break Err(error.message),
+            },
+        }
+        attempt += 1;
+    };
     Ok(Beside { answer, usage })
 }
 
-async fn answer(
+/// The question after the messages of the conversation, with its tools. All before the question is as
+/// the conversation sends it, so the provider reads it from its cache.
+pub(crate) async fn request(
     host: &Host,
     session: &Session,
-    conversation: ConversationId,
-    question: String,
-    usage: &mut Usage,
-) -> Result<Result<String, String>, SessionError> {
-    let settings = session.snapshot::<Settings>(conversation).await?;
-    let settings = settings.unwrap_or_default();
-    let (service, ModelRef { provider, model }) = match host.model(&settings) {
-        Ok(found) => found,
-        Err(why) => return Ok(Err(why)),
-    };
-    let mut messages = Context::of(session, conversation).await?.messages();
-    if messages.is_empty() {
-        return Ok(Err("The conversation is empty.".into()));
-    }
+    settings: &Settings,
+    model: &ModelRef,
+    mut messages: Vec<Message>,
+    question: Vec<Part>,
+) -> Request {
     messages.push(Message::User(UserMessage {
-        content: vec![Part::text(question), Part::text(NO_TOOLS)],
+        content: question,
         timestamp: session.now(),
     }));
     // After a summary, the conversation holds the setup only once the next run has started.
-    let wanted = host.setup(&settings).await;
+    let wanted = host.setup(settings).await;
     let change = Setup::of(&messages).change_to(&wanted, session.now());
     messages.extend(change.map(Message::System));
-    let (mut attempt, mut deaf_answers) = (1, 0);
-    loop {
+    Request {
+        model: model.model.clone(),
+        effort: settings.effort.clone(),
+        messages,
+        session: settings.cache_key.clone(),
+        cache: true,
+    }
+}
+
+/// Makes one attempt at an answer in words. No tool runs for it. The request then holds the calls that
+/// the model made all the same, and that they were refused.
+pub(crate) async fn answer(
+    host: &Host,
+    session: &Session,
+    conversation: ConversationId,
+    (service, named): (&Rc<dyn Provider>, &ModelRef),
+    request: &mut Request,
+    attempt: u32,
+) -> Said {
+    let mut spent = Spent {
+        model: named.clone(),
+        usage: Usage::default(),
+    };
+    let mut deaf_answers = 0;
+    let answer = loop {
+        let ModelRef { provider, model } = named;
         let answer = Answer::new(AssistantMessage::pending(provider, model, session.now()));
-        let request = Request {
-            model: model.clone(),
-            effort: settings.effort.clone(),
-            messages: messages.clone(),
-            session: settings.cache_key.clone(),
-            cache: true,
-        };
-        let called = service.answer(request, &answer).await;
+        let called = service.answer(request.clone(), &answer).await;
         let mut message = answer.message.into_inner();
         if let Err(error) = &called {
             message.stop_reason = StopReason::Error;
@@ -84,28 +131,27 @@ async fn answer(
             now: session.now(),
         };
         host.report_call(conversation, call);
-        *usage += message.usage;
+        spent.usage += message.usage;
         if let Err(error) = called {
-            let Some(wait) = generation::wait(attempt, error.remedy) else {
-                return Ok(Err(error.message));
-            };
-            session.sleep_until(session.now() + wait).await;
-            attempt += 1;
-            continue;
+            break Err(error);
         }
         let text = message.text().trim().to_owned();
         match message.stop_reason {
-            StopReason::Stop if !text.is_empty() => return Ok(Ok(text)),
-            StopReason::Length => return Ok(Err("The answer was cut short.".into())),
-            StopReason::ToolUse if deaf_answers + 1 < DEAF_ANSWERS => {
-                (attempt, deaf_answers) = (1, deaf_answers + 1);
-                let refusals = refusals(&message, session.now());
-                messages.push(Message::Assistant(message));
-                messages.extend(refusals);
+            StopReason::Stop if !text.is_empty() => break Ok(text),
+            // The window can be full before the answer is whole.
+            StopReason::Length => {
+                break Err(CallError::new("The answer was cut short.", Remedy::Shorten));
             }
-            _ => return Ok(Err("The model gave no answer in words.".into())),
+            StopReason::ToolUse if deaf_answers + 1 < DEAF_ANSWERS => {
+                deaf_answers += 1;
+                let refusals = refusals(&message, session.now());
+                request.messages.push(Message::Assistant(message));
+                request.messages.extend(refusals);
+            }
+            _ => break Err(CallError::lasting("The model gave no answer in words.")),
         }
-    }
+    };
+    Said { answer, spent }
 }
 
 fn refusals(answer: &AssistantMessage, timestamp: u64) -> Vec<Message> {

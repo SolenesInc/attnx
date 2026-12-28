@@ -937,11 +937,77 @@ fn a_conversation_that_grows_too_long_goes_on_with_a_summary() {
     lab.say("five");
     let expected = [&summary("Both."), "model a", "user five", SYSTEM];
     assert_eq!(seen(&lab), expected);
+}
+
+/// The question for a summary, which has to follow all that the request before it held. So the
+/// provider has that in its cache.
+fn asked_after(requests: &[Request], at: usize) -> String {
+    let (sent, asked) = (&requests[at - 1], &requests[at]);
+    let same = asked.messages.iter().zip(&sent.messages);
+    assert!(same.clone().count() == sent.messages.len() && same.clone().all(|(a, b)| a == b));
+    assert!(asked.cache_key().is_some());
+    assert_eq!(asked.cache_key(), sent.cache_key());
+    assert_eq!((&asked.model, &asked.effort), (&sent.model, &sent.effort));
+    line(asked.messages.last().unwrap())
+}
+
+#[test]
+fn a_summary_is_asked_for_after_the_conversation_as_it_was_sent() {
+    let lab = long_chat([
+        Turn::say("The first."),
+        Turn::say("Three."),
+        Turn::say(&long('a')),
+        // No tool runs for a summary, and the model hears so.
+        call("a", "one"),
+        Turn::say("Both."),
+        Turn::say("Five."),
+    ]);
+    lab.say("three");
+    lab.say("four");
+    let fifth = lab.say("five");
+    assert_eq!(lab.answer(fifth), "model Five.");
+    assert_eq!(seen(&lab)[0], summary("Both."));
+    assert!(lab.record.tools.borrow().is_empty());
     let requests = lab.model.requests();
-    let of_summary = line(&requests[requests.len() - 2].messages[1]);
-    assert!(of_summary.contains("[User]: The conversation history before"));
-    assert!(of_summary.contains("The first."));
-    assert!(of_summary.contains("[Assistant]: Three."));
+    let first = asked_after(&requests, 2);
+    assert!(first.starts_with("user You MUST summarize the conversation above"));
+    assert!(first.ends_with(" + Answer this in words. No tool runs for it."));
+    let update = asked_after(&requests, 5);
+    assert!(update.starts_with("user Update the existing checkpoint"));
+    let refused = line(requests[6].messages.last().unwrap());
+    assert_eq!(
+        refused,
+        "tool#a error Answer this in words. No tool runs for it."
+    );
+}
+
+#[test]
+fn a_conversation_too_long_to_ask_after_is_summed_up_from_its_transcript() {
+    let refused = || Turn::default().and_fail(CallError::new("too long", Remedy::Shorten));
+    let lab = long_chat([refused(), Turn::say("The first."), Turn::say("Three.")]);
+    let id = compact(&lab, Some("the numbers"));
+    assert_eq!(lab.answer(id), summary("The first."));
+    let asked = lab.model.requests()[3].clone();
+    assert_eq!(asked.cache_key(), None);
+    let [_, Message::User(question)] = &asked.messages[..] else {
+        panic!("a role and a question");
+    };
+    let question = line(&Message::User(question.clone()));
+    assert!(question.starts_with("user <conversation>\n[User]: one\n\n[Assistant]: a"));
+    assert!(question.contains("You MUST summarize the conversation above"));
+    assert!(question.ends_with("\n\nAdditional focus: the numbers"));
+    lab.say("three");
+    let kept = [&summary("The first."), "model b", "user three", SYSTEM];
+    assert_eq!(seen(&lab), kept);
+
+    // The window can also be full before the summary is whole.
+    let lab = long_chat([Turn::say("The").cut_short(), Turn::say("The first.")]);
+    let id = compact(&lab, None);
+    assert_eq!(lab.answer(id), summary("The first."));
+
+    let lab = long_chat([refused(), refused()]);
+    let id = compact(&lab, None);
+    assert_eq!(lab.why(id), ("modelError".into(), Some("too long".into())));
 }
 
 #[test]
@@ -1049,9 +1115,8 @@ fn a_summary_never_parts_a_result_from_its_call() {
 fn someone_can_ask_for_a_summary() {
     let lab = long_chat([Turn::say("The first."), Turn::say("Three.")]);
     let id = compact(&lab, Some("the numbers"));
-    let asked = lab.model.requests()[2].clone();
-    assert_eq!(asked.cache_key(), None);
-    assert!(line(&asked.messages[1]).ends_with("\n\nAdditional focus: the numbers"));
+    let asked = asked_after(&lab.model.requests(), 2);
+    assert!(asked.ends_with(" + Additional focus: the numbers"));
     assert_eq!(runs(&lab), ["started", "compacted"]);
     let lab = lab.crash([Turn::say("Three.")]);
     assert_eq!(compact(&lab, None), id);
@@ -1130,6 +1195,7 @@ fn a_conversation_that_the_provider_finds_too_long_is_compacted_once() {
         panic!("one compaction");
     };
     assert_eq!(*reason, CompactionReason::Overflow);
+    assert_eq!(lab.model.requests()[2].cache_key(), None);
     let too_short = lab.say("three");
     assert_eq!(lab.why(too_short).1.unwrap(), "too long");
 
@@ -1148,6 +1214,7 @@ fn a_conversation_without_a_summary_stays_as_it_is() {
         busy(),
         broke(),
         Turn::say("Three."),
+        Turn::say("").cut_short(),
         Turn::say("").cut_short(),
     ]);
     let id = compact(&lab, None);
@@ -1173,7 +1240,7 @@ fn a_conversation_without_a_summary_stays_as_it_is() {
 
     lab.configure(|settings| settings.model = Some("scripted/one".parse().unwrap()));
     let fourth = lab.say("four");
-    let why = "The conversation is too long, and it has no summary. The summary was cut short.";
+    let why = "The conversation is too long, and it has no summary. The answer was cut short.";
     assert_eq!(lab.why(fourth), ("modelError".into(), Some(why.into())));
 }
 

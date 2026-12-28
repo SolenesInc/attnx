@@ -5,22 +5,22 @@ use attnx_kernel::{
     Tx,
 };
 use attnx_models::{
-    Answer, AssistantMessage, CallError, Message, Part, Remedy, Request, Setup, StopReason,
-    SystemMessage, ToolCall, Usage, UserMessage,
+    Message, Part, Remedy, Request, Setup, SystemMessage, ToolCall, Usage, UserMessage,
 };
 use attnx_telemetry::{Event, Resumed, RunEnd};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::beside::{self, Said};
 use crate::context::Context;
 use crate::documents::{
-    Attempt, CompactionEnd, CompactionReason, CompactionReport, Live, ModelRef, Note, Retry,
-    RunReport, Settings,
+    Attempt, CompactionEnd, CompactionReason, CompactionReport, Live, Note, Retry, RunReport,
+    Settings,
 };
 use crate::generation;
-use crate::host::{Host, ModelCall};
-use crate::runs::{self, Cause, Outcome};
+use crate::host::Host;
+use crate::runs::{self, Cause, Outcome, Spent};
 
 /// How many characters of a tool's result the summary is made from. pi-durable takes as many.
 const RESULT: usize = 2000;
@@ -32,42 +32,10 @@ AI assistant, then produce a structured summary following the exact format speci
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output \
 the structured summary.";
 
-/// pi-durable's words.
-const TASK: &str = "\
-The messages above are a conversation to summarize. Create a structured context checkpoint summary \
-that another LLM will use to continue the work. If the conversation starts with an earlier summary, \
-preserve its information and fold the newer messages into it.
-
-Use this EXACT format:
-
-## Goal
-[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
-
-## Constraints & Preferences
-- [Any constraints, preferences, or requirements mentioned by user]
-- [Or \"(none)\" if none were mentioned]
-
-## Progress
-### Done
-- [x] [Completed tasks/changes]
-
-### In Progress
-- [ ] [Current work]
-
-### Blocked
-- [Issues preventing progress, if any]
-
-## Key Decisions
-- **[Decision]**: [Brief rationale]
-
-## Next Steps
-1. [Ordered list of what should happen next]
-
-## Critical Context
-- [Any data, examples, or references needed to continue]
-- [Or \"(none)\" if not applicable]
-
-Keep each section concise. Preserve exact file paths, function names, and error messages.";
+/// OpenCode's words. The second text differs from its original in one line, which names only the tag
+/// that a summary has here.
+const FIRST: &str = include_str!("compaction/first.txt");
+const UPDATE: &str = include_str!("compaction/update.txt");
 
 /// Puts a summary in the place of the older part of a conversation. It works inside a run, so nothing
 /// joins the conversation meanwhile.
@@ -84,6 +52,9 @@ pub(crate) struct CompactionInput {
 pub(crate) struct At {
     /// Counts from 1.
     attempt: u32,
+    /// The model gets the older part as a text, because its provider finds the conversation too long.
+    #[serde(default)]
+    transcript: bool,
 }
 
 type Ran = Result<(), TaskError>;
@@ -95,11 +66,14 @@ impl Task for Compaction {
     type Checkpoint = At;
     type Output = ();
 
-    fn start(_: &CompactionInput) -> At {
-        At { attempt: 1 }
+    fn start(input: &CompactionInput) -> At {
+        At {
+            attempt: 1,
+            transcript: input.reason == CompactionReason::Overflow,
+        }
     }
 
-    async fn run(&self, run: &Run<Self>, At { attempt }: At) -> Ran {
+    async fn run(&self, run: &Run<Self>, at: At) -> Ran {
         let (session, conversation) = (run.session(), run.conversation());
         if run.record().restarts.is_some() {
             self.0.telemetry.emit(|| Event::Resumed {
@@ -109,7 +83,7 @@ impl Task for Compaction {
         }
         let settings = session.snapshot::<Settings>(conversation).await?;
         let settings = settings.unwrap_or_default();
-        let (service, ModelRef { provider, model }) = match self.0.model(&settings) {
+        let model = match self.0.model(&settings) {
             Ok(found) => found,
             Err(why) => return self.fail(run, Cause::Run(RunEnd::NoModel), why, None).await,
         };
@@ -121,52 +95,62 @@ impl Task for Compaction {
                 .await;
         };
         run.commit(async |tx| {
-            tx.doc(conversation, Live::default).await?.attempt = Some(Attempt::number(attempt));
-            Ok::<_, SessionError>(Step::Go(At { attempt }))
+            let attempt = Attempt::number(at.attempt);
+            tx.doc(conversation, Live::default).await?.attempt = Some(attempt);
+            Ok::<_, SessionError>(Step::Go(at.clone()))
         })
         .await?;
-        let began = session.now();
-        let answer = Answer::new(AssistantMessage::pending(provider, model, began));
-        let instructions = run.input().instructions.as_deref();
-        let request = Request {
-            model: model.clone(),
-            effort: settings.effort.clone(),
-            messages: question(&cut.before, instructions, began),
-            session: settings.cache_key.clone(),
-            cache: false,
-        };
-        let called = service.answer(request, &answer).await;
-        let mut message = answer.message.into_inner();
-        let summary = called.and_then(|()| summary(&message));
-        let remedy = match &summary {
-            Ok(_) => Remedy::None,
-            Err(error) => {
-                message.stop_reason = StopReason::Error;
-                message.error_message = Some(error.message.clone());
-                error.remedy
+        let task = task(&context);
+        let focus = run.input().instructions.as_deref();
+        let focus = focus.map(|focus| format!("Additional focus: {focus}"));
+        let mut request = if at.transcript {
+            Request {
+                model: model.1.model.clone(),
+                effort: settings.effort.clone(),
+                messages: question(&cut.before, task, focus, session.now()),
+                session: settings.cache_key.clone(),
+                cache: false,
             }
+        } else {
+            let question = [Some(task.into()), Some(beside::NO_TOOLS.into()), focus];
+            let question = question.into_iter().flatten().map(Part::text).collect();
+            let messages = context.messages();
+            beside::request(&self.0, session, &settings, model.1, messages, question).await
         };
-        let call = ModelCall {
-            attempt,
-            answer: &message,
-            billing: answer.billing.get(),
-            first_piece: None,
-            now: session.now(),
-        };
-        self.0.report_call(conversation, call);
-        match (summary, generation::wait(attempt, remedy)) {
-            (Ok(summary), _) => {
+        let said = beside::answer(
+            &self.0,
+            session,
+            conversation,
+            model,
+            &mut request,
+            at.attempt,
+        );
+        let Said { answer, spent } = said.await;
+        let error = match answer {
+            Ok(summary) => {
                 let setup = self.0.setup(&settings).await;
-                self.place(run, &summary, &context, &setup, cut.kept, &message)
-                    .await
+                return self
+                    .place(run, &summary, &context, &setup, cut.kept, &spent)
+                    .await;
             }
-            (Err(error), Some(wait)) => {
-                self.retry(run, attempt, wait, error.message, &message)
-                    .await
-            }
-            (Err(error), None) => {
-                let end = generation::end(remedy, session.now());
-                self.fail(run, end, error.message, Some(message)).await
+            Err(error) => error,
+        };
+        if error.remedy == Remedy::Shorten && !at.transcript {
+            run.commit(async |tx| {
+                runs::count(tx, conversation, &spent).await?;
+                Ok::<_, SessionError>(Step::Go(At {
+                    attempt: 1,
+                    transcript: true,
+                }))
+            })
+            .await?;
+            return Ok(());
+        }
+        match generation::wait(at.attempt, error.remedy) {
+            Some(wait) => self.retry(run, at, wait, error.message, &spent).await,
+            None => {
+                let end = generation::end(error.remedy, session.now());
+                self.fail(run, end, error.message, Some(spent)).await
             }
         }
     }
@@ -215,12 +199,12 @@ impl Compaction {
         context: &Context,
         setup: &Setup,
         kept: EntryId,
-        answer: &AssistantMessage,
+        spent: &Spent,
     ) -> Ran {
         let (conversation, reason) = (run.conversation(), run.input().reason);
         let mut ended = Ended::default();
         run.commit(async |tx| {
-            runs::count(tx, conversation, answer).await?;
+            runs::count(tx, conversation, spent).await?;
             let text = format!(
                 "The conversation history before this point was compacted into the following \
                  summary:\n\n<summary>\n{summary}\n</summary>"
@@ -253,28 +237,27 @@ impl Compaction {
     }
 
     /// Sleeps, and then makes the next attempt.
-    async fn retry(
-        &self,
-        run: &Run<Self>,
-        attempt: u32,
-        wait: u64,
-        error: String,
-        answer: &AssistantMessage,
-    ) -> Ran {
+    async fn retry(&self, run: &Run<Self>, at: At, wait: u64, error: String, spent: &Spent) -> Ran {
         let conversation = run.conversation();
         run.commit(async |tx| {
-            runs::count(tx, conversation, answer).await?;
+            runs::count(tx, conversation, spent).await?;
             let from = tx.now();
-            let at = from + wait;
+            let until = from + wait;
+            let retry = Retry {
+                from,
+                at: until,
+                error,
+            };
             tx.doc(conversation, Live::default).await?.attempt = Some(Attempt {
-                retry: Some(Retry { from, at, error }),
-                ..Attempt::number(attempt)
+                retry: Some(retry),
+                ..Attempt::number(at.attempt)
             });
             Ok::<_, SessionError>(Step::Sleep {
                 then: At {
-                    attempt: attempt + 1,
+                    attempt: at.attempt + 1,
+                    ..at
                 },
-                until: Some(at),
+                until: Some(until),
                 signals: Vec::new(),
             })
         })
@@ -283,18 +266,12 @@ impl Compaction {
     }
 
     /// Leaves the conversation as it is.
-    async fn fail(
-        &self,
-        run: &Run<Self>,
-        end: Cause,
-        why: String,
-        answer: Option<AssistantMessage>,
-    ) -> Ran {
+    async fn fail(&self, run: &Run<Self>, end: Cause, why: String, spent: Option<Spent>) -> Ran {
         let (conversation, reason) = (run.conversation(), run.input().reason);
         let mut ended = Ended::default();
         run.commit(async |tx| {
-            if let Some(answer) = &answer {
-                runs::count(tx, conversation, answer).await?;
+            if let Some(spent) = &spent {
+                runs::count(tx, conversation, spent).await?;
             }
             let outcome = |_| Outcome::Failed(end, Some(why.clone()));
             let failed = CompactionEnd::Failed { why: why.clone() };
@@ -360,18 +337,26 @@ async fn finish(
     })
 }
 
-fn question(before: &[Message], instructions: Option<&str>, timestamp: u64) -> Vec<Message> {
+/// What the model is asked to write.
+fn task(context: &Context) -> &'static str {
+    let task = if context.starts_with_summary() {
+        UPDATE
+    } else {
+        FIRST
+    };
+    task.trim_end()
+}
+
+fn question(before: &[Message], task: &str, focus: Option<String>, timestamp: u64) -> Vec<Message> {
     let role = SystemMessage {
         sections: IndexMap::from([("role".into(), Some(ROLE.into()))]),
         timestamp,
         ..SystemMessage::default()
     };
-    let transcript = transcript(before);
-    let mut text = format!("<conversation>\n{transcript}\n</conversation>\n\n{TASK}");
-    if let Some(instructions) = instructions {
-        text += &format!("\n\nAdditional focus: {instructions}");
-    }
-    let content = vec![Part::text(text)];
+    let transcript = format!("<conversation>\n{}\n</conversation>", transcript(before));
+    let text = [Some(transcript), Some(task.into()), focus];
+    let text: Vec<String> = text.into_iter().flatten().collect();
+    let content = vec![Part::text(text.join("\n\n"))];
     vec![
         Message::System(role),
         Message::User(UserMessage { content, timestamp }),
@@ -425,13 +410,4 @@ fn start_of(mut text: String) -> String {
         text += &format!("\n\n[... {more} more characters truncated]");
     }
     text
-}
-
-fn summary(answer: &AssistantMessage) -> Result<String, CallError> {
-    let text = answer.text().trim().to_owned();
-    match answer.stop_reason {
-        StopReason::Stop if !text.is_empty() => Ok(text),
-        StopReason::Length => Err(CallError::lasting("The summary was cut short.")),
-        _ => Err(CallError::lasting("The model wrote no summary.")),
-    }
 }

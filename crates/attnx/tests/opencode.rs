@@ -225,7 +225,7 @@ fn messages_keep_signed_thinking_and_observe_the_output_limit() {
 }
 
 #[test]
-fn go_compacts_on_the_same_session_without_requesting_cache_storage() {
+fn go_reads_the_conversation_from_its_cache_for_a_summary() {
     let folder = folder();
     // Each answer alone is longer than the 20,000 tokens left after a summary.
     let service = Service::new([
@@ -248,9 +248,17 @@ fn go_compacts_on_the_same_session_without_requesting_cache_storage() {
     let conversation = session(&service, path);
     assert_eq!(session(&service, path), conversation);
     assert_eq!(session(&service, path), conversation);
-    let summary = service.requests.iter().last().unwrap();
-    assert!(summary.get("prompt_cache_key").is_none());
-    assert!(summary.get("prompt_cache_options").is_none());
+    let requests: Vec<Value> = service.requests.iter().collect();
+    let [_, second, summary] = &requests[..] else {
+        panic!("{} requests", requests.len());
+    };
+    assert!(second["prompt_cache_key"].is_string());
+    for same in ["prompt_cache_key", "tools"] {
+        assert_eq!(summary[same], second[same], "{same}");
+    }
+    let (sent, asked) = (&second["input"], &summary["input"]);
+    let sent = sent.as_array().unwrap();
+    assert!(asked.as_array().unwrap().starts_with(sent));
 }
 
 fn ending(lines: &[Value]) -> &Value {

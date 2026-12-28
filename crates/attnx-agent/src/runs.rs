@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::compaction::{Compaction, CompactionInput};
 use crate::documents::{
     Ask, Attempt, BackgroundCall, CompactionReason, Inbox, Live, LiveCompaction, LiveRun, Mode,
-    ModelFailure, Note, Queued, RunFailure, RunReport, Totals,
+    ModelFailure, ModelRef, Note, Queued, RunFailure, RunReport, Totals,
 };
 use crate::generation::{Generation, GenerationInput};
 
@@ -358,13 +358,26 @@ pub(crate) async fn append(
     tx.append_entry(conversation, entry).await
 }
 
+/// What asking a model used.
+pub(crate) struct Spent {
+    pub model: ModelRef,
+    pub usage: Usage,
+}
+
 /// Adds what the model answered, and counts what it cost.
 pub(crate) async fn append_answer(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
     message: AssistantMessage,
 ) -> Result<EntryId, SessionError> {
-    count(tx, conversation, &message).await?;
+    let spent = Spent {
+        model: ModelRef {
+            provider: message.provider.clone(),
+            model: message.model.clone(),
+        },
+        usage: message.usage,
+    };
+    count(tx, conversation, &spent).await?;
     let live = tx.doc(conversation, Live::default).await?;
     let note = live.run.as_mut().map(|run| {
         run.context = message.usage;
@@ -381,18 +394,17 @@ pub(crate) async fn append_answer(
     .await
 }
 
-/// Counts what an answer cost.
+/// Counts what was spent, for the conversation and the run that goes on.
 pub(crate) async fn count(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
-    answer: &AssistantMessage,
+    spent: &Spent,
 ) -> Result<(), SessionError> {
-    let model = format!("{}/{}", answer.provider, answer.model);
     let totals = tx.doc(conversation, Totals::default).await?;
-    *totals.models.entry(model).or_default() += answer.usage;
+    *totals.models.entry(spent.model.to_string()).or_default() += spent.usage;
     let live = tx.doc(conversation, Live::default).await?;
     if let Some(run) = &mut live.run {
-        run.usage += answer.usage;
+        run.usage += spent.usage;
     }
     Ok(())
 }

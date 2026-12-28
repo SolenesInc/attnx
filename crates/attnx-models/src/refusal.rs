@@ -132,6 +132,7 @@ impl Report {
             Remedy::NotOffered
         } else if is(&["context_length_exceeded", "request_too_large"])
             || message.contains("prompt is too long")
+            || message.contains("exceed context limit")
         {
             Remedy::Shorten
         } else if is(&["invalid_prompt", "cyber_policy"]) {
