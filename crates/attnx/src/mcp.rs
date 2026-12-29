@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use attnx_agent::{Call, Host, MAX_BYTES, Section, Tool, ToolError, ToolOutput};
+use attnx_agent::{Call, Host, MAX_BYTES, PROGRAM_MAX_BYTES, Section, Tool, ToolError, ToolOutput};
 use attnx_models::{Part, ToolSpec};
 use attnx_tools::show_image;
 use base64::Engine;
@@ -444,21 +444,36 @@ impl Tool for McpTool {
             let asked = CallToolRequestParams::new(self.name.clone());
             let asked = asked.with_arguments(call.arguments()?);
             let result = self.server.call(asked).await;
-            Ok(output(result.map_err(failed)?))
+            Ok(output(result.map_err(failed)?, call.is_nested()))
         }
         .boxed_local()
     }
 }
 
-/// What a model can take of a result.
-fn output(result: CallToolResult) -> ToolOutput {
-    let mut content = Content::default();
-    for block in result.content {
+/// What a model or calling program can take of a result.
+fn output(result: CallToolResult, nested: bool) -> ToolOutput {
+    let is_error = result.is_error.unwrap_or_default();
+    let mut content = Content::new(MAX_BYTES, true);
+    for block in &result.content {
         content.push(block);
     }
-    if let (Some(value), true) = (result.structured_content, content.parts.is_empty()) {
-        content.text(&value.to_string());
+    let structured_serialized = result
+        .structured_content
+        .as_ref()
+        .filter(|_| content.parts.is_empty() || (nested && !is_error))
+        .map(|value| serde_json::to_string(value).expect("structuredContent is JSON"));
+    if content.parts.is_empty()
+        && let Some(text) = &structured_serialized
+    {
+        content.text(text);
     }
+    let program_value = (nested && !is_error).then(|| {
+        program_value_of(
+            &result.content,
+            result.structured_content,
+            structured_serialized,
+        )
+    });
     let missing = (content.missing > 0).then(|| {
         format!(
             "The result was too long. {} bytes are missing at its end.",
@@ -468,13 +483,61 @@ fn output(result: CallToolResult) -> ToolOutput {
     ToolOutput {
         content: content.parts,
         notes: missing.into_iter().collect(),
-        is_error: result.is_error.unwrap_or_default(),
+        program_value,
+        is_error,
         ..ToolOutput::default()
     }
 }
 
-#[derive(Default)]
+/// Builds the structured or text value delivered to a calling program (up to `PROGRAM_MAX_BYTES`).
+fn program_value_of(
+    blocks: &[ContentBlock],
+    structured: Option<Value>,
+    serialized: Option<String>,
+) -> Value {
+    if let (Some(value), Some(serialized)) = (structured, serialized) {
+        if serialized.len() <= PROGRAM_MAX_BYTES {
+            return value;
+        }
+        let end = serialized.floor_char_boundary(PROGRAM_MAX_BYTES);
+        let missing = serialized.len() - end;
+        return Value::String(format!(
+            "{}\n\n[... {missing} bytes truncated]",
+            &serialized[..end]
+        ));
+    }
+    let mut wide = Content::new(PROGRAM_MAX_BYTES, false);
+    for block in blocks {
+        wide.push(block);
+    }
+    let joined = wide
+        .parts
+        .into_iter()
+        .filter_map(|part| match part {
+            Part::Text { text } => Some(text),
+            Part::Image { .. } => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if wide.missing > 0 {
+        return Value::String(format!(
+            "{joined}\n\n[... {} bytes truncated]",
+            wide.missing
+        ));
+    }
+    let trimmed = joined.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+    {
+        return parsed;
+    }
+    Value::String(joined)
+}
+
 struct Content {
+    limit: usize,
+    /// True for direct/UI parts (decode images, separate parts); false for joined program text.
+    keep_images: bool,
     parts: Vec<Part>,
     /// How much text there is.
     held: usize,
@@ -483,11 +546,24 @@ struct Content {
 }
 
 impl Content {
-    fn push(&mut self, block: ContentBlock) {
+    fn new(limit: usize, keep_images: bool) -> Self {
+        Content {
+            limit,
+            keep_images,
+            parts: Vec::new(),
+            held: 0,
+            missing: 0,
+        }
+    }
+
+    fn push(&mut self, block: &ContentBlock) {
         use ResourceContents::{BlobResourceContents, TextResourceContents};
         match block {
             ContentBlock::Text(text) => self.text(&text.text),
-            ContentBlock::Image(image) => self.bytes("image", &image.mime_type, &image.data),
+            ContentBlock::Image(image) if self.keep_images => {
+                self.bytes("image", &image.mime_type, &image.data);
+            }
+            ContentBlock::Image(_) => {}
             ContentBlock::Audio(audio) => self.bytes("audio", &audio.mime_type, &audio.data),
             ContentBlock::ResourceLink(link) => self.text(&format!("{}: {}", link.name, link.uri)),
             ContentBlock::Resource(EmbeddedResource {
@@ -503,21 +579,41 @@ impl Content {
                         ..
                     },
                 ..
-            }) => self.bytes(&uri, &mime_type.unwrap_or_default(), &blob),
+            }) => self.bytes(uri, mime_type.as_deref().unwrap_or_default(), blob),
             other => self.text(&json!(other).to_string()),
         }
     }
 
     fn text(&mut self, text: &str) {
-        let end = text.floor_char_boundary(MAX_BYTES - self.held);
-        self.held += end;
-        self.missing += text.len() - end;
+        if self.missing > 0 {
+            self.missing += text.len();
+            return;
+        }
+        let sep = usize::from(!self.keep_images && !self.parts.is_empty());
+        let room = self.limit.saturating_sub(self.held);
+        if room <= sep && !text.is_empty() {
+            self.missing += text.len();
+            return;
+        }
+        let end = text.floor_char_boundary(room.saturating_sub(sep));
+        if end == 0 && !text.is_empty() {
+            self.missing += text.len();
+            return;
+        }
         if end > 0 {
+            self.held += sep + end;
             self.parts.push(Part::text(&text[..end]));
         }
+        self.missing += text.len() - end;
     }
 
     fn bytes(&mut self, name: &str, mime_type: &str, base64: &str) {
+        if !self.keep_images {
+            self.text(&format!(
+                "{name} ({mime_type}) is nothing that you can see."
+            ));
+            return;
+        }
         let image = BASE64_STANDARD.decode(base64).ok();
         match image.and_then(|bytes| show_image(name, &bytes)) {
             Some(Ok(image)) => self.parts.extend(image.content),
@@ -526,5 +622,33 @@ impl Content {
                 "{name} ({mime_type}) is nothing that you can see."
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_block(text: impl Into<String>) -> ContentBlock {
+        serde_json::from_value(json!({"type": "text", "text": text.into()})).unwrap()
+    }
+
+    #[test]
+    fn program_text_preserves_order_across_multibyte_boundaries_and_budgets_separators() {
+        let blocks = vec![
+            text_block("a".repeat(PROGRAM_MAX_BYTES - 1)),
+            text_block("ééé"),
+            text_block("z"),
+        ];
+        let value = program_value_of(&blocks, None, None);
+        let text = value.as_str().unwrap();
+        assert!(!text.contains("\nz\n"), "out-of-order block leaked: {text}");
+        assert!(text.ends_with("[... 7 bytes truncated]"), "{text}");
+
+        let many: Vec<_> = (0..PROGRAM_MAX_BYTES).map(|_| text_block("a")).collect();
+        let value = program_value_of(&many, None, None);
+        let text = value.as_str().unwrap();
+        assert!(text.len() <= PROGRAM_MAX_BYTES + 64, "{}", text.len());
+        assert!(text.contains("bytes truncated"));
     }
 }

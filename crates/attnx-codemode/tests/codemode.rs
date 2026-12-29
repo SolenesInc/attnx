@@ -53,7 +53,7 @@ fn a_program_calls_tools_and_the_model_gets_what_it_returns() {
         console.log("said", said.length);
         return { said };
     "#;
-    let returned = "tool#p said 2\n{\n  \"said\": [\n    \"one\",\n    \"two\"\n  ]\n}";
+    let returned = "tool#p said 2\n{\"said\":[\"one\",\"two\"]}";
     assert_eq!(result_of(code), returned);
     assert_eq!(result_of("return 'as it is'"), "tool#p as it is");
     assert_eq!(result_of("await 0"), "tool#p The call put nothing out.");
@@ -149,7 +149,7 @@ fn whatever_a_program_throws_the_model_gets_a_text_of_a_sane_size() {
     for (code, why) in [
         ("throw 1n", "Uncaught 1"),
         ("throw undefined", "Uncaught undefined"),
-        ("throw { code: 7 }", "Uncaught {\n  \"code\": 7\n}"),
+        ("throw { code: 7 }", "Uncaught {\"code\":7}"),
         (
             "throw { toJSON() { throw 1 } }",
             "Uncaught, and what was thrown has no text",
@@ -881,4 +881,127 @@ fn programs_can_shadow_store_and_load_and_handle_many_writes_and_bounded_compact
         "{:?}",
         lab.transcript()
     );
+}
+
+struct Named {
+    name: &'static str,
+    program_value: Option<serde_json::Value>,
+    is_error: bool,
+}
+
+impl Tool for Named {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: self.name.into(),
+            description: "Named test tool.".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    fn run<'a>(&'a self, _: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
+        let name = self.name;
+        let program_value = self.program_value.clone();
+        let is_error = self.is_error;
+        async move {
+            if let Some(value) = program_value {
+                Ok(ToolOutput {
+                    content: vec![Part::text("plain")],
+                    notes: vec!["ignored-by-structured-program".into()],
+                    program_value: Some(value),
+                    is_error,
+                    ..ToolOutput::default()
+                })
+            } else {
+                Ok(ToolOutput::text(name))
+            }
+        }
+        .boxed_local()
+    }
+}
+
+#[test]
+fn tools_lookup_tolerates_unambiguous_casing_and_punctuation_and_delivers_program_values() {
+    let host = |host: Host| {
+        with_code_mode(host)
+            .tool(Named {
+                name: "foo_bar",
+                program_value: None,
+                is_error: false,
+            })
+            .tool(Named {
+                name: "foo-bar",
+                program_value: None,
+                is_error: false,
+            })
+            .tool(Named {
+                name: "to_string",
+                program_value: None,
+                is_error: false,
+            })
+            .tool(Named {
+                name: "to_json",
+                program_value: None,
+                is_error: false,
+            })
+            .tool(Named {
+                name: "mcp__context7__resolve-library-id",
+                program_value: None,
+                is_error: false,
+            })
+            .tool(Named {
+                name: "exit_demo",
+                program_value: Some(json!({"name": "exit_demo", "code": 7})),
+                is_error: true,
+            })
+            .tool(Named {
+                name: "null_demo",
+                program_value: Some(serde_json::Value::Null),
+                is_error: true,
+            })
+    };
+    let code = r#"
+        const upper = await tools.Echo({ text: "hi" });
+        const loud = await tools.ECHO({ text: "yo" });
+        const exactA = await tools.foo_bar({});
+        const exactB = await tools["foo-bar"]({});
+        const ambiguous = tools.fooBar === undefined;
+        const noThen = tools.then === undefined;
+        const protoSafe = tools.toString === Object.prototype.toString && tools.toJSON === undefined;
+        const mcpSnake = await tools.mcp__context7__resolve_library_id({});
+        const mcpCamel = await tools.mcp__context7__resolveLibraryId({});
+        const demo = await tools.ExitDemo({});
+        const dashed = await tools["exit-demo"]({});
+        const nul = await tools.null_demo({});
+        return {
+            upper,
+            loud,
+            exactA,
+            exactB,
+            ambiguous,
+            noThen,
+            protoSafe,
+            mcpSnake,
+            mcpCamel,
+            demo,
+            dashedCode: dashed.code,
+            nul,
+            keysHaveAlias: Object.keys(tools).includes("Echo"),
+        };
+    "#;
+    let program = Turn::call("p", "codemode", json!({"code": code}));
+    let lab = Lab::with(host, [program, Turn::say("Done.")]);
+    let id = lab.say("go");
+    assert_eq!(
+        result(&lab, id),
+        r#"tool#p {"upper":"hi","loud":"yo","exactA":"foo_bar","exactB":"foo-bar","ambiguous":true,"noThen":true,"protoSafe":true,"mcpSnake":"mcp__context7__resolve-library-id","mcpCamel":"mcp__context7__resolve-library-id","demo":{"name":"exit_demo","code":7},"dashedCode":7,"nul":null,"keysHaveAlias":false}"#
+    );
+    let demo_event = lab.events().into_iter().find_map(|event| match event {
+        attnx_telemetry::Event::ToolCalled {
+            tool: Some(name),
+            output_bytes,
+            ..
+        } if name == "exit_demo" => Some(output_bytes),
+        _ => None,
+    });
+    assert_eq!(demo_event, Some(r#"{"name":"exit_demo","code":7}"#.len()));
 }

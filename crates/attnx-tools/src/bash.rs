@@ -3,7 +3,7 @@ use std::future::pending;
 use std::pin::pin;
 use std::rc::Rc;
 
-use attnx_agent::{Call, MAX_BYTES, MAX_LINES, Tool, ToolError, ToolOutput};
+use attnx_agent::{Call, MAX_BYTES, MAX_LINES, PROGRAM_MAX_BYTES, Tool, ToolError, ToolOutput};
 use attnx_models::{Part, ToolCall, ToolSpec};
 use futures::FutureExt;
 use futures::future::{Either, LocalBoxFuture, select};
@@ -94,15 +94,41 @@ impl Tool for Bash {
             if background && self.has_background {
                 return self.begin(call).await;
             }
+            let nested = call.is_nested();
             let mut text = Utf8::default();
-            let mut hear = |bytes: &[u8]| call.put_out(&text.push(bytes));
+            let mut program = nested.then(HeadTail::default);
+            let mut hear = |bytes: &[u8]| {
+                let piece = text.push(bytes);
+                call.put_out(&piece);
+                if let Some(buffer) = &mut program {
+                    buffer.push(&piece);
+                }
+            };
             let ran = self.run_to_end(call, &command, timeout, None, &mut hear);
             let (mut process, end) = ran.await?;
             let output = call.output();
+            let missing = output.missing();
             let mut notes = Vec::new();
-            if let Some(missing) = output.missing() {
-                let all = process.keep_output();
-                let all = all.map(|path| format!(" All of it is in {path}."));
+            let (program_value, kept_output) = match (program, end.exit()) {
+                (Some(buffer), Some(exit)) => {
+                    let (program_output, truncated) = buffer.finish();
+                    let kept_output = truncated.then(|| process.keep_output()).flatten();
+                    let mut fields = serde_json::Map::new();
+                    fields.insert("output".into(), Value::String(program_output));
+                    fields.insert("exitCode".into(), json!(exit.code));
+                    fields.insert("truncated".into(), json!(truncated));
+                    if let Some(path) = &kept_output {
+                        fields.insert("fullOutputPath".into(), json!(path));
+                    }
+                    if exit.cuts_output {
+                        fields.insert("note".into(), json!(STILL_RUNS));
+                    }
+                    (Some(Value::Object(fields)), kept_output)
+                }
+                _ => (None, missing.as_ref().and_then(|_| process.keep_output())),
+            };
+            if let Some(missing) = missing {
+                let all = kept_output.map(|path| format!(" All of it is in {path}."));
                 notes.push(missing + &all.unwrap_or_default());
             }
             if end.cuts_output() {
@@ -115,6 +141,7 @@ impl Tool for Bash {
             Ok(ToolOutput {
                 content: text.map(Part::text).into_iter().collect(),
                 notes,
+                program_value,
                 ..end.output()
             })
         }
@@ -278,6 +305,78 @@ impl Tool for Stop {
     }
 }
 
+/// Keeps the start and end of a command's output for a calling program, up to `PROGRAM_MAX_BYTES`.
+#[derive(Default)]
+struct HeadTail {
+    head: String,
+    head_full: bool,
+    tail: String,
+    omitted: usize,
+}
+
+const PROGRAM_HEAD: usize = PROGRAM_MAX_BYTES / 2;
+const PROGRAM_TAIL: usize = PROGRAM_MAX_BYTES / 2;
+/// How far from a cut boundary we look for a newline so the omission marker sits between lines.
+const LINE_SNAP: usize = 4096;
+
+impl HeadTail {
+    fn push(&mut self, piece: &str) {
+        let rest = if !self.head_full {
+            if self.head.len() + piece.len() <= PROGRAM_HEAD {
+                self.head.push_str(piece);
+                return;
+            }
+            let take = piece.floor_char_boundary(PROGRAM_HEAD - self.head.len());
+            self.head.push_str(&piece[..take]);
+            self.head_full = true;
+            &piece[take..]
+        } else {
+            piece
+        };
+        self.tail.push_str(rest);
+        if self.tail.len() > 2 * PROGRAM_TAIL {
+            let cut = self.tail.ceil_char_boundary(self.tail.len() - PROGRAM_TAIL);
+            self.omitted += cut;
+            self.tail.drain(..cut);
+        }
+    }
+
+    fn finish(mut self) -> (String, bool) {
+        if self.omitted == 0 && self.head.len() + self.tail.len() <= PROGRAM_MAX_BYTES {
+            self.head.push_str(&self.tail);
+            return (self.head, false);
+        }
+        if self.tail.len() > PROGRAM_TAIL {
+            let cut = self.tail.ceil_char_boundary(self.tail.len() - PROGRAM_TAIL);
+            self.omitted += cut;
+            self.tail.drain(..cut);
+        }
+        let head_floor = self
+            .head
+            .ceil_char_boundary(self.head.len().saturating_sub(LINE_SNAP));
+        if let Some(rel) = self.head[head_floor..].rfind('\n') {
+            let end = head_floor + rel + 1;
+            self.omitted += self.head.len() - end;
+            self.head.truncate(end);
+        }
+        let tail_ceil = self
+            .tail
+            .floor_char_boundary(LINE_SNAP.min(self.tail.len()));
+        if let Some(rel) = self.tail[..tail_ceil].find('\n') {
+            let start = rel + 1;
+            self.omitted += start;
+            self.tail.drain(..start);
+        }
+        let text = format!(
+            "{}\n[... {} bytes omitted ...]\n{}",
+            self.head.strip_suffix('\n').unwrap_or(&self.head),
+            self.omitted,
+            self.tail
+        );
+        (text, true)
+    }
+}
+
 /// Puts characters together that were cut apart.
 #[derive(Default)]
 struct Utf8 {
@@ -322,5 +421,39 @@ mod tests {
                 assert_eq!(pieces.collect::<String>(), text);
             }
         }
+    }
+
+    #[test]
+    fn head_tail_keeps_order_and_utf8_boundaries_across_the_limit() {
+        // Exactly at 1 MiB is not truncated, even when a 4-byte emoji straddles the 512 KiB split.
+        let mut exact = HeadTail::default();
+        let prefix = "a".repeat(PROGRAM_HEAD - 2);
+        exact.push(&prefix);
+        exact.push("🦀");
+        exact.push(&"b".repeat(PROGRAM_TAIL - 2));
+        let (out, truncated) = exact.finish();
+        assert!(!truncated);
+        assert_eq!(out.len(), PROGRAM_MAX_BYTES);
+        assert!(out.starts_with(&prefix));
+        assert!(out[PROGRAM_HEAD - 2..].starts_with("🦀"));
+
+        // Over 1 MiB keeps head + omission marker + tail, with multibyte UTF-8 intact.
+        let mut over = HeadTail::default();
+        over.push(&format!("start\n{}", "é".repeat(PROGRAM_HEAD)));
+        over.push(&format!("{}end\n", "🦀".repeat(PROGRAM_TAIL / 2)));
+        let (out, truncated) = over.finish();
+        assert!(truncated);
+        assert!(out.starts_with("start\n"));
+        assert!(out.contains("[... ") && out.contains(" bytes omitted ...]"));
+        assert!(out.ends_with("end\n"));
+
+        // Blank lines around the cut boundary are preserved instead of silently stripped.
+        let mut blanks = HeadTail::default();
+        blanks.push(&"a".repeat(PROGRAM_HEAD));
+        blanks.push(&"\n".repeat(PROGRAM_TAIL + 1));
+        let (out, truncated) = blanks.finish();
+        assert!(truncated);
+        assert!(out.contains("[... 2 bytes omitted ...]"));
+        assert_eq!(out.matches('\n').count(), PROGRAM_TAIL + 1);
     }
 }

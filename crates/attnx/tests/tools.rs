@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use attnx::{Bash, LocalFiles, SystemClock};
 use attnx_agent::{Agent, Compact, Conversation, Host, Input, Live};
+use attnx_codemode::CodeMode;
 use attnx_models::{Message, Part, Scripted, ToolResultMessage, Turn};
 use attnx_tools::{bash, bash_with_background, file_tools};
 use base64::Engine;
@@ -48,7 +49,9 @@ impl Desk {
         let shell = Rc::new(Bash::default().hide("PATH_TO_NOWHERE"));
         let commands = bash_with_background(shell);
         let tools = commands.into_iter().chain(file_tools(Rc::new(LocalFiles)));
-        let host = tools.fold(Host::default().provider(model), Host::tool);
+        let host = tools
+            .fold(Host::default().provider(model), Host::tool)
+            .tool(CodeMode);
         let storage = attnx_sqlite::open(self.session.path().join("session.db")).unwrap();
         let agent = Agent::open(storage, SystemClock, host).await.unwrap();
         let folder = self.path().to_str().unwrap().to_string();
@@ -740,4 +743,100 @@ async fn a_model_still_knows_a_command_in_the_background_after_a_summary() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn codemode_bash_returns_exit_code_and_up_to_one_mib_head_tail() {
+    let desk = Desk::new();
+    let code = r#"
+        const fail = await tools.bash({ command: "echo hi; exit 3" });
+        const mid = await tools.bash({ command: "seq 20000" });
+        const huge = await tools.bash({ command: "seq 250000" });
+        const timedOut = await tools.bash({ command: "sleep 10", timeout: 0.2 })
+            .then(() => "unexpected", (error) => error.message);
+        const aliased = await tools.Bash({ command: "echo alias" });
+        return {
+            fail,
+            midOk: !mid.truncated && !("fullOutputPath" in mid) && mid.exitCode === 0
+                && mid.output.startsWith("1\n") && mid.output.endsWith("\n20000\n"),
+            hugeTruncated: huge.truncated,
+            hugeExit: huge.exitCode,
+            hugePath: huge.fullOutputPath,
+            hugeHasHeadTail: huge.output.startsWith("1\n")
+                && huge.output.includes("bytes omitted")
+                && huge.output.endsWith("\n250000\n"),
+            timedOut: timedOut.includes("took longer than 0.2 seconds"),
+            aliased: aliased.output,
+        };
+    "#;
+    let result = desk.one("codemode", json!({"code": code})).await;
+    assert!(!result.is_error, "{result:?}");
+    let parts = texts(&result);
+    assert_eq!(parts.len(), 1, "unexpected extra notes: {parts:?}");
+    let parsed: Value = serde_json::from_str(parts[0]).unwrap();
+    assert_eq!(
+        parsed["fail"],
+        json!({"output": "hi\n", "exitCode": 3, "truncated": false})
+    );
+    assert_eq!(parsed["midOk"], true);
+    assert_eq!(parsed["hugeTruncated"], true);
+    assert_eq!(parsed["hugeExit"], 0);
+    assert_eq!(parsed["hugeHasHeadTail"], true);
+    assert_eq!(parsed["timedOut"], true);
+    assert_eq!(parsed["aliased"], "alias\n");
+    let full_path = PathBuf::from(parsed["hugePath"].as_str().unwrap());
+    let full_content = fs::read_to_string(&full_path).unwrap();
+    assert!(full_content.starts_with("1\n2\n") && full_content.ends_with("\n250000\n"));
+    fs::remove_file(full_path).unwrap();
+}
+
+#[tokio::test]
+async fn codemode_read_handles_up_to_one_mib_and_truthful_truncation() {
+    let desk = Desk::new();
+    desk.put("empty.txt", "");
+    let medium: String = (1..=4000).map(|n| format!("line-{n:04}\n")).collect();
+    desk.put("medium.txt", &medium);
+    let huge: String = (1..=30_000)
+        .map(|n| format!("row-{n:05}-{}\n", "x".repeat(32)))
+        .collect();
+    assert!(huge.len() > 1024 * 1024);
+    desk.put("huge.txt", &huge);
+    // UTF-8 BOM file where an explicit limit still hits the 1 MiB cap, and blank lines sit before cut.
+    let bom_huge = format!("\u{feff}hello\n\n\n{}\nend\n", "x".repeat(1024 * 1024));
+    desk.put("bom_huge.txt", &bom_huge);
+
+    let code = r#"
+        const empty = await tools.read({ path: "empty.txt" });
+        const med = await tools.read({ path: "medium.txt" });
+        const slice = await tools.read({ path: "medium.txt", offset: 10, limit: 5 });
+        const part1 = await tools.read({ path: "huge.txt" });
+        const match = part1.match(/Go on with offset (\d+)\./);
+        const offset = match ? Number(match[1]) : 0;
+        const part2 = offset ? await tools.read({ path: "huge.txt", offset }) : "";
+        const bomPart = await tools.read({ path: "bom_huge.txt", offset: 1, limit: 5 });
+        return {
+            empty,
+            medLines: med.trimEnd().split("\n").length,
+            medEnds: med.endsWith("line-4000\n"),
+            slice,
+            hasOffset: offset > 2000,
+            part2Ends: part2.endsWith(`row-30000-${"x".repeat(32)}\n`),
+            bomPreservesBlankAndHint: bomPart === "hello\n\n[These are lines 1 to 2 of 5. Go on with offset 3.]",
+        };
+    "#;
+    let result = desk.one("codemode", json!({"code": code})).await;
+    assert!(!result.is_error, "{result:?}");
+    let parts = texts(&result);
+    assert_eq!(parts.len(), 1, "unexpected extra notes: {parts:?}");
+    let parsed: Value = serde_json::from_str(parts[0]).unwrap();
+    assert_eq!(parsed["empty"], "");
+    assert_eq!(parsed["medLines"], 4000);
+    assert_eq!(parsed["medEnds"], true);
+    assert_eq!(
+        parsed["slice"],
+        "line-0010\nline-0011\nline-0012\nline-0013\nline-0014\n"
+    );
+    assert_eq!(parsed["hasOffset"], true);
+    assert_eq!(parsed["part2Ends"], true);
+    assert_eq!(parsed["bomPreservesBlankAndHint"], true);
 }

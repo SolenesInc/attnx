@@ -72,6 +72,10 @@ struct Journal {
     /// The conversation's kept values when this call began, read again on every replay.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     start_values: BTreeMap<String, Value>,
+    /// Whether this call expects structured tool values. Journals from releases before structured
+    /// values omit this field and keep legacy string replay.
+    #[serde(default)]
+    structured: bool,
 }
 
 impl Journal {
@@ -105,11 +109,19 @@ impl<'a> Calls<'a> {
             Some(journal) => journal,
             None => {
                 let store = session.snapshot::<Store>(call.run.conversation()).await?;
+                let structured = matches!(
+                    call.run.input(),
+                    ToolInput::Answered {
+                        structured: true,
+                        ..
+                    }
+                );
                 Journal {
                     began_at: session.now(),
                     calls: Vec::new(),
                     heard: Vec::new(),
                     start_values: store.map(|store| store.values).unwrap_or_default(),
+                    structured,
                 }
             }
         };
@@ -132,6 +144,11 @@ impl<'a> Calls<'a> {
     /// The conversation's kept values when this call began. A crash or sleep does not change them.
     pub fn start_values(&self) -> &BTreeMap<String, Value> {
         &self.journal.start_values
+    }
+
+    /// Whether nested calls deliver structured `ToolOutput::program_value` results to this tool.
+    pub fn structured(&self) -> bool {
+        self.journal.structured
     }
 
     /// Makes a call, which begins with the next `hear`, or later when many others run.

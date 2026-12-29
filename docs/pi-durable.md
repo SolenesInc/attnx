@@ -28,7 +28,7 @@ Nothing in attnx needs these yet:
 | The hook of a compaction, and settings for when it starts and how much it keeps | A host wants to write the summary itself, or a model needs other numbers |
 | Writes, which are entries that wait for the end of a run, and entries that only people see | A host has something to add that is not a message |
 | Rounds that run one call after the other | A host has a tool that needs it |
-| In code mode: a tool search, namespaces, results with a structure, images and long output in files, and model calls from a program | A model needs one of them for a task that it does today |
+| In code mode: a tool search, namespaces, images and long program output in files, and model calls from a program | A model needs one of them for a task that it does today |
 | `maxTurns` | A host wants to limit a run by its number of model calls |
 | A cost worked out from the tokens | A host needs an estimate. `modelCalled` gives the payer and the amounts the provider reports, because the same model can cost money or draw on a plan. The totals hold tokens |
 
@@ -129,8 +129,9 @@ Code mode (`§7.6`):
 | A program whose calls all wait for a person | Is stopped at once, and starts again when one has ended | The same after a second, so a program that decides for the person costs no start |
 | Limits | Those of the sandbox, and a time after which the program itself wants to be stopped | On steps, time and memory between two calls, on 10,000 calls in all, on 16 at once, and on 16 MB of arguments of calls that have no result yet |
 | Arguments that a tool cannot take | Its specification has no rule | Text that was cut in the middle of a character is repaired. For anything else the call throws |
-| A command that ends with an exit code other than 0 | Returns its output and the exit code | Throws an error with both as its message |
-| What the program gets when an output was cut | The part, and the model hears that it was cut | The same. The model also hears of the other remarks that tools make on their output |
+| A command that ends with an exit code other than 0 | Returns its output and the exit code | Returns `{output, exitCode, truncated, fullOutputPath?, note?}` with up to 1 MiB (512 KiB head and 512 KiB tail around an omission marker) and does not throw; `background: true` returns a status string; timeouts, start failures, aborts, and interrupts still throw. Pre-existing `codemode` tasks and journals from releases before structured values keep legacy string replay |
+| What the program gets when an output was cut | Truncation notes forwarded for schema-less tools; `read` keeps continuation hints in diagnostics | Nested `bash`, MCP, and `read` calls keep up to 1 MiB for the program (50 KB for UI previews): `bash` returns `truncated` and `fullOutputPath`, MCP returns parsed JSON (`structuredContent` or JSON object/array text) or uncut text up to 1 MiB (with a truncation marker if over 1 MiB), and `read` appends a continuation hint with `offset` when cut by the 1 MiB cap. Other tools forward their notes to the model as before |
+| Tool lookup and return formatting | `Proxy` over exact and unambiguous normalized names (throws close-match `TypeError` on unknown tools); compact JSON | Non-enumerable unambiguous casing/separator aliases (including `__`-preserving MCP variants, excluding `Object.prototype`, `then`, `toJSON`, `__proto__`) on `tools` because PsychoScript has no `Proxy` (unknown tools evaluate to `undefined`); compact `JSON.stringify` for non-string return values |
 | The tools in the prompt | Declared in TypeScript | Listed once, as the tools that the model can also call itself |
 | Values kept across programs (`store` / `load`) | 256 KiB per value and 1 MiB total counted in UTF-16 characters; accepts empty keys and `JSON.stringify` coercions; checks the total limit only inside each program | The same limits counted in serialized UTF-8 bytes; rejects empty keys, non-finite numbers, non-plain objects, and `undefined` array elements; re-checks the 1 MiB total at settle time across parallel programs |
 

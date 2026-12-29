@@ -429,6 +429,7 @@ impl Generation {
                 let input = ToolInput::Answered {
                     answer,
                     call: call.clone(),
+                    structured: true,
                 };
                 let owner = TaskOwner::Task(run.id());
                 let task = tx.create_task::<ToolTask>(owner, input).await?;

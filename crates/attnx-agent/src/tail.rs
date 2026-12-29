@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 /// The most that a tool result holds of a text. pi's tools keep as much.
 pub const MAX_BYTES: usize = 50 * 1024;
 pub const MAX_LINES: usize = 2000;
+/// The most text a nested call returns to a calling program (such as code mode).
+pub const PROGRAM_MAX_BYTES: usize = 1024 * 1024;
 
 /// The end of a text that can grow without a limit.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,8 +5,8 @@ mod machine;
 use std::collections::BTreeMap;
 
 use attnx_agent::{
-    Call, Calls, MAX_BYTES, MAX_LINES, MAX_STORE_BYTES, MAX_STORE_VALUE_BYTES, NestedCall, Tool,
-    ToolError, ToolOutput,
+    Call, Calls, MAX_BYTES, MAX_LINES, MAX_STORE_BYTES, MAX_STORE_VALUE_BYTES, NestedCall,
+    PROGRAM_MAX_BYTES, Tool, ToolError, ToolOutput,
 };
 use attnx_models::{Part, ToolCall, ToolSpec};
 use attnx_telemetry::ToolCallEnd;
@@ -41,15 +41,24 @@ impl Tool for CodeMode {
                  or when you need only a part of what the calls return. The code is the body of an \
                  async function, in JavaScript or in TypeScript with types that can be erased. \
                  Call a tool as `await tools.read({{path: \"a.txt\"}})`, with the arguments that it \
-                 has as your tool. That returns the output as a string, without images, and throws \
-                 an Error when the call fails, also when a command ends with an exit code other \
-                 than 0. Make calls at the same time with `Promise.all` or `Promise.allSettled`. \
-                 Keep JSON values across programs in this conversation with `store(key, value)` \
-                 (pass `undefined` to delete; up to {} KiB per value, {} KiB total; saved only \
-                 when the program succeeds) and read them with `load(key)` (returns `undefined` \
-                 if absent; kept values survive compaction). You get what the program returns, \
-                 and what it writes with console.log: at most the last {MAX_LINES} lines or {} KB. \
-                 The program has no modules, network, files or timers of its own.",
+                 has as your tool (tool lookup tolerates unambiguous case and separator \
+                 differences). Return shapes: `tools.bash` returns \
+                 `{{output, exitCode, truncated, fullOutputPath?, note?}}` (up to {} KiB head+tail; \
+                 non-zero exit codes return in `exitCode` instead of throwing; `background: true` \
+                 returns a status string; timeouts and start failures throw); MCP tools return \
+                 parsed JSON when the server returns JSON or structuredContent, otherwise text (up \
+                 to {} KiB), and throw on MCP errors; `tools.read` returns text (up to {} KiB); \
+                 other tools return text without images and throw on error. Make calls at the same \
+                 `Promise.allSettled`. Keep JSON values across programs in this conversation with \
+                 `store(key, value)` (pass `undefined` to delete; up to {} KiB per value, {} KiB \
+                 total; saved only when the program succeeds) and read them with `load(key)` \
+                 (returns `undefined` if absent; kept values survive compaction). You get what the \
+                 program returns (compact JSON for non-strings), and what it writes with \
+                 console.log: at most the last {MAX_LINES} lines or {} KB. The program has no \
+                 modules, network, files or timers of its own.",
+                PROGRAM_MAX_BYTES / 1024,
+                PROGRAM_MAX_BYTES / 1024,
+                PROGRAM_MAX_BYTES / 1024,
                 MAX_STORE_VALUE_BYTES / 1024,
                 MAX_STORE_BYTES / 1024,
                 MAX_BYTES / 1024
@@ -120,14 +129,17 @@ async fn follow(
             return Err("It waited for something that no call brings.".into());
         };
         let output = heard.found.output;
-        let result = match output.is_error {
-            true => Err(text(output.into_parts())),
-            false => {
-                let what = line(&heard.call);
-                let said = output.notes.iter();
-                notes.extend(said.map(|note| format!("{what}: {}", start_of(note, NOTE))));
-                Ok(text(output.content))
-            }
+        let result = if calls.structured()
+            && let Some(value) = output.program_value
+        {
+            Ok(value)
+        } else if output.is_error {
+            Err(text(output.into_parts()))
+        } else {
+            let what = line(&heard.call);
+            let said = output.notes.iter();
+            notes.extend(said.map(|note| format!("{what}: {}", start_of(note, NOTE))));
+            Ok(Value::String(text(output.content)))
         };
         stretch = machine.hear(heard.number, heard.at, result);
     }

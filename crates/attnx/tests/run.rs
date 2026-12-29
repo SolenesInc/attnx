@@ -493,7 +493,7 @@ fn a_program_goes_on_after_a_kill_and_repeats_no_call() {
         const two = await run("echo two >>log; exec 3>pulse; echo ready >&3; sleep 1000")
             .catch((error) => error.message);
         await run("echo three >>log");
-        return [Number(one) === chance, two];
+        return [one.exitCode === 0 && Number(one.output) === chance, two];
     "#;
     let service = Service::new([whole([called("a", "codemode", json!({"code": code}))])]);
     let mut attnx = place.attnx(&service, Some("go")).spawn().unwrap();

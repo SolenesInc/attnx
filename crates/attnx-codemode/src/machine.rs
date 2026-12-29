@@ -229,16 +229,26 @@ impl Machine {
     }
 
     /// Gives the program the result of its call, and runs it until it waits again or ends.
-    pub fn hear(&mut self, call: usize, at: u64, result: Result<String, String>) -> Stretch {
+    pub fn hear(&mut self, call: usize, at: u64, result: Result<Value, String>) -> Stretch {
         self.time.store(at, Ordering::Relaxed);
         self.open.borrow_mut().end(call);
         self.run(self.hear, |cx| {
-            let (is_error, text) = match result {
-                Ok(text) => (false, text),
-                Err(text) => (true, text),
+            let (is_error, is_json, text) = match result {
+                Ok(Value::String(text)) => (false, false, text),
+                Ok(value) => (
+                    false,
+                    true,
+                    serde_json::to_string(&value).expect("tool value is valid JSON"),
+                ),
+                Err(text) => (true, false, text),
             };
             let call = Val::num(call as f64);
-            vec![call, Val::bool(is_error), cx.string(&text)]
+            vec![
+                call,
+                Val::bool(is_error),
+                Val::bool(is_json),
+                cx.string(&text),
+            ]
         })
     }
 

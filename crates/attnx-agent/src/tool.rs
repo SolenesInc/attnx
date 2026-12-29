@@ -11,7 +11,7 @@ use attnx_telemetry::{Event, Resumed, ToolCallEnd};
 use futures::FutureExt;
 use futures::future::{Either, LocalBoxFuture, ready, select};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::calls::{Calls, stop_calls_of};
@@ -100,6 +100,15 @@ pub struct ToolOutput {
     /// For people and programs. The model does not see it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    /// Structured result returned to a calling program instead of plain text. When present, a
+    /// structured program resolves with this value even if `is_error` is true (such as a command
+    /// that ended with a non-zero exit code).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_value"
+    )]
+    pub program_value: Option<Value>,
     #[serde(default)]
     pub is_error: bool,
     /// The call has more to do in the background, where `Tool::go_on` gets this.
@@ -195,6 +204,11 @@ impl<'a> Call<'a> {
         self.run.id().0
     }
 
+    /// Whether another call (such as code mode) made this one, rather than the model directly.
+    pub fn is_nested(&self) -> bool {
+        matches!(self.run.input(), ToolInput::Nested { .. })
+    }
+
     pub fn arguments<T: DeserializeOwned>(&self) -> Result<T, ToolError> {
         let arguments = Value::Object(self.asked.arguments.clone());
         serde_json::from_value(arguments).map_err(|error| ToolError::Arguments(error.to_string()))
@@ -234,7 +248,14 @@ pub(crate) struct ToolTask(pub Rc<Host>);
 #[serde(untagged)]
 pub(crate) enum ToolInput {
     /// The model made the call, in the answer that this entry holds.
-    Answered { answer: EntryId, call: String },
+    Answered {
+        answer: EntryId,
+        call: String,
+        /// Whether this call was created by a release that delivers structured tool values to
+        /// programs. Pre-existing tasks waiting in `At::Decide` omit it and stay in legacy mode.
+        #[serde(default, skip_serializing_if = "is_false")]
+        structured: bool,
+    },
     /// Another call made it.
     Nested {
         /// The ID of that call.
@@ -243,6 +264,15 @@ pub(crate) enum ToolInput {
     },
     /// The call has its result, and goes on.
     Background { call: ToolCall, with: Value },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Preserves an explicit `"programValue": null` as `Some(Value::Null)` instead of `None`.
+fn some_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,7 +428,7 @@ impl Task for ToolTask {
         let unreadable = |error: serde_json::Error| SessionError::Rejected(error.to_string());
         let input: ToolInput = serde_json::from_value(task.input.clone()).map_err(unreadable)?;
         let asked = match &input {
-            ToolInput::Answered { answer, call } => call_in(tx.entry(*answer).await?, call),
+            ToolInput::Answered { answer, call, .. } => call_in(tx.entry(*answer).await?, call),
             ToolInput::Nested { call, .. } | ToolInput::Background { call, .. } => {
                 Some(call.clone())
             }
@@ -408,8 +438,9 @@ impl Task for ToolTask {
         };
         let output = faulted(&asked, &error.message);
         let end = ToolCallEnd::Failed;
-        let stored = store(tx, task, &input, &asked, output.clone(), end).await?;
-        self.report(task.conversation_id, &input, &asked, &output, end, 0);
+        let bytes = output_bytes(&input, &output);
+        let stored = store(tx, task, &input, &asked, output, end).await?;
+        self.report(task.conversation_id, &input, &asked, bytes, end, 0);
         let started = stored.started;
         self.0.report_run(task.conversation_id, None, started);
         Ok(())
@@ -519,6 +550,7 @@ impl ToolTask {
     ) -> Result<(), TaskError> {
         let updates = std::mem::take(&mut output.store_updates);
         let mut has_started = false;
+        let mut bytes = 0;
         run.commit(async |tx| {
             if end == ToolCallEnd::Done && !updates.is_empty() {
                 let applied = match tx.existing_doc::<Store>(run.conversation()).await? {
@@ -543,7 +575,8 @@ impl ToolTask {
                     end = ToolCallEnd::Failed;
                 }
             }
-            let stored = store(tx, run.record(), run.input(), asked, output.clone(), end).await?;
+            bytes = output_bytes(run.input(), &output);
+            let stored = store(tx, run.record(), run.input(), asked, output, end).await?;
             let Stored { result, started } = stored;
             has_started = started;
             Ok::<_, SessionError>(match end {
@@ -556,7 +589,7 @@ impl ToolTask {
         })
         .await?;
         let (conversation, input) = (run.conversation(), run.input());
-        self.report(conversation, input, asked, &output, end, milliseconds);
+        self.report(conversation, input, asked, bytes, end, milliseconds);
         self.0.report_run(conversation, None, has_started);
         Ok(())
     }
@@ -566,7 +599,7 @@ impl ToolTask {
         conversation: ConversationId,
         input: &ToolInput,
         asked: &ToolCall,
-        output: &ToolOutput,
+        output_bytes: usize,
         end: ToolCallEnd,
         milliseconds: u64,
     ) {
@@ -579,7 +612,7 @@ impl ToolTask {
             tool: (self.0.tool_named(&asked.name)).map(|_| asked.name.clone()),
             end,
             milliseconds,
-            output_bytes: output.clone().into_parts().iter().map(size).sum(),
+            output_bytes,
         });
     }
 }
@@ -612,6 +645,27 @@ fn faulted(asked: &ToolCall, why: &str) -> ToolOutput {
     failure(format!("attnx failed to run {}: {why}", asked.name))
 }
 
+fn output_bytes(input: &ToolInput, output: &ToolOutput) -> usize {
+    if matches!(input, ToolInput::Nested { .. })
+        && let Some(value) = &output.program_value
+    {
+        return match value {
+            Value::String(text) => text.len(),
+            other => Store::value_bytes(other),
+        };
+    }
+    let content: usize = output.content.iter().map(size).sum();
+    let notes: usize = match output.notes.is_empty() {
+        true => 0,
+        false => output.notes.iter().map(String::len).sum::<usize>() + output.notes.len() - 1,
+    };
+    if output.content.is_empty() && output.notes.is_empty() {
+        "The call put nothing out.".len()
+    } else {
+        content + notes
+    }
+}
+
 fn size(part: &Part) -> usize {
     match part {
         Part::Text { text } => text.len(),
@@ -622,7 +676,7 @@ fn size(part: &Part) -> usize {
 /// What the model or another call asked for.
 async fn asked(run: &Run<ToolTask>) -> Result<ToolCall, SessionError> {
     let (id, call) = match run.input() {
-        ToolInput::Answered { answer, call } => (*answer, call),
+        ToolInput::Answered { answer, call, .. } => (*answer, call),
         ToolInput::Nested { call, .. } | ToolInput::Background { call, .. } => {
             return Ok(call.clone());
         }

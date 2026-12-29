@@ -22,5 +22,5 @@ pub use documents::{
     Totals,
 };
 pub use host::{Host, Offer, Section, SectionText};
-pub use tail::{MAX_BYTES, MAX_LINES, Tail};
+pub use tail::{MAX_BYTES, MAX_LINES, PROGRAM_MAX_BYTES, Tail};
 pub use tool::{Call, Found, NestedCall, Tool, ToolError, ToolOutput};

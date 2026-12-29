@@ -80,6 +80,9 @@ fn answer(mut stream: &TcpStream, asked: &Value) {
                 "properties": {"words": {"type": "array", "default": {"type": "array"}}},
             }},
             {"name": "count", "inputSchema": {"type": "object"}},
+            {"name": "big_json", "inputSchema": {"type": "object"}},
+            {"name": "struct_ok", "inputSchema": {"type": "object"}},
+            {"name": "huge_text", "inputSchema": {"type": "object"}},
             {"name": "hang", "inputSchema": {"type": "object"}},
             {"name": "fail", "inputSchema": {"type": "object"}},
         ]}}),
@@ -89,6 +92,20 @@ fn answer(mut stream: &TcpStream, asked: &Value) {
         }
         "tools/call" if asked["params"]["name"] == "count" => json!({"result": {
             "content": [], "structuredContent": {"notes": 2}, "isError": true,
+        }}),
+        "tools/call" if asked["params"]["name"] == "big_json" => {
+            let items: Vec<String> = (0..2000)
+                .map(|i| format!("item-{i:04}-payload-text-padding-value"))
+                .collect();
+            let payload = json!({"count": items.len(), "items": items}).to_string();
+            assert!(payload.len() > 70_000);
+            json!({"result": {"content": [{"type": "text", "text": payload}]}})
+        }
+        "tools/call" if asked["params"]["name"] == "struct_ok" => json!({"result": {
+            "content": [], "structuredContent": {"ok": true, "n": 42},
+        }}),
+        "tools/call" if asked["params"]["name"] == "huge_text" => json!({"result": {
+            "content": [{"type": "text", "text": "a".repeat(1_200_000)}],
         }}),
         "tools/call" => json!({"result": {"content": [
             {"type": "text", "text": "Two notes here"},
@@ -299,4 +316,60 @@ fn a_program_that_ends_at_the_newest_protocol_gets_an_older_one() {
     let servers = json!({"greeter": greeter});
     let mut client = Client::start_with(&folder, &service, &Value::Null, &servers);
     assert_eq!(client.until(|message| message["type"] == "opened").len(), 1);
+}
+
+#[test]
+fn a_program_gets_parsed_and_uncut_mcp_results_up_to_one_mib() {
+    let folder = tempfile::tempdir().unwrap();
+    let notes = Notes::new();
+    let code = r#"
+        const big = await tools.mcp__notes__big_json({});
+        const structured = await tools.mcp__notes__struct_ok({});
+        const aliased = await tools.McpNotesStructOk({});
+        const huge = await tools.mcp__notes__huge_text({});
+        const err = await tools.mcp__notes__count({}).then(() => "no-err", (e) => e.message);
+        return {
+            bigCount: big.count,
+            bigLast: big.items[1999],
+            structured,
+            aliasedN: aliased.n,
+            hugeTruncated: huge.includes("bytes truncated"),
+            err,
+        };
+    "#;
+    let call = called("a", "codemode", json!({"code": code}));
+    let service = Service::new([whole([call]), whole([said("Done.")])]);
+    let mut command = Client::command(&folder, &service);
+    command.env("ATTNX_MCP_SERVERS", notes.servers().to_string());
+    let setup = json!({
+        "cwd": folder.path(),
+        "model": {"provider": "openai", "model": "one"},
+        "freeTools": [
+            "codemode",
+            "mcp__notes__big_json",
+            "mcp__notes__struct_ok",
+            "mcp__notes__huge_text",
+            "mcp__notes__count",
+        ],
+    });
+    let mut client = Client::open(&mut command, &Value::Null, setup);
+    client.until(is_idle);
+    client.ask("r1", "run");
+    client.until(is_idle);
+    let _first = service.requests.recv().unwrap();
+    let second = service.requests.recv().unwrap();
+    let items = second["input"].as_array().unwrap();
+    let output = items
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap()["output"]
+        .as_str()
+        .unwrap();
+    let parsed: Value = serde_json::from_str(output).unwrap();
+    assert_eq!(parsed["bigCount"], 2000);
+    assert_eq!(parsed["bigLast"], "item-1999-payload-text-padding-value");
+    assert_eq!(parsed["structured"], json!({"ok": true, "n": 42}));
+    assert_eq!(parsed["aliasedN"], 42);
+    assert_eq!(parsed["hugeTruncated"], true);
+    assert_eq!(parsed["err"], r#"{"notes":2}"#);
 }
