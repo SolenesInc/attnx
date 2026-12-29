@@ -21,6 +21,10 @@ pub(crate) struct Bash {
 #[derive(Deserialize)]
 struct Arguments {
     command: String,
+    /// Shown to the user by the host, unused by bash itself.
+    #[serde(default)]
+    #[allow(dead_code)]
+    description: Option<String>,
     /// Seconds.
     timeout: Option<f64>,
     #[serde(default)]
@@ -48,6 +52,10 @@ impl Tool for Bash {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
+                "description": {
+                    "type": "string",
+                    "description": "A short phrase saying what the command does",
+                },
                 "timeout": {
                     "type": "number",
                     "description": "Stop the command after this many seconds",
@@ -79,6 +87,7 @@ impl Tool for Bash {
         async move {
             let Arguments {
                 command,
+                description: _,
                 timeout,
                 background,
             } = call.arguments()?;

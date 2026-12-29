@@ -17,6 +17,12 @@ shell command. Batch everything a decision needs into one answer: make independe
 in the same answer (one failure won't cancel the rest), and run dependent steps in order in one \
 `bash` command. Start a new answer only when the next step depends on inspecting the result first.";
 
+const COMMENTARY: &str = "\
+During multi-step work, write a brief 1-2 sentence progress update alongside your tool calls before \
+a batch or after a key finding so the user can follow along. Skip progress updates on trivial 1-2 \
+call turns. Never send a progress update on its own without tool calls, because a message without a \
+tool call ends your turn.";
+
 /// Codex says about the same with this effort (`persistent_instructions` in its `models.json`), and names
 /// a deadline a day ahead.
 const PERSISTENCE: &str = "\
@@ -65,15 +71,23 @@ struct Advice {
     text: &'static str,
 }
 
-const ADVICE: &[Advice] = &[Advice {
-    target: Target::Range {
-        provider: None,
-        prefix: "gpt-",
-        from: Some(Version::new(6, 0)),
-        before: None,
+const GPT_6_PLUS: Target = Target::Range {
+    provider: None,
+    prefix: "gpt-",
+    from: Some(Version::new(6, 0)),
+    before: None,
+};
+
+const ADVICE: &[Advice] = &[
+    Advice {
+        target: GPT_6_PLUS,
+        text: BATCHING,
     },
-    text: BATCHING,
-}];
+    Advice {
+        target: GPT_6_PLUS,
+        text: COMMENTARY,
+    },
+];
 
 impl Target {
     fn matches(&self, target: &ModelRef) -> bool {
@@ -301,9 +315,10 @@ mod tests {
     }
 
     #[test]
-    fn shipped_batching_advice_hits_only_gpt_6_and_above() {
+    fn shipped_advice_hits_only_gpt_6_and_above() {
         let catalog: serde_json::Value =
             serde_json::from_str(include_str!("../../attnx-models/catalog.json")).unwrap();
+        let expected = format!("{BATCHING}\n\n{COMMENTARY}");
         let mut matched = Vec::new();
         for (provider, info) in catalog.as_object().unwrap() {
             for id in info["facts"].as_object().unwrap().keys() {
@@ -316,11 +331,11 @@ mod tests {
                     .strip_prefix("gpt-")
                     .and_then(|rest| rest.chars().next())
                     .is_some_and(|digit| digit.is_ascii_digit() && digit >= '6');
-                assert_eq!(
-                    got == BATCHING,
-                    is_gpt_6_plus,
-                    "unexpected advice match for {target}"
-                );
+                if is_gpt_6_plus {
+                    assert_eq!(got, expected, "unexpected advice for {target}");
+                } else {
+                    assert_eq!(got, "", "unexpected advice for {target}");
+                }
                 if !got.is_empty() {
                     matched.push(target.to_string());
                 }

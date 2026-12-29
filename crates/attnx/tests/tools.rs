@@ -10,7 +10,7 @@ use std::rc::Rc;
 use attnx::{Bash, LocalFiles, SystemClock};
 use attnx_agent::{Agent, Compact, Conversation, Host, Input, Live};
 use attnx_models::{Message, Part, Scripted, ToolResultMessage, Turn};
-use attnx_tools::{bash_with_background, file_tools};
+use attnx_tools::{bash, bash_with_background, file_tools};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use image::{DynamicImage, ImageFormat, RgbImage};
@@ -432,6 +432,58 @@ async fn bash_tells_what_a_command_put_out_and_how_it_ended() {
 }
 
 #[tokio::test]
+async fn bash_declares_and_accepts_optional_description() {
+    let shell = Rc::new(Bash::default());
+    for (tool, expects_background) in [
+        (bash(shell.clone()), false),
+        (bash_with_background(shell)[0].clone(), true),
+    ] {
+        let spec = tool.spec();
+        assert_eq!(spec.name, "bash");
+        assert_eq!(
+            spec.parameters["properties"]["description"],
+            json!({
+                "type": "string",
+                "description": "A short phrase saying what the command does",
+            })
+        );
+        assert_eq!(spec.parameters["required"], json!(["command"]));
+        assert_eq!(spec.parameters["additionalProperties"], json!(false));
+        assert_eq!(
+            spec.parameters["properties"].get("background").is_some(),
+            expects_background
+        );
+    }
+
+    let desk = Desk::new();
+    let results = desk
+        .all(vec![
+            (
+                "bash",
+                json!({"command": "echo with-desc", "description": "Print a greeting"}),
+            ),
+            ("bash", json!({"command": "echo without-desc"})),
+            (
+                "bash",
+                json!({"command": "echo null-desc", "description": null}),
+            ),
+            (
+                "bash",
+                json!({"command": "echo bad-desc", "description": 123}),
+            ),
+        ])
+        .await;
+    assert_eq!(texts(&results[0]), ["with-desc\n"]);
+    assert!(!results[0].is_error);
+    assert_eq!(texts(&results[1]), ["without-desc\n"]);
+    assert!(!results[1].is_error);
+    assert_eq!(texts(&results[2]), ["null-desc\n"]);
+    assert!(!results[2].is_error);
+    assert!(results[3].is_error, "{:?}", results[3]);
+    assert_eq!(results[3].details, None);
+}
+
+#[tokio::test]
 async fn bash_keeps_all_of_a_long_output_in_a_file() {
     let desk = Desk::new();
     let result = desk.one("bash", json!({"command": "seq 100000"})).await;
@@ -645,43 +697,47 @@ async fn a_model_can_stop_a_command_in_the_background_with_all_that_it_started()
 
 #[tokio::test]
 async fn a_model_still_knows_a_command_in_the_background_after_a_summary() {
-    let desk = Desk::new();
-    let model = Rc::new(Scripted::new([]));
-    let agent = desk.agent(model.clone()).await;
-    let chat = agent.root();
-    talk(&agent, async {
-        let command = format!("# wait\nexec  sleep 1000 # {}", "é".repeat(300));
-        let arguments = json!({"command": command, "background": true});
-        let file = start_in_background(&chat, &model, arguments).await;
-        let number = chat.watch().next().await.unwrap().unwrap().background[0]
-            .id
-            .0;
-        let turns = ["Long.", "The summary.", "Next."];
-        model.add(turns.map(Turn::say));
-        // This alone fills what stays, so all before it goes.
-        let long = Input::text("x".repeat(90_000));
-        chat.submit(long).await.unwrap();
-        chat.compact(Compact::default()).await.unwrap();
-        chat.submit(Input::text("next")).await.unwrap();
-        chat.wait_until_idle().await.unwrap();
-        let requests = model.requests();
-        let messages = requests.last().unwrap().messages.iter();
-        let first = messages.filter_map(|message| match message {
-            Message::User(user) => Some(user.content[0].clone()),
-            _ => None,
-        });
-        let Some(Part::Text { text }) = first.into_iter().next() else {
-            panic!("the model got no summary");
-        };
-        let (_, list) = text.split_once("</summary>\n\n").expect(&text);
-        let expected = format!(
-            "These commands still run in the background. A message comes when one ends.\n\
-             - {number}: `# wait exec sleep 1000 # {}`, output in {}",
-            "é".repeat(175),
-            file.display()
-        );
-        assert_eq!(list, expected);
-        fs::remove_file(file).unwrap();
-    })
-    .await;
+    let command = format!("# wait\nexec  sleep 1000 # {}", "é".repeat(300));
+    for arguments in [
+        json!({"command": command, "background": true}),
+        json!({"command": command, "description": "Wait for a signal", "background": true}),
+    ] {
+        let desk = Desk::new();
+        let model = Rc::new(Scripted::new([]));
+        let agent = desk.agent(model.clone()).await;
+        let chat = agent.root();
+        talk(&agent, async {
+            let file = start_in_background(&chat, &model, arguments).await;
+            let number = chat.watch().next().await.unwrap().unwrap().background[0]
+                .id
+                .0;
+            let turns = ["Long.", "The summary.", "Next."];
+            model.add(turns.map(Turn::say));
+            // This alone fills what stays, so all before it goes.
+            let long = Input::text("x".repeat(90_000));
+            chat.submit(long).await.unwrap();
+            chat.compact(Compact::default()).await.unwrap();
+            chat.submit(Input::text("next")).await.unwrap();
+            chat.wait_until_idle().await.unwrap();
+            let requests = model.requests();
+            let messages = requests.last().unwrap().messages.iter();
+            let first = messages.filter_map(|message| match message {
+                Message::User(user) => Some(user.content[0].clone()),
+                _ => None,
+            });
+            let Some(Part::Text { text }) = first.into_iter().next() else {
+                panic!("the model got no summary");
+            };
+            let (_, list) = text.split_once("</summary>\n\n").expect(&text);
+            let expected = format!(
+                "These commands still run in the background. A message comes when one ends.\n\
+                 - {number}: `# wait exec sleep 1000 # {}`, output in {}",
+                "é".repeat(175),
+                file.display()
+            );
+            assert_eq!(list, expected);
+            fs::remove_file(file).unwrap();
+        })
+        .await;
+    }
 }

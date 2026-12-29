@@ -616,8 +616,9 @@ fn a_run_that_fails_says_why_and_can_go_on() {
 #[test]
 fn a_model_gets_only_the_advice_that_applies_to_it() {
     let batch = "Every answer that calls tools is a full model turn";
+    let commentary = "During multi-step work, write a brief 1-2 sentence progress update";
 
-    // 1. GPT-6+ on OpenAI gets the advice, switching to GPT-5.5 removes it, and switching back restores it.
+    // 1. GPT-6+ on OpenAI gets the advice, switching to GPT-5.6 removes it, and switching back restores it.
     let openai_place = Place::new();
     let service = Service::new([
         whole([said("First.")]),
@@ -636,8 +637,26 @@ fn a_model_gets_only_the_advice_that_applies_to_it() {
     let first = run_openai("openai/gpt-6.3-astra", "one");
     let setup = told(&first)[0];
     assert!(
-        setup.contains("<advice>") && setup.contains(batch),
+        setup.contains("<advice>") && setup.contains(batch) && setup.contains(commentary),
         "{setup}"
+    );
+    let bash_tool = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap();
+    assert_eq!(
+        bash_tool["parameters"]["properties"]["description"],
+        json!({
+            "type": "string",
+            "description": "A short phrase saying what the command does",
+        })
+    );
+    assert_eq!(bash_tool["parameters"]["required"], json!(["command"]));
+    assert_eq!(
+        bash_tool["parameters"]["additionalProperties"],
+        json!(false)
     );
 
     let second = run_openai("openai/gpt-5.6-luna", "two");
@@ -654,7 +673,9 @@ fn a_model_gets_only_the_advice_that_applies_to_it() {
         panic!("{third}");
     };
     assert!(
-        restored.contains("From here on, this is <advice>:") && restored.contains(batch),
+        restored.contains("From here on, this is <advice>:")
+            && restored.contains(batch)
+            && restored.contains(commentary),
         "{restored}"
     );
 
@@ -675,12 +696,16 @@ fn a_model_gets_only_the_advice_that_applies_to_it() {
         go_service.requests.recv().unwrap()
     };
     let luna = run_go("opencode-go/gpt-6-luna");
-    assert!(told(&luna)[0].contains(batch), "{luna}");
+    let luna_sys = told(&luna)[0];
+    assert!(
+        luna_sys.contains(batch) && luna_sys.contains(commentary),
+        "{luna}"
+    );
 
     let deepseek = run_go("opencode-go/deepseek-v4.1-flash");
     let system = told(&deepseek)[0];
     assert!(
-        !system.contains("<advice>") && !system.contains(batch),
+        !system.contains("<advice>") && !system.contains(batch) && !system.contains(commentary),
         "{system}"
     );
 
@@ -709,7 +734,9 @@ fn a_model_gets_only_the_advice_that_applies_to_it() {
     let claude_req = claude_service.requests.recv().unwrap();
     let claude_sys = claude_req["system"][0]["text"].as_str().unwrap();
     assert!(
-        !claude_sys.contains("<advice>") && !claude_sys.contains(batch),
+        !claude_sys.contains("<advice>")
+            && !claude_sys.contains(batch)
+            && !claude_sys.contains(commentary),
         "{claude_sys}"
     );
 }

@@ -341,3 +341,49 @@ fn a_saved_chat_keeps_its_route_and_compaction_point_when_the_model_leaves_the_p
         assert!(sent[2]["input"].to_string().contains("Summary."));
     }
 }
+
+#[test]
+fn bash_description_is_advertised_and_forwarded_in_serve() {
+    let folder = tempfile::tempdir().unwrap();
+    let args = json!({"command": "echo hi", "description": "Print a greeting"});
+    let call = called("a", "bash", args.clone());
+    let service = Service::new([whole([call]), whole([said("Done.")])]);
+    let mut client = Client::start(&folder, &service, &Value::Null);
+    client.until(is_idle);
+    client.ask("r1", "go");
+
+    let asked = client.until(is_call("asking"));
+    let item = asked.last().unwrap();
+    assert_eq!(item["item"]["arguments"], args);
+
+    let request = service.requests.recv().unwrap();
+    let bash_tool = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "bash")
+        .unwrap();
+    assert_eq!(
+        bash_tool["parameters"]["properties"]["description"],
+        json!({
+            "type": "string",
+            "description": "A short phrase saying what the command does",
+        })
+    );
+    assert_eq!(bash_tool["parameters"]["required"], json!(["command"]));
+    assert_eq!(
+        bash_tool["parameters"]["additionalProperties"],
+        json!(false)
+    );
+    assert!(bash_tool["parameters"]["properties"]["background"].is_object());
+
+    client.send(json!({"type": "decide", "call": item["id"], "decision": "allow"}));
+    let rest = client.until(is_idle);
+    let done = rest
+        .iter()
+        .find(|message| is_call("done")(message))
+        .unwrap();
+    assert_eq!(done["item"]["arguments"], args);
+    assert_eq!(done["item"]["text"], "hi\n");
+    assert_eq!(done["item"]["end"], "done");
+}
