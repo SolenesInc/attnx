@@ -155,6 +155,12 @@ fn only_an_error_that_can_pass_is_tried_again() {
             Remedy::RateLimit(1500),
         ),
         (
+            "rate_limit_in_stream",
+            "gpt-5.5",
+            "OpenAI: Rate limit reached. (rate_limit_exceeded)",
+            Remedy::RateLimit(0),
+        ),
+        (
             "usage_limit",
             "gpt-5.5",
             "OpenAI: The usage limit has been reached (usage_limit_reached)",

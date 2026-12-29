@@ -194,8 +194,10 @@ A `modelCalled` event gives the `payer`: `plan` for ChatGPT, `key` for a direct 
 estimate `cost` for `byok`. A zero charge on Go is `0`. An unknown amount is absent.
 
 On an `end` item, a refused key still gives `end: "signedOut"`, and a model error `end: "modelError"`.
-Look for `failure.kind` to tell `keyRefused`, `limit`, `noCredit` and `notOffered` apart. A limit
-can have `failure.resetsAt`, in milliseconds since 1970. `detail` includes the provider's words.
+Look for `failure.kind` to tell `keyRefused`, `limit`, `noCredit`, `notOffered` and `unavailable` apart.
+A limit can have `failure.resetsAt`, in milliseconds since 1970. `unavailable` says that the provider could
+not be reached or gave no whole answer, so the same message can work later. `detail` includes the
+provider's words. A later attnx can send other kinds, and an error can have none.
 
 When a conversation takes up more than the `compactAt` tokens of its model, a summary takes the place of
 its older part before the model is asked again. The program can ask for that earlier with `compact`, which

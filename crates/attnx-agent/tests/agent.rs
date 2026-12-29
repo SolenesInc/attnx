@@ -174,16 +174,19 @@ fn a_run_fails_when_no_retry_can_help() {
     let too_often = Lab::new([5000, 0, 0, 0].map(|wait| after(Remedy::Wait(wait))));
     let ids = [&hopeless, &too_long, &too_often].map(|lab| lab.say("hi"));
     let resets_at = Some(too_long.machine.clock().now() + 60_001);
-    assert_eq!(
-        too_long.live().failure.unwrap().model_failure,
-        Some(ModelFailure::Limit { resets_at })
-    );
     for wait in [5000, 4000, 8000] {
         too_often.pass(wait);
     }
-    for (lab, id) in [hopeless, too_long, too_often].into_iter().zip(ids) {
+    let kinds = [
+        None,
+        Some(ModelFailure::Limit { resets_at }),
+        Some(ModelFailure::Unavailable),
+    ];
+    let ends = [hopeless, too_long, too_often].into_iter().zip(ids);
+    for ((lab, id), kind) in ends.zip(kinds) {
         assert_eq!(lab.why(id), ("modelError".into(), Some("no".into())));
         let failure = lab.live().failure.unwrap();
+        assert_eq!(failure.model_failure, kind);
         assert_eq!(failure.reason, RunEnd::ModelError);
         assert_eq!(failure.detail.as_deref(), Some("no"));
     }

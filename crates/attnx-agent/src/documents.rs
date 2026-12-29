@@ -295,8 +295,9 @@ pub struct RunFailure {
     pub detail: Option<String>,
 }
 
-/// Why asking the same model again would not help. A release that is taken back leaves its sessions to
-/// the one before it, so a new kind comes only after a release that has `known`.
+/// Why the model gave no answer, as far as a person can do something about it or wait for it. A release
+/// that is taken back leaves its sessions to the one before it, so a new kind comes only after a release
+/// that has `known`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -312,6 +313,8 @@ pub enum ModelFailure {
     },
     NoCredit,
     NotOffered,
+    /// The provider could not be reached, or gave no whole answer. The same message can work later.
+    Unavailable,
 }
 
 /// When a release is taken back, the one before it goes on with sessions that can hold a newer kind of

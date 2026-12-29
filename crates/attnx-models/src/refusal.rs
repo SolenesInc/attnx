@@ -137,6 +137,11 @@ impl Report {
             Remedy::Shorten
         } else if is(&["invalid_prompt", "cyber_policy"]) {
             Remedy::None
+        } else if matches!(otherwise, Remedy::Wait(_))
+            && is(&["rate_limit_exceeded", "rate_limit_error"])
+        {
+            // It comes without the status 429 when the answer had begun.
+            Remedy::RateLimit(wait)
         } else {
             otherwise
         };

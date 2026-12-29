@@ -505,7 +505,8 @@ pub(crate) fn end(remedy: Remedy, now: u64) -> Cause {
             });
             Cause::Model(ModelFailure::Limit { resets_at })
         }
-        _ => Cause::Run(RunEnd::ModelError),
+        Remedy::Wait(_) => Cause::Model(ModelFailure::Unavailable),
+        Remedy::None | Remedy::Shorten => Cause::Run(RunEnd::ModelError),
     }
 }
 
