@@ -21,6 +21,6 @@ pub use documents::{
     ModelFailure, ModelRef, Note, Queued, Retry, RunFailure, RunReport, Settings, Slot, SlotStatus,
     Totals,
 };
-pub use host::{Host, Offer, Section, SectionText};
+pub use host::{Host, Offer, Section, SectionText, Skill, SkillList};
 pub use tail::{MAX_BYTES, MAX_LINES, PROGRAM_MAX_BYTES, Tail};
 pub use tool::{Call, Found, NestedCall, Tool, ToolError, ToolOutput};

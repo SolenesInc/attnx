@@ -387,3 +387,173 @@ fn bash_description_is_advertised_and_forwarded_in_serve() {
     assert_eq!(done["item"]["text"], "hi\n");
     assert_eq!(done["item"]["end"], "done");
 }
+
+#[test]
+fn a_client_hears_of_the_skills_and_updates_when_they_change() {
+    let folder = tempfile::tempdir().unwrap();
+    let put = |rel: &str, content: &str| {
+        let path = folder.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    let skill = |about: &str| format!("---\n{about}\n---\n\nThe steps.\n");
+
+    put("project-a/.git", "gitdir: elsewhere");
+    put("project-b/.git", "gitdir: elsewhere");
+    put(
+        "home/.agents/skills/tea/SKILL.md",
+        &skill("description: Tea of the user"),
+    );
+    put(
+        "home/.agents/skills/milk/SKILL.md",
+        &skill("description: \"Milk: \\\"warm\\\"\""),
+    );
+    put(
+        "project-a/.agents/skills/tea/SKILL.md",
+        &skill("name: tea\ndescription: >\n  Tea of\n  project A"),
+    );
+    put(
+        "project-a/.agents/skills/ship/SKILL.md",
+        &skill("description: >\n  Ships\n  it\ndisable-model-invocation: true"),
+    );
+    put(
+        "project-a/.agents/skills/odd/SKILL.md",
+        &skill("description: Odd: very\ndisable-model-invocation: true"),
+    );
+    put("project-a/.agents/skills/notes.txt", "No skill.");
+    put(
+        "project-a/sub/.agents/skills/tea/SKILL.md",
+        &skill("description: Tea of sub"),
+    );
+    put(
+        "project-b/.agents/skills/bake/SKILL.md",
+        &skill("description: Bakes bread"),
+    );
+
+    let service = Service::new([
+        whole([said("One.")]),
+        whole([said("Two.")]),
+        whole([said("Three.")]),
+    ]);
+    let setup = |rel: &str, instructions: &str| {
+        json!({
+            "cwd": folder.path().join(rel),
+            "model": {"provider": "openai", "model": "one"},
+            "instructions": instructions,
+            "freeTools": ["read"],
+        })
+    };
+    let mut command = Client::command(&folder, &service);
+    let mut client = Client::open(&mut command, &Value::Null, setup("project-a/sub", "First."));
+    let startup = client.until(is_idle);
+
+    let opened_at = startup
+        .iter()
+        .position(|message| message["type"] == "opened")
+        .unwrap();
+    let expected_sub = json!([
+        {"name": "tea", "description": "Tea of sub"},
+        {"name": "odd"},
+        {"name": "ship", "description": "Ships it"},
+        {"name": "milk", "description": "Milk: \"warm\""},
+    ]);
+    assert_eq!(
+        startup[opened_at + 1],
+        json!({"type": "skills", "skills": expected_sub})
+    );
+    assert_eq!(
+        startup
+            .iter()
+            .filter(|message| message["type"] == "skills")
+            .count(),
+        1,
+        "{startup:?}"
+    );
+
+    // Unchanged Configure and a completed run emit no duplicate skills frames.
+    client.send(json!({"type": "configure", "setup": setup("project-a/sub", "Still sub.")}));
+    client.ask("r1", "one");
+    let first_run = client.until(is_idle);
+    assert!(
+        first_run.iter().all(|message| message["type"] != "skills"),
+        "{first_run:?}"
+    );
+    let request = service.requests.recv().unwrap();
+    let prompt = request["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(prompt.contains("Tea of sub"), "{prompt}");
+    assert!(!prompt.contains("Ships it"), "{prompt}");
+    assert!(!prompt.contains("Tea of project A"), "{prompt}");
+    assert!(!prompt.contains("Tea of the user"), "{prompt}");
+    assert!(!prompt.contains("notes.txt"), "{prompt}");
+
+    // Configure changing cwd from sub to project-a drops sub's tea override.
+    client.send(json!({"type": "configure", "setup": setup("project-a", "Project A.")}));
+    let moved_a = client
+        .until(|message| message["type"] == "skills")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        moved_a["skills"],
+        json!([
+            {"name": "odd"},
+            {"name": "ship", "description": "Ships it"},
+            {"name": "tea", "description": "Tea of project A"},
+            {"name": "milk", "description": "Milk: \"warm\""},
+        ])
+    );
+
+    // Configure changing cwd to project-b picks up project-b plus user skills.
+    client.send(json!({"type": "configure", "setup": setup("project-b", "Project B.")}));
+    let moved_b = client
+        .until(|message| message["type"] == "skills")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        moved_b["skills"],
+        json!([
+            {"name": "bake", "description": "Bakes bread"},
+            {"name": "milk", "description": "Milk: \"warm\""},
+            {"name": "tea", "description": "Tea of the user"},
+        ])
+    );
+
+    // Adding and editing skills on disk refreshes skills once the next run ends.
+    put(
+        "project-b/.agents/skills/bake/SKILL.md",
+        &skill("description: >\n  Bakes\n  sourdough\ndisable-model-invocation: true"),
+    );
+    put(
+        "project-b/.agents/skills/brew/SKILL.md",
+        &skill("description: Brews coffee"),
+    );
+    client.ask("r2", "two");
+    let second_run = client.until(is_idle);
+    let end_at = second_run.iter().position(is_end).unwrap();
+    let skills_frames: Vec<_> = second_run
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message["type"] == "skills")
+        .collect();
+    assert_eq!(skills_frames.len(), 1, "{second_run:?}");
+    assert!(skills_frames[0].0 > end_at, "{second_run:?}");
+    assert_eq!(
+        skills_frames[0].1["skills"],
+        json!([
+            {"name": "bake", "description": "Bakes sourdough"},
+            {"name": "brew", "description": "Brews coffee"},
+            {"name": "milk", "description": "Milk: \"warm\""},
+            {"name": "tea", "description": "Tea of the user"},
+        ])
+    );
+
+    // A subsequent run with unchanged skills emits no duplicate frame.
+    client.ask("r3", "three");
+    let third_run = client.until(is_idle);
+    assert!(
+        third_run.iter().all(|message| message["type"] != "skills"),
+        "{third_run:?}"
+    );
+
+    client.commands.take();
+    assert!(client.attnx.wait().unwrap().success());
+}

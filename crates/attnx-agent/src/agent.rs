@@ -16,7 +16,7 @@ use crate::documents::{
     Ask, Decision, Inbox, Live, Mode, ModelRef, Note, Queued, Settings, Totals,
 };
 use crate::generation::Generation;
-use crate::host::{Host, Offer};
+use crate::host::{Host, Offer, Skill};
 use crate::runs;
 use crate::tool::{NestedCall, ToolTask};
 
@@ -135,6 +135,12 @@ impl Conversation {
     pub async fn settings(&self) -> Result<Settings, SessionError> {
         let settings = self.session().snapshot(self.id).await?;
         Ok(settings.unwrap_or_default())
+    }
+
+    /// The skills that the user can name for the conversation's current settings.
+    pub async fn skills(&self) -> Result<Vec<Skill>, SessionError> {
+        let settings = self.settings().await?;
+        Ok(self.agent.host.find_skills(&settings).await)
     }
 
     /// Changes how the conversation works, from the next model call on.

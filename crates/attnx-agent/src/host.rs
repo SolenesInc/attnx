@@ -17,8 +17,11 @@ pub struct Host {
     pub(crate) providers: Vec<Rc<dyn Provider>>,
     pub(crate) tools: IndexMap<String, (ToolSpec, Rc<dyn Tool>)>,
     pub(crate) sections: Vec<Section>,
+    pub(crate) skills: Option<SkillFinder>,
     pub(crate) telemetry: Telemetry,
 }
+
+type SkillFinder = Box<dyn Fn(&Settings) -> SkillList>;
 
 /// A model, and who offers it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -46,6 +49,17 @@ pub struct Section {
 
 /// The text of a section, which may still have to be found.
 pub type SectionText = LocalBoxFuture<'static, String>;
+
+/// A skill that the user can name, as in `/name`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skill {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// The skills of a conversation, which may still have to be found.
+pub type SkillList = LocalBoxFuture<'static, Vec<Skill>>;
 
 impl Section {
     pub fn new(name: impl Into<String>, text: impl Fn(&Settings) -> String + 'static) -> Self {
@@ -83,6 +97,12 @@ impl Host {
         self
     }
 
+    /// Finds the skills that the user can name for the conversation's settings.
+    pub fn skills(mut self, skills: impl Fn(&Settings) -> SkillList + 'static) -> Self {
+        self.skills = Some(Box::new(skills));
+        self
+    }
+
     pub fn telemetry(self, telemetry: Telemetry) -> Self {
         Host { telemetry, ..self }
     }
@@ -98,6 +118,13 @@ impl Host {
             })
         };
         self.providers.iter().flat_map(of).collect()
+    }
+
+    pub(crate) async fn find_skills(&self, settings: &Settings) -> Vec<Skill> {
+        match &self.skills {
+            Some(skills) => skills(settings).await,
+            None => Vec::new(),
+        }
     }
 
     pub(crate) async fn setup(&self, settings: &Settings) -> Setup {

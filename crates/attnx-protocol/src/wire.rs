@@ -1,5 +1,5 @@
 use attnx_agent::{
-    CompactionEnd, CompactionReason, Decision, Mode, ModelRef, Offer, RunReport, SlotStatus,
+    CompactionEnd, CompactionReason, Decision, Mode, ModelRef, Offer, RunReport, Skill, SlotStatus,
 };
 use attnx_kernel::{ConversationId, EntryId, InputProgress, TaskId};
 use attnx_models::{Part, Usage};
@@ -117,6 +117,9 @@ pub enum Message {
         conversation: ConversationId,
         models: Vec<Offer>,
     },
+    /// The skills that the user can name, as in `/name`. It comes after `Opened`, and again when
+    /// the list changes.
+    Skills { skills: Vec<Skill> },
     /// An item as it is now, new or changed. Its ID starts with a number, which is higher than that of
     /// every item of an earlier run.
     Item { id: String, item: Item },

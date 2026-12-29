@@ -27,6 +27,8 @@ struct Lab {
     model: Rc<Scripted>,
 }
 
+type SkillFinder = Box<dyn Fn(&Settings) -> SkillList>;
+
 /// What a client keeps.
 #[derive(Default)]
 struct Client {
@@ -227,6 +229,15 @@ impl Lab {
         client: Rc<RefCell<Client>>,
         turns: impl IntoIterator<Item = Turn>,
     ) -> Self {
+        Lab::start_with(machine, client, turns, None)
+    }
+
+    fn start_with(
+        machine: Machine,
+        client: Rc<RefCell<Client>>,
+        turns: impl IntoIterator<Item = Turn>,
+        skills: Option<SkillFinder>,
+    ) -> Self {
         let clock = Rc::new(machine.clock());
         let send = {
             let client = client.clone();
@@ -249,11 +260,14 @@ impl Lab {
             move |event| send(Message::Event { event })
         });
         let model = Rc::new(Scripted::new(turns));
-        let host = Host::default()
+        let mut host = Host::default()
             .provider(model.clone())
             .tool(Nap(clock))
             .tool(Each)
             .telemetry(telemetry);
+        if let Some(skills) = skills {
+            host = host.skills(skills);
+        }
         let agent = machine.run(Agent::open(machine.storage(), machine.clock(), host));
         let (commands, lines) = unbounded();
         machine.spawn(async move { drop(serve(&agent.unwrap(), lines, send).await) });
@@ -1321,4 +1335,190 @@ fn a_conversation_goes_on_while_the_model_answers_beside_it() {
         "usage": used(0, 0),
     });
     assert_eq!(lab.heard(), [answer]);
+}
+
+#[test]
+fn a_client_hears_the_skills_when_they_change() {
+    use std::collections::HashMap;
+
+    let skill = |name: &str, description: &str| Skill {
+        name: name.into(),
+        description: description.into(),
+    };
+    let catalog = Rc::new(RefCell::new(HashMap::from([
+        (
+            Some("/a".to_owned()),
+            vec![skill("tea", "Steeps tea"), skill("odd", "")],
+        ),
+        (Some("/b".to_owned()), vec![skill("bake", "Bakes bread")]),
+        (Some("/empty".to_owned()), Vec::new()),
+    ])));
+    let provider = {
+        let catalog = catalog.clone();
+        move || -> Box<dyn Fn(&Settings) -> SkillList> {
+            let catalog = catalog.clone();
+            Box::new(move |settings: &Settings| {
+                let found = catalog
+                    .borrow()
+                    .get(&settings.cwd)
+                    .cloned()
+                    .unwrap_or_default();
+                futures::future::ready(found).boxed_local()
+            })
+        }
+    };
+    let with_cwd = |cwd: &str, instructions: Option<&str>| {
+        json!({
+            "cwd": cwd,
+            "model": {"provider": "scripted", "model": "one"},
+            "instructions": instructions,
+            "freeTools": ["nap"],
+        })
+    };
+
+    let lab = Lab::start_with(
+        Machine::new(),
+        Rc::default(),
+        [Turn::say("One."), Turn::say("Two."), Turn::say("Three.")],
+        Some(provider()),
+    );
+    lab.send(json!({
+        "type": "open",
+        "protocol": VERSION,
+        "setup": with_cwd("/a", None),
+    }));
+    // Skills come right after Opened (each message is delivered twice to Client::take).
+    assert_eq!(
+        lab.client.borrow().types[..4],
+        ["opened", "opened", "skills", "skills"]
+    );
+    let heard = lab.heard();
+    assert_eq!(heard[0]["type"], "opened");
+    assert_eq!(
+        heard[1],
+        json!({
+            "type": "skills",
+            "skills": [{"name": "tea", "description": "Steeps tea"}, {"name": "odd"}],
+        })
+    );
+
+    // Unchanged Configure suppresses duplicate Skills.
+    lab.client.borrow_mut().types.clear();
+    lab.send(json!({"type": "configure", "setup": with_cwd("/a", Some("Be brief."))}));
+    assert_eq!(lab.client.borrow().types, Vec::<String>::new());
+    assert_eq!(lab.heard(), Vec::<Value>::new());
+
+    // Configure changing cwd emits updated Skills.
+    lab.send(json!({"type": "configure", "setup": with_cwd("/b", None)}));
+    assert_eq!(lab.client.borrow().types, ["skills", "skills"]);
+    assert_eq!(
+        lab.heard(),
+        [json!({
+            "type": "skills",
+            "skills": [{"name": "bake", "description": "Bakes bread"}],
+        })]
+    );
+
+    // Switching to an empty cwd emits an empty list, and repeating it emits nothing.
+    lab.client.borrow_mut().types.clear();
+    lab.send(json!({"type": "configure", "setup": with_cwd("/empty", None)}));
+    assert_eq!(lab.client.borrow().types, ["skills", "skills"]);
+    assert_eq!(lab.heard(), [json!({"type": "skills", "skills": []})]);
+    lab.client.borrow_mut().types.clear();
+    lab.send(json!({"type": "configure", "setup": with_cwd("/empty", Some("Again"))}));
+    assert_eq!(lab.client.borrow().types, Vec::<String>::new());
+
+    // A run ending with unchanged skills emits no duplicate Skills.
+    lab.send(json!({"type": "configure", "setup": with_cwd("/b", None)}));
+    lab.heard();
+    lab.client.borrow_mut().types.clear();
+    lab.ask("r1", "first");
+    assert!(
+        !lab.client
+            .borrow()
+            .types
+            .iter()
+            .any(|kind| kind == "skills"),
+        "{:?}",
+        lab.client.borrow().types
+    );
+    lab.heard();
+
+    // A run ending after skills change emits the new list before idle Status.
+    catalog.borrow_mut().insert(
+        Some("/b".to_owned()),
+        vec![
+            skill("bake", "Bakes sourdough"),
+            skill("brew", "Brews coffee"),
+        ],
+    );
+    lab.client.borrow_mut().types.clear();
+    lab.ask("r2", "second");
+    let types = lab.client.borrow().types.clone();
+    let skills_at: Vec<_> = types
+        .iter()
+        .enumerate()
+        .filter_map(|(at, kind)| (kind == "skills").then_some(at))
+        .collect();
+    assert_eq!(skills_at.len(), 2, "{types:?}");
+    let last_position = types.iter().rposition(|kind| kind == "position").unwrap();
+    let last_status = types.iter().rposition(|kind| kind == "status").unwrap();
+    assert!(
+        last_position < skills_at[0] && skills_at[1] < last_status,
+        "{types:?}"
+    );
+    let heard = lab.heard();
+    let updated = heard
+        .iter()
+        .filter(|message| message["type"] == "skills")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        updated,
+        [&json!({
+            "type": "skills",
+            "skills": [
+                {"name": "bake", "description": "Bakes sourdough"},
+                {"name": "brew", "description": "Brews coffee"},
+            ],
+        })]
+    );
+
+    // Another run without skill changes suppresses duplicates again.
+    lab.client.borrow_mut().types.clear();
+    lab.ask("r3", "third");
+    assert!(
+        !lab.client
+            .borrow()
+            .types
+            .iter()
+            .any(|kind| kind == "skills"),
+        "{:?}",
+        lab.client.borrow().types
+    );
+
+    // Reopening after a crash re-emits current skills right after Opened.
+    let after = lab.client.borrow().after;
+    lab.machine.crash();
+    lab.machine.release_disk();
+    let reopened = Lab::start_with(lab.machine, Rc::default(), [], Some(provider()));
+    reopened.send(json!({
+        "type": "open",
+        "protocol": VERSION,
+        "after": after,
+        "setup": with_cwd("/b", None),
+    }));
+    assert_eq!(
+        reopened.client.borrow().types[..4],
+        ["opened", "opened", "skills", "skills"]
+    );
+    assert_eq!(
+        reopened.heard()[1],
+        json!({
+            "type": "skills",
+            "skills": [
+                {"name": "bake", "description": "Bakes sourdough"},
+                {"name": "brew", "description": "Brews coffee"},
+            ],
+        })
+    );
 }

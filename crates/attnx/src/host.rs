@@ -8,7 +8,7 @@ use attnx_codemode::CodeMode;
 use attnx_models::{
     Answer, Anthropic, CallError, Model, OpenAi, OpenCode, Provider, Request, Source,
 };
-use attnx_tools::{bash, bash_with_background, file_tools, project_sections};
+use attnx_tools::{bash, bash_with_background, file_tools, project_sections, project_skills};
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, ready};
 
@@ -249,7 +249,7 @@ fn with_tools(host: Host, background: Background) -> Host {
     for section in coding_sections().into_iter().chain(of_project) {
         host = host.section(section);
     }
-    host
+    host.skills(project_skills(Rc::new(LocalFiles)))
 }
 
 /// Adds the tools of the MCP servers.

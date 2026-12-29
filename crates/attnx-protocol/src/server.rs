@@ -1,13 +1,13 @@
 use std::pin::pin;
 
-use attnx_agent::{Agent, Compact, Conversation, Input, Settings};
+use attnx_agent::{Agent, Compact, Conversation, Input, Settings, Skill};
 use attnx_kernel::{Delivery, SessionError, SubmissionProgress};
 use futures::future::{Either, pending, select};
 use futures::stream::FuturesUnordered;
 use futures::{Stream, StreamExt};
 
 use crate::view::{View, asking};
-use crate::wire::{BesideEnd, Command, Message, Setup, VERSION};
+use crate::wire::{BesideEnd, Command, Item, Message, Setup, VERSION};
 
 const EVERY_TOOL: &str = "*";
 
@@ -37,10 +37,13 @@ pub async fn serve(
         conversation: chat.id(),
         models: agent.models(),
     });
+    let mut last_skills = None;
+    emit_skills(&chat, &mut last_skills, &send).await?;
     let talk = async {
         let mut questions = FuturesUnordered::new();
         loop {
             let mut asked = None;
+            let mut refresh_skills = false;
             let news = {
                 let answer = async {
                     match questions.next().await {
@@ -56,7 +59,10 @@ pub async fn serve(
                             asked = Some(ask_beside(&chat, request, question));
                             Ok(Vec::new())
                         }
-                        Ok(command) => obey(agent, &chat, command).await,
+                        Ok(command) => {
+                            refresh_skills = matches!(command, Command::Configure { .. });
+                            obey(agent, &chat, command).await
+                        }
                         Err(error) => Err(error),
                     },
                     Either::Right((Either::Left((news, _)) | Either::Right((news, _)), _)) => news,
@@ -64,7 +70,21 @@ pub async fn serve(
             };
             questions.extend(asked);
             match news {
-                Ok(news) => news.into_iter().for_each(&send),
+                Ok(news) => {
+                    refresh_skills |= news.iter().any(|message| {
+                        matches!(
+                            message,
+                            Message::Item {
+                                item: Item::End(_),
+                                ..
+                            }
+                        )
+                    });
+                    news.into_iter().for_each(&send);
+                    if refresh_skills {
+                        emit_skills(&chat, &mut last_skills, &send).await?;
+                    }
+                }
                 Err(SessionError::Rejected(why)) => refuse(why),
                 Err(ended) => return Err(ended),
             }
@@ -221,6 +241,21 @@ async fn obey(
 
 fn rejected<T>(why: impl Into<String>) -> Result<T, SessionError> {
     Err(SessionError::Rejected(why.into()))
+}
+
+async fn emit_skills(
+    chat: &Conversation,
+    last_skills: &mut Option<Vec<Skill>>,
+    send: &impl Fn(Message),
+) -> Result<(), SessionError> {
+    let skills = chat.skills().await?;
+    if last_skills.as_ref() != Some(&skills) {
+        send(Message::Skills {
+            skills: skills.clone(),
+        });
+        *last_skills = Some(skills);
+    }
+    Ok(())
 }
 
 async fn configure(agent: &Agent, chat: &Conversation, setup: Setup) -> Result<(), SessionError> {

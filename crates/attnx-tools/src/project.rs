@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use attnx_agent::{Section, SectionText, Settings};
+use attnx_agent::{Section, SectionText, Settings, Skill, SkillList};
 use futures::{FutureExt, TryStreamExt};
 use serde::Deserialize;
 
@@ -29,6 +29,28 @@ pub fn project_sections(files: Rc<dyn Files>) -> [Section; 2] {
             async move { skills(&*files, settings.cwd.as_deref()).await }.boxed_local()
         }),
     ]
+}
+
+/// Lists the skills of the user and the project, including those the user must name.
+pub fn project_skills(files: Rc<dyn Files>) -> impl Fn(&Settings) -> SkillList + 'static {
+    move |settings| {
+        let files = files.clone();
+        let cwd = settings.cwd.clone();
+        async move {
+            find_skills(&*files, cwd.as_deref())
+                .await
+                .into_iter()
+                .map(|skill| {
+                    let description = skill.description();
+                    Skill {
+                        name: skill.name,
+                        description,
+                    }
+                })
+                .collect()
+        }
+        .boxed_local()
+    }
 }
 
 async fn rules(files: &dyn Files, cwd: Option<&str>) -> String {
@@ -81,18 +103,26 @@ async fn folders(files: &dyn Files, cwd: Option<&str>) -> Vec<String> {
     }
 }
 
-struct Skill {
+struct FoundSkill {
     name: String,
     path: String,
     about: Result<About, String>,
 }
 
-impl Skill {
+impl FoundSkill {
     /// So does one whose start cannot be read, because it could ask for that there.
     fn waits_for_its_name(&self) -> bool {
         self.about
             .as_ref()
             .map_or(true, |about| about.waits_for_its_name)
+    }
+
+    fn description(&self) -> String {
+        self.about
+            .iter()
+            .flat_map(|about| about.description.split_whitespace())
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -104,7 +134,7 @@ struct About {
     waits_for_its_name: bool,
 }
 
-async fn skills(files: &dyn Files, cwd: Option<&str>) -> String {
+async fn find_skills(files: &dyn Files, cwd: Option<&str>) -> Vec<FoundSkill> {
     let mut places = folders(files, cwd).await;
     // The closest one counts of two that have the same name.
     places.reverse();
@@ -113,7 +143,7 @@ async fn skills(files: &dyn Files, cwd: Option<&str>) -> String {
         .map(|folder| format!("{folder}/{SKILLS_OF_FOLDER}"))
         .collect();
     places.extend(files.resolve(None, SKILLS_OF_USER).await);
-    let mut skills: Vec<Skill> = Vec::new();
+    let mut skills: Vec<FoundSkill> = Vec::new();
     for place in places {
         let mut names = files.list(&place).await.unwrap_or_default();
         names.sort();
@@ -127,9 +157,14 @@ async fn skills(files: &dyn Files, cwd: Option<&str>) -> String {
                 Err(FileError::NotFound) => continue,
                 Err(error) => Err(error.to_string()),
             };
-            skills.push(Skill { name, path, about });
+            skills.push(FoundSkill { name, path, about });
         }
     }
+    skills
+}
+
+async fn skills(files: &dyn Files, cwd: Option<&str>) -> String {
+    let skills = find_skills(files, cwd).await;
     let (named, free): (Vec<_>, Vec<_>) =
         skills.iter().partition(|skill| skill.waits_for_its_name());
     if skills.is_empty() {
@@ -140,19 +175,16 @@ async fn skills(files: &dyn Files, cwd: Option<&str>) -> String {
          it, as in /name, read its file before you start, and do as it says. Paths in it start \
          from its folder.\n",
     );
-    for Skill { name, path, about } in free {
-        let description = about
-            .iter()
-            .flat_map(|about| about.description.split_whitespace());
-        let description = description.collect::<Vec<_>>().join(" ");
-        text += &format!("\n- {name} ({path}): {description}");
+    for skill in free {
+        let description = skill.description();
+        text += &format!("\n- {} ({}): {description}", skill.name, skill.path);
     }
     if !named.is_empty() {
         text += "\n\nRead one of these only when the user names it:\n";
     }
-    for Skill { name, path, about } in named {
-        text += &format!("\n- {name} ({path})");
-        if let Err(error) = about {
+    for skill in named {
+        text += &format!("\n- {} ({})", skill.name, skill.path);
+        if let Err(error) = &skill.about {
             text += &format!(": its description cannot be read, {error}");
         }
     }
