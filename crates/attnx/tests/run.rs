@@ -612,3 +612,104 @@ fn a_run_that_fails_says_why_and_can_go_on() {
     let output = place.run(&service, None);
     assert_eq!(text(&output.stdout), "Hello.\n");
 }
+
+#[test]
+fn a_model_gets_only_the_advice_that_applies_to_it() {
+    let batch = "Every answer that calls tools is a full model turn";
+
+    // 1. GPT-6+ on OpenAI gets the advice, switching to GPT-5.5 removes it, and switching back restores it.
+    let openai_place = Place::new();
+    let service = Service::new([
+        whole([said("First.")]),
+        whole([said("Second.")]),
+        whole([said("Third.")]),
+    ]);
+    let run_openai = |model: &str, prompt: &str| {
+        let output = openai_place
+            .attnx(&service, Some(prompt))
+            .args(["--model", model])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        service.requests.recv().unwrap()
+    };
+    let first = run_openai("openai/gpt-6.3-astra", "one");
+    let setup = told(&first)[0];
+    assert!(
+        setup.contains("<advice>") && setup.contains(batch),
+        "{setup}"
+    );
+
+    let second = run_openai("openai/gpt-5.6-luna", "two");
+    let [_, removed] = told(&second)[..] else {
+        panic!("{second}");
+    };
+    assert!(
+        removed.contains("From here on, there is no <advice>."),
+        "{removed}"
+    );
+
+    let third = run_openai("openai/gpt-6.3-astra", "three");
+    let [_, _, restored] = told(&third)[..] else {
+        panic!("{third}");
+    };
+    assert!(
+        restored.contains("From here on, this is <advice>:") && restored.contains(batch),
+        "{restored}"
+    );
+
+    // 2. GPT-6+ on opencode-go gets the advice, while deepseek-v4.1-flash on opencode-go does not.
+    let go_service = Service::new([whole([said("Luna.")]), whole([said("DeepSeek.")])]);
+    let run_go = |model: &str| {
+        let go_place = Place::new();
+        service::catalog::install(&go_place.path("home"));
+        let output = go_place
+            .attnx(&go_service, Some("go"))
+            .env_remove("OPENAI_API_KEY")
+            .env("OPENCODE_API_KEY", "shared")
+            .env("ATTNX_OPENCODE_URL", go_service.url.trim_end_matches("/v1"))
+            .args(["--model", model])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        go_service.requests.recv().unwrap()
+    };
+    let luna = run_go("opencode-go/gpt-6-luna");
+    assert!(told(&luna)[0].contains(batch), "{luna}");
+
+    let deepseek = run_go("opencode-go/deepseek-v4.1-flash");
+    let system = told(&deepseek)[0];
+    assert!(
+        !system.contains("<advice>") && !system.contains(batch),
+        "{system}"
+    );
+
+    // 3. Anthropic Claude models do not get the GPT-6+ advice.
+    let claude_place = Place::new();
+    let claude_done = Reply::Whole(vec![
+        json!({"type": "message_start", "message": {"id": "msg_1"}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "Hi."}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+        json!({"type": "message_stop"}),
+    ]);
+    let claude_service = Service::new([claude_done]);
+    let output = claude_place
+        .attnx(&claude_service, Some("go"))
+        .env_remove("OPENAI_API_KEY")
+        .env("ANTHROPIC_API_KEY", "secret key")
+        .env(
+            "ANTHROPIC_BASE_URL",
+            claude_service.url.trim_end_matches("/v1"),
+        )
+        .args(["--model", "anthropic/claude-opus-5-6"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let claude_req = claude_service.requests.recv().unwrap();
+    let claude_sys = claude_req["system"][0]["text"].as_str().unwrap();
+    assert!(
+        !claude_sys.contains("<advice>") && !claude_sys.contains(batch),
+        "{claude_sys}"
+    );
+}
