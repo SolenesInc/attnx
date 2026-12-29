@@ -1,5 +1,6 @@
 //! What an agent keeps beside the entries of a conversation.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -19,6 +20,94 @@ use crate::tail::Tail;
 /// After how many stored changes a document is stored whole again. The live document changes once a
 /// second while work runs, so it never replays more than about a minute of changes.
 const CHANGES: usize = 60;
+
+/// Maximum serialized UTF-8 bytes of one kept value. pi-durable draws the line here too.
+pub const MAX_STORE_VALUE_BYTES: usize = 256 * 1024;
+/// Maximum serialized UTF-8 bytes across all kept values in a conversation. pi-durable draws the
+/// line here too.
+pub const MAX_STORE_BYTES: usize = 1024 * 1024;
+
+/// Values kept across tool calls in a conversation. A fork starts with the values as of its entry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Store {
+    #[serde(default)]
+    pub values: BTreeMap<String, Value>,
+}
+
+impl Store {
+    pub(crate) fn value_bytes(value: &Value) -> usize {
+        serde_json::to_string(value)
+            .expect("serde_json::Value serializes to JSON")
+            .len()
+    }
+
+    fn entry_bytes(key: &str, value: &Value) -> usize {
+        key.len() + Self::value_bytes(value)
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.values
+            .iter()
+            .map(|(key, value)| Self::entry_bytes(key, value))
+            .sum()
+    }
+
+    /// Applies per-key insertions and deletions atomically, leaving `self` unchanged on error.
+    pub fn apply(&mut self, updates: BTreeMap<String, Option<Value>>) -> Result<(), String> {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        for (key, value) in &updates {
+            if let Some(old) = self.values.get(key) {
+                removed += Self::entry_bytes(key, old);
+            }
+            if let Some(value) = value {
+                if key.is_empty() {
+                    return Err("Stored key cannot be empty.".into());
+                }
+                let bytes = Self::value_bytes(value);
+                if bytes > MAX_STORE_VALUE_BYTES {
+                    return Err(format!(
+                        "Stored value for {key:?} is {bytes} bytes, over the {} KiB limit.",
+                        MAX_STORE_VALUE_BYTES / 1024
+                    ));
+                }
+                added += key.len() + bytes;
+            }
+        }
+        let total = self.total_bytes() - removed + added;
+        if total > MAX_STORE_BYTES {
+            return Err(format!(
+                "The store would hold {total} bytes, over the {} KiB limit.",
+                MAX_STORE_BYTES / 1024
+            ));
+        }
+        for (key, value) in updates {
+            match value {
+                Some(value) => {
+                    self.values.insert(key, value);
+                }
+                None => {
+                    self.values.remove(&key);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Document for Store {
+    const KIND: &'static str = "store";
+    const VERSION: u32 = 1;
+    type Of = ConversationId;
+
+    fn place(of: ConversationId) -> Place {
+        Place::conversation(of, History::Rewindable(RewindableFork::AsOf))
+    }
+
+    fn checkpoint(&self, _: &[Op], changes_since_whole: usize) -> bool {
+        self.values.is_empty() || changes_since_whole >= CHANGES
+    }
+}
 
 /// How a conversation works. A fork starts with the settings that its parent had at that entry.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

@@ -2,7 +2,12 @@
 
 mod machine;
 
-use attnx_agent::{Call, Calls, MAX_BYTES, MAX_LINES, NestedCall, Tool, ToolError, ToolOutput};
+use std::collections::BTreeMap;
+
+use attnx_agent::{
+    Call, Calls, MAX_BYTES, MAX_LINES, MAX_STORE_BYTES, MAX_STORE_VALUE_BYTES, NestedCall, Tool,
+    ToolError, ToolOutput,
+};
 use attnx_models::{Part, ToolCall, ToolSpec};
 use attnx_telemetry::ToolCallEnd;
 use futures::FutureExt;
@@ -38,9 +43,15 @@ impl Tool for CodeMode {
                  Call a tool as `await tools.read({{path: \"a.txt\"}})`, with the arguments that it \
                  has as your tool. That returns the output as a string, without images, and throws \
                  an Error when the call fails, also when a command ends with an exit code other \
-                 than 0. Make calls at the same time with `Promise.all`. You get what the program \
-                 returns, and what it writes with console.log: at most the last {MAX_LINES} lines \
-                 or {} KB. The program has no modules, network, files or timers of its own.",
+                 than 0. Make calls at the same time with `Promise.all` or `Promise.allSettled`. \
+                 Keep JSON values across programs in this conversation with `store(key, value)` \
+                 (pass `undefined` to delete; up to {} KiB per value, {} KiB total; saved only \
+                 when the program succeeds) and read them with `load(key)` (returns `undefined` \
+                 if absent; kept values survive compaction). You get what the program returns, \
+                 and what it writes with console.log: at most the last {MAX_LINES} lines or {} KB. \
+                 The program has no modules, network, files or timers of its own.",
+                MAX_STORE_VALUE_BYTES / 1024,
+                MAX_STORE_BYTES / 1024,
                 MAX_BYTES / 1024
             ),
             parameters: json!({
@@ -65,12 +76,20 @@ impl Tool for CodeMode {
             // Two programs that begin at the same time get different numbers.
             let seed = (calls.began_at() << 20) ^ call.number();
             let mut notes = Vec::new();
-            let end = match Machine::new(&code, &tools, calls.began_at(), seed) {
-                Ok(machine) => follow(machine, call, &mut calls, &mut notes).await,
-                Err(why) => Err(why),
-            };
+            let (end, store_updates) =
+                match Machine::new(&code, &tools, calls.start_values(), calls.began_at(), seed) {
+                    Ok(mut machine) => {
+                        let end = follow(&mut machine, call, &mut calls, &mut notes).await;
+                        let updates = match &end {
+                            Ok(_) => machine.take_store_updates(),
+                            Err(_) => BTreeMap::new(),
+                        };
+                        (end, updates)
+                    }
+                    Err(why) => (Err(why), BTreeMap::new()),
+                };
             calls.stop().await?;
-            result(end, call, &calls, notes).await
+            result(end, store_updates, call, &calls, notes).await
         }
         .boxed_local()
     }
@@ -78,7 +97,7 @@ impl Tool for CodeMode {
 
 /// Runs the program to its end, and collects what the tools say about their output.
 async fn follow(
-    mut machine: Machine,
+    machine: &mut Machine,
     call: &Call<'_>,
     calls: &mut Calls<'_>,
     notes: &mut Vec<String>,
@@ -117,6 +136,7 @@ async fn follow(
 /// What the model gets.
 async fn result(
     end: Result<Option<String>, String>,
+    store_updates: BTreeMap<String, Option<Value>>,
     call: &Call<'_>,
     calls: &Calls<'_>,
     said: Vec<String>,
@@ -156,6 +176,7 @@ async fn result(
         content: text.map(Part::text).into_iter().collect(),
         notes,
         is_error,
+        store_updates,
         ..ToolOutput::default()
     })
 }

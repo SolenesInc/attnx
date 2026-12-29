@@ -1,11 +1,12 @@
 //! The engine that runs a program. Nothing outside this file knows which one it is.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use attnx_agent::{MAX_STORE_BYTES, MAX_STORE_VALUE_BYTES};
 use psychoscript::{
     Clock, ClockProvider, CompileOptions, CompiledModule, Diagnostic, DiagnosticKind, HostCtx,
     Limits, LiveSession, ProgramOptions, Root, Runtime, SeededRandom, Val,
@@ -33,8 +34,8 @@ const ARGUMENTS: usize = 16 << 20;
 
 const PRELUDE: &str = include_str!("prelude.js");
 
-/// A program that runs. What it does follows from its code, the tools, the time, the seed and what
-/// it hears, and from nothing else.
+/// A program that runs. What it does follows from its code, the tools, its start values, the time,
+/// the seed and what it hears, and from nothing else.
 pub(crate) struct Machine {
     engine: LiveSession,
     /// The functions of the prelude.
@@ -43,6 +44,101 @@ pub(crate) struct Machine {
     time: Arc<AtomicU64>,
     told: Told,
     open: Rc<RefCell<Open>>,
+    store: Rc<RefCell<StoreState>>,
+}
+
+struct StoreState {
+    values: BTreeMap<String, Value>,
+    entry_bytes: BTreeMap<String, usize>,
+    total_bytes: usize,
+    touched: BTreeSet<String>,
+}
+
+impl StoreState {
+    fn from_start(start_values: &BTreeMap<String, Value>) -> Self {
+        let mut entry_bytes = BTreeMap::new();
+        let mut total_bytes = 0usize;
+        for (key, value) in start_values {
+            let bytes = key.len()
+                + serde_json::to_string(value)
+                    .expect("stored value is valid JSON")
+                    .len();
+            entry_bytes.insert(key.clone(), bytes);
+            total_bytes += bytes;
+        }
+        StoreState {
+            values: start_values.clone(),
+            entry_bytes,
+            total_bytes,
+            touched: BTreeSet::new(),
+        }
+    }
+
+    fn delete(&mut self, key: String) {
+        if let Some(old) = self.entry_bytes.remove(&key) {
+            self.total_bytes -= old;
+        }
+        self.values.remove(&key);
+        self.touched.insert(key);
+    }
+
+    fn put(&mut self, key: String, raw: &str) -> Result<(), String> {
+        if key.is_empty() {
+            return Err("Stored key cannot be empty.".into());
+        }
+        if key.len() > MAX_STORE_BYTES {
+            return Err(format!(
+                "The store would hold {} bytes, over the {} KiB limit.",
+                key.len(),
+                MAX_STORE_BYTES / 1024
+            ));
+        }
+        // Reject wildly oversized raw inputs before parsing so a single call cannot amplify
+        // memory past a Durable Object isolate's budget.
+        if raw.len() > MAX_STORE_VALUE_BYTES * 2 {
+            return Err(format!(
+                "Stored value for {key:?} is {} bytes, over the {} KiB limit.",
+                raw.len(),
+                MAX_STORE_VALUE_BYTES / 1024
+            ));
+        }
+        let value: Value =
+            serde_json::from_str(raw).map_err(|error| format!("cannot store {key:?}: {error}"))?;
+        let value_bytes = serde_json::to_string(&value)
+            .expect("parsed JSON value serializes")
+            .len();
+        if value_bytes > MAX_STORE_VALUE_BYTES {
+            return Err(format!(
+                "Stored value for {key:?} is {value_bytes} bytes, over the {} KiB limit.",
+                MAX_STORE_VALUE_BYTES / 1024
+            ));
+        }
+        let new_entry = key.len() + value_bytes;
+        let old_entry = self.entry_bytes.get(&key).copied().unwrap_or(0);
+        let next_total = self.total_bytes - old_entry + new_entry;
+        if next_total > MAX_STORE_BYTES {
+            return Err(format!(
+                "The store would hold {next_total} bytes, over the {} KiB limit.",
+                MAX_STORE_BYTES / 1024
+            ));
+        }
+        self.total_bytes = next_total;
+        self.entry_bytes.insert(key.clone(), new_entry);
+        self.values.insert(key.clone(), value);
+        self.touched.insert(key);
+        Ok(())
+    }
+
+    fn take_updates(&mut self) -> BTreeMap<String, Option<Value>> {
+        let touched = std::mem::take(&mut self.touched);
+        touched
+            .into_iter()
+            .map(|key| {
+                let value = self.values.remove(&key);
+                (key, value)
+            })
+            .collect()
+    }
 }
 
 /// The calls that have no result yet.
@@ -78,7 +174,13 @@ impl ClockProvider for Time {
 
 impl Machine {
     /// Takes the body of an async function. Fails when that is no program.
-    pub fn new(code: &str, tools: &[&str], now: u64, seed: u64) -> Result<Self, String> {
+    pub fn new(
+        code: &str,
+        tools: &[&str],
+        start_values: &BTreeMap<String, Value>,
+        now: u64,
+        seed: u64,
+    ) -> Result<Self, String> {
         let time = Arc::new(AtomicU64::new(now));
         let limits = Limits {
             max_steps: Some(STEPS),
@@ -92,15 +194,16 @@ impl Machine {
             .clock(Time(time.clone()))
             .random(SeededRandom::new(seed));
         let prelude = runtime.compile_module(PRELUDE, "attnx").map_err(why)?;
-        let program = format!("return async (tools) => {{\n{code}\n}};");
+        let program = format!("return (tools, store, load) => async () => {{\n{code}\n}};");
         let options = CompileOptions::new().typescript(true).line_offset(1);
         let program = runtime.compile_module_with(&program, "program", &options);
         let program = program.map_err(why)?;
         let (told, open) = (Told::default(), Rc::default());
+        let store = Rc::new(RefCell::new(StoreState::from_start(start_values)));
         let options = ProgramOptions::default();
         let mut engine = LiveSession::start_boot_only(&runtime, &options).map_err(why)?;
         let roots = engine.enter(|cx| {
-            let roots = set_up(cx, &prelude, &program, tools, (&told, &open));
+            let roots = set_up(cx, &prelude, &program, tools, (&told, &open, &store));
             roots.map_err(|error| cx.format_val(error))
         });
         let (start, hear) = roots.map_err(why)??;
@@ -111,7 +214,13 @@ impl Machine {
             time,
             told,
             open,
+            store,
         })
+    }
+
+    /// Per-key store mutations made by this program.
+    pub fn take_store_updates(&mut self) -> BTreeMap<String, Option<Value>> {
+        self.store.borrow_mut().take_updates()
     }
 
     /// Runs the program until it waits or ends.
@@ -183,7 +292,7 @@ fn set_up<'a>(
     prelude: &CompiledModule,
     program: &CompiledModule,
     tools: &[&str],
-    (told, open): (&Told, &Rc<RefCell<Open>>),
+    (told, open, store): (&Told, &Rc<RefCell<Open>>, &Rc<RefCell<StoreState>>),
 ) -> Result<(Root, Root), Val<'a>> {
     let names: Vec<Val> = tools.iter().map(|name| cx.string(name)).collect();
     let names = cx.array(&names);
@@ -209,10 +318,39 @@ fn set_up<'a>(
         });
         Ok(Val::undefined())
     })?;
+    let put_store = store.clone();
+    let put = cx.local_fn("put", move |cx, args| {
+        let key = text(cx, args.get(0)).unwrap_or_default();
+        match text(cx, args.get(1)) {
+            None => {
+                put_store.borrow_mut().delete(key);
+                Ok(Val::undefined())
+            }
+            Some(raw) => {
+                put_store
+                    .borrow_mut()
+                    .put(key, &raw)
+                    .map_err(|why| cx.error(&why))?;
+                Ok(Val::undefined())
+            }
+        }
+    })?;
+    let get_store = store.clone();
+    let get = cx.local_fn("get", move |cx, args| {
+        let key = text(cx, args.get(0)).unwrap_or_default();
+        let state = get_store.borrow();
+        match state.values.get(&key) {
+            Some(value) => {
+                let raw = serde_json::to_string(value).expect("stored value is valid JSON");
+                Ok(cx.string(&raw))
+            }
+            None => Ok(Val::undefined()),
+        }
+    })?;
     let none = Val::undefined();
     let prelude = cx.eval_compiled(prelude)?;
     let program = cx.eval_compiled(program)?;
-    let bridge = cx.call(prelude, none, &[names, ask, end, program])?;
+    let bridge = cx.call(prelude, none, &[names, ask, end, put, get, program])?;
     let start = cx.get(bridge, "start")?;
     let hear = cx.get(bridge, "hear")?;
     let roots = cx.root(start).zip(cx.root(hear));

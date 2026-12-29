@@ -17,8 +17,9 @@ pub use beside::Beside;
 pub use calls::{Calls, Heard};
 pub use documents::{
     Ask, Attempt, BackgroundCall, CompactionEnd, CompactionReason, CompactionReport, Decision,
-    Inbox, Live, LiveCompaction, LiveRun, Mode, ModelFailure, ModelRef, Note, Queued, Retry,
-    RunFailure, RunReport, Settings, Slot, SlotStatus, Totals,
+    Inbox, Live, LiveCompaction, LiveRun, MAX_STORE_BYTES, MAX_STORE_VALUE_BYTES, Mode,
+    ModelFailure, ModelRef, Note, Queued, Retry, RunFailure, RunReport, Settings, Slot, SlotStatus,
+    Totals,
 };
 pub use host::{Host, Offer, Section, SectionText};
 pub use tail::{MAX_BYTES, MAX_LINES, Tail};

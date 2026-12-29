@@ -28,7 +28,7 @@ Nothing in attnx needs these yet:
 | The hook of a compaction, and settings for when it starts and how much it keeps | A host wants to write the summary itself, or a model needs other numbers |
 | Writes, which are entries that wait for the end of a run, and entries that only people see | A host has something to add that is not a message |
 | Rounds that run one call after the other | A host has a tool that needs it |
-| In code mode: a tool search, namespaces, results with a structure, images and long output in files, a store between programs, and model calls from a program | A model needs one of them for a task that it does today |
+| In code mode: a tool search, namespaces, results with a structure, images and long output in files, and model calls from a program | A model needs one of them for a task that it does today |
 | `maxTurns` | A host wants to limit a run by its number of model calls |
 | A cost worked out from the tokens | A host needs an estimate. `modelCalled` gives the payer and the amounts the provider reports, because the same model can cost money or draw on a plan. The totals hold tokens |
 
@@ -110,6 +110,7 @@ Compaction (`§8.7`):
 | A summary beside the run that fails | Is written again at the next model call above the threshold | Is written again too, but only once. After two failures, or one while the run already waits, the run has a summary written and says why when there is none |
 | A summary beside the run when the host closes the session | Starts again when the session is opened | The same, so a program that opens a long conversation for one short answer at a time pays for the request each time. Neither `attnx run` nor the `status` of `attnx serve` waits for it |
 | What the model knows after a summary of calls that go on in the background | What the summary says | The summary is followed by a list of them, as they are when it is put in place, also after `/compact`. GPT-6 Luna stopped the right commands in 9 of 12 tries with the list, and in 2 of 12 without |
+| What the model knows after a summary of values kept by `codemode` | What the summary says | When values are kept via `store(key, value)`, the summary is followed by the stored keys and their byte sizes, so the model knows what it can `load(key)` |
 | A compaction that someone asks for | Goes on beside the run. Its summary joins as a write once the run has ended | Waits for its turn as a message does, and is a run of its own. It takes the place of a summary that is being written beside the run |
 | What the model reads for a summary | A transcript of the part that goes, with 2,000 characters of each tool result | The conversation as it was sent, with its tools, and one message more, so the provider reads it from its cache. No tool runs. The transcript only when the provider finds the conversation too long |
 | The text that asks for the summary | Its own, which has the last summary carried on. Summaries of a long chat grew to 46,916 characters with it | OpenCode's, which has a text for the first summary, and one for the next that drops what is done |
@@ -123,7 +124,7 @@ Code mode (`§7.6`):
 | What | pi-durable | attnx |
 | --- | --- | --- |
 | The engine | QuickJS, in a sandbox that the host gives, one for Node and one for Cloudflare | PsychoScript, on the thread of the session and the same everywhere. While it computes, nothing else in the session goes on |
-| How a program goes on after a crash | From its start, with a journal of every value that it got from outside, and a check that host and engine are the same | From its start, with the results that it had heard, in the order and at the times at which it had heard them. Nothing else reaches it |
+| How a program goes on after a crash | From its start, with a journal of every value that it got from outside, and a check that host and engine are the same | From its start, with the kept values as they were when it began and the results that it had heard, in the order and at the times at which it had heard them. Nothing else reaches it |
 | A program that makes other calls after a crash than before | Fails | The same. The model hears of the calls that were made |
 | A program whose calls all wait for a person | Is stopped at once, and starts again when one has ended | The same after a second, so a program that decides for the person costs no start |
 | Limits | Those of the sandbox, and a time after which the program itself wants to be stopped | On steps, time and memory between two calls, on 10,000 calls in all, on 16 at once, and on 16 MB of arguments of calls that have no result yet |
@@ -131,6 +132,7 @@ Code mode (`§7.6`):
 | A command that ends with an exit code other than 0 | Returns its output and the exit code | Throws an error with both as its message |
 | What the program gets when an output was cut | The part, and the model hears that it was cut | The same. The model also hears of the other remarks that tools make on their output |
 | The tools in the prompt | Declared in TypeScript | Listed once, as the tools that the model can also call itself |
+| Values kept across programs (`store` / `load`) | 256 KiB per value and 1 MiB total counted in UTF-16 characters; accepts empty keys and `JSON.stringify` coercions; checks the total limit only inside each program | The same limits counted in serialized UTF-8 bytes; rejects empty keys, non-finite numbers, non-plain objects, and `undefined` array elements; re-checks the 1 MiB total at settle time across parallel programs |
 
 The engine is a fork of PsychoScript 0.10.3, `SolenesInc/psychoscript`. The release collects garbage by
 the number of values, so a loop that made and dropped 1 MB of text each turn passed 16 GB. The fork

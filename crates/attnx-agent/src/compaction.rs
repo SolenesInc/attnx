@@ -308,6 +308,9 @@ pub(crate) async fn place(
     if let Some(running) = tool::recall(tx, host, conversation).await? {
         text += &format!("\n\n{running}");
     }
+    if let Some(kept) = tool::recall_store(tx, conversation).await? {
+        text += &format!("\n\n{kept}");
+    }
     let message = Message::User(UserMessage {
         content: vec![Part::text(text)],
         timestamp: tx.now(),

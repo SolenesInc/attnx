@@ -428,3 +428,457 @@ fn a_program_that_takes_all_memory_is_stopped() {
         assert!(result.contains("It held more than 64 MB"), "{result}");
     }
 }
+
+#[test]
+fn values_stored_by_a_program_outlive_it_and_stay_detached() {
+    let first = Turn::call(
+        "p1",
+        "codemode",
+        json!({"code": r#"
+            const shared = { ok: true };
+            store("a", { list: [1, 2], opt: undefined, pair: [shared, shared] });
+            store("n", null);
+            store("cut", "😀x".slice(1));
+            const copy = load("a");
+            copy.list.push(99);
+            return JSON.stringify([load("a").list, load("missing") === undefined, load("cut")]);
+        "#}),
+    );
+    let second = Turn::call(
+        "p2",
+        "codemode",
+        json!({"code": r#"
+            const before = load("a");
+            const nul = load("n");
+            store("a", undefined);
+            return JSON.stringify([before.list, before.pair.length, "opt" in before, nul, load("a") === undefined]);
+        "#}),
+    );
+    let third = Turn::call(
+        "p3",
+        "codemode",
+        json!({"code": r#"
+            return JSON.stringify([load("a") === undefined, load("n"), load("cut")]);
+        "#}),
+    );
+    let lab = Lab::with(with_code_mode, [first, second, third, Turn::say("Done.")]);
+    let id = lab.say("go");
+    assert_eq!(lab.answer(id), "model Done.");
+    let transcript = lab.transcript();
+    assert!(
+        transcript.contains(&"tool#p1 [[1,2],true,\"\u{fffd}x\"]".to_string()),
+        "{transcript:?}"
+    );
+    assert!(
+        transcript.contains(&"tool#p2 [[1,2],2,false,null,true]".to_string()),
+        "{transcript:?}"
+    );
+    assert!(
+        transcript.contains(&"tool#p3 [true,null,\"\u{fffd}x\"]".to_string()),
+        "{transcript:?}"
+    );
+}
+
+#[test]
+fn store_enforces_json_and_size_limits_without_losing_prior_values() {
+    let code = r#"
+        const fails = (fn) => {
+            try { fn(); return null; } catch (error) { return error.message; }
+        };
+        store("keep", "original");
+        const badKeys = [
+            fails(() => store("", 1)),
+            fails(() => store(123, 1)),
+            fails(() => load(123)),
+        ];
+        let deep = [];
+        for (let i = 0; i < 200; i += 1) deep = [deep];
+        const badValues = [
+            fails(() => store("x", NaN)),
+            fails(() => store("x", Infinity)),
+            fails(() => store("x", -Infinity)),
+            fails(() => store("x", 1n)),
+            fails(() => store("x", () => {})),
+            fails(() => store("x", Symbol("s"))),
+            fails(() => store("x", new Set([1]))),
+            fails(() => store("x", new Map())),
+            fails(() => store("x", /re/)),
+            fails(() => store("x", new Date())),
+            fails(() => store("x", [1, undefined])),
+            fails(() => store("x", deep)),
+        ];
+        // Multibyte UTF-8: 132,000 'é' chars are 264,000 bytes (> 256 KiB) despite JS .length < 256 KiB.
+        const tooBig = fails(() => store("keep", "é".repeat(132_000)));
+        const stillKeep = load("keep");
+
+        const chunk = "a".repeat(240_000);
+        store("k1", chunk);
+        store("k2", chunk);
+        store("k3", chunk);
+        store("k4", chunk);
+        const overTotal = fails(() => store("k5", "b".repeat(100_000)));
+        const k4Intact = load("k4").length === 240_000;
+        store("k1", undefined);
+        store("k5", "b".repeat(100_000));
+        const k5Saved = load("k5").length === 100_000;
+        return JSON.stringify({
+            allBadKeys: badKeys.every(Boolean),
+            allBadValues: badValues.every(Boolean),
+            tooBig: Boolean(tooBig && tooBig.includes("256 KiB")),
+            stillKeep,
+            overTotal: Boolean(overTotal && overTotal.includes("1024 KiB")),
+            k4Intact,
+            k5Saved,
+        });
+    "#;
+    let out = result_of(code);
+    assert_eq!(
+        out,
+        r#"tool#p {"allBadKeys":true,"allBadValues":true,"tooBig":true,"stillKeep":"original","overTotal":true,"k4Intact":true,"k5Saved":true}"#
+    );
+}
+
+#[test]
+fn failed_and_aborted_programs_store_nothing() {
+    let seed = Turn::call(
+        "p1",
+        "codemode",
+        json!({"code": r#"store("k", "initial"); return "ok""#}),
+    );
+    let fail = Turn::call(
+        "p2",
+        "codemode",
+        json!({"code": r#"store("k", "broken"); store("extra", 1); throw new Error("boom")"#}),
+    );
+    let check_after_fail = Turn::call(
+        "p3",
+        "codemode",
+        json!({"code": r#"return JSON.stringify([load("k"), load("extra") === undefined])"#}),
+    );
+    let slow = Turn::call(
+        "p4",
+        "codemode",
+        json!({"code": r#"store("k", "aborted"); await tools.nap({text: "long", takes: 100})"#}),
+    );
+    let check_after_abort = Turn::call(
+        "p5",
+        "codemode",
+        json!({"code": r#"return JSON.stringify([load("k"), load("extra") === undefined])"#}),
+    );
+    let lab = Lab::with(
+        with_code_mode,
+        [
+            seed,
+            fail,
+            check_after_fail,
+            Turn::say("After fail."),
+            slow,
+            check_after_abort,
+            Turn::say("After abort."),
+        ],
+    );
+    let id1 = lab.say("first");
+    assert_eq!(lab.answer(id1), "model After fail.");
+    let id2 = lab.say("abort me");
+    lab.machine.run(lab.chat().abort()).unwrap();
+    lab.machine.work();
+    assert_eq!(lab.why(id2).0, "aborted");
+    let id3 = lab.say("check");
+    assert_eq!(lab.answer(id3), "model After abort.");
+    let transcript = lab.transcript();
+    assert!(
+        transcript.contains(&r#"tool#p3 ["initial",true]"#.to_string()),
+        "{transcript:?}"
+    );
+    assert!(
+        transcript.contains(&r#"tool#p5 ["initial",true]"#.to_string()),
+        "{transcript:?}"
+    );
+}
+
+#[test]
+fn parallel_programs_merge_independent_keys_and_enforce_total_limit() {
+    let both = Turn::call(
+        "p1",
+        "codemode",
+        json!({"code": r#"await tools.nap({text: "p1", takes: 10}); store("a", 1); return "p1""#}),
+    )
+    .and_call(
+        "p2",
+        "codemode",
+        json!({"code": r#"await tools.nap({text: "p2", takes: 20}); store("b", 2); return "p2""#}),
+    );
+    let read_both = Turn::call(
+        "p3",
+        "codemode",
+        json!({"code": r#"return JSON.stringify([load("a"), load("b")])"#}),
+    );
+    let heavy = |prefix: &str, takes: u64| {
+        format!(
+            r#"await tools.nap({{text: "{prefix}", takes: {takes}}}); const v = "x".repeat(200_000); store("{prefix}1", v); store("{prefix}2", v); store("{prefix}3", v); return "{prefix}""#
+        )
+    };
+    let race = Turn::call("p4", "codemode", json!({"code": heavy("a", 10)})).and_call(
+        "p5",
+        "codemode",
+        json!({"code": heavy("b", 20)}),
+    );
+    let check = Turn::call(
+        "p6",
+        "codemode",
+        json!({"code": r#"return JSON.stringify([Boolean(load("a1")), Boolean(load("b1"))])"#}),
+    );
+    let lab = Lab::with(
+        with_code_mode,
+        [both, read_both, race, check, Turn::say("Done.")],
+    );
+    let id = lab.say("go");
+    for _ in 0..4 {
+        lab.pass(10);
+    }
+    assert_eq!(lab.answer(id), "model Done.");
+    let transcript = lab.transcript();
+    assert!(
+        transcript.contains(&"tool#p3 [1,2]".to_string()),
+        "{transcript:?}"
+    );
+    let p4 = transcript
+        .iter()
+        .find(|line| line.starts_with("tool#p4"))
+        .unwrap();
+    let p5 = transcript
+        .iter()
+        .find(|line| line.starts_with("tool#p5"))
+        .unwrap();
+    assert_eq!(p4, "tool#p4 a");
+    assert!(
+        p5.starts_with("tool#p5 error") && p5.contains("Could not save stored values"),
+        "{p5}"
+    );
+    assert!(
+        transcript.contains(&"tool#p6 [true,false]".to_string()),
+        "{transcript:?}"
+    );
+}
+
+#[test]
+fn a_program_waiting_for_approval_across_crashes_replays_from_its_start_values() {
+    let seed = Turn::call(
+        "p0",
+        "codemode",
+        json!({"code": r#"store("v", "before"); return "seeded""#}),
+    );
+    let parallel = Turn::call(
+        "p1",
+        "codemode",
+        json!({"code": r#"
+            const seen = load("v");
+            const heard = await tools.nap({ text: seen });
+            store("from_p1", `${seen}:${heard}`);
+            return heard;
+        "#}),
+    )
+    .and_call(
+        "p2",
+        "codemode",
+        json!({"code": r#"store("v", "changed_by_p2"); return "updated""#}),
+    );
+    let verify = Turn::call(
+        "p3",
+        "codemode",
+        json!({"code": r#"return JSON.stringify([load("v"), load("from_p1")])"#}),
+    );
+    let mut lab = Lab::with(with_code_mode, [seed, parallel]);
+    lab.configure(|settings| settings.free_tools = Some(vec!["codemode".into()]));
+    let id = lab.say("go");
+    // p2 has already updated Store to "changed_by_p2"; p1 sleeps waiting on approval for nap("before").
+    for _ in 0..3 {
+        lab.pass(1000);
+        lab = lab.crash([verify.clone(), Turn::say("Done.")]);
+    }
+    lab.pass(1000);
+    assert_eq!(decide(&lab, Decision::Allow), Delivery::Delivered);
+    assert_eq!(lab.answer(id), "model Done.");
+    let transcript = lab.transcript();
+    assert!(
+        transcript.contains(&r#"tool#p3 ["changed_by_p2","before:before"]"#.to_string()),
+        "{transcript:?}"
+    );
+    assert_eq!(log(&lab), ["before began"]);
+}
+
+#[test]
+fn a_fork_sees_the_kept_values_as_of_its_entry() {
+    let first = Turn::call(
+        "p1",
+        "codemode",
+        json!({"code": r#"store("stage", 1); return "one""#}),
+    );
+    let second = Turn::call(
+        "p2",
+        "codemode",
+        json!({"code": r#"store("stage", 2); store("extra", true); return "two""#}),
+    );
+    let check_parent = Turn::call(
+        "p3",
+        "codemode",
+        json!({"code": r#"return JSON.stringify([load("stage"), load("extra")])"#}),
+    );
+    let check_fork = Turn::call(
+        "p4",
+        "codemode",
+        json!({"code": r#"return JSON.stringify([load("stage"), load("extra") === undefined])"#}),
+    );
+    let lab = Lab::with(
+        with_code_mode,
+        [first, Turn::say("First."), second, Turn::say("Second.")],
+    );
+    let id1 = lab.say("one");
+    assert_eq!(lab.answer(id1), "model First.");
+    let at_first = lab.entries().last().unwrap().id;
+    let id2 = lab.say("two");
+    assert_eq!(lab.answer(id2), "model Second.");
+
+    lab.model.add([check_parent, Turn::say("Parent.")]);
+    let id3 = lab.say("parent");
+    assert_eq!(lab.answer(id3), "model Parent.");
+    assert!(lab.transcript().contains(&"tool#p3 [2,true]".to_string()));
+
+    let fork = lab.fork(at_first);
+    lab.model.add([check_fork, Turn::say("Fork.")]);
+    let fork_id = lab.machine.run(fork.submit(Input::text("fork"))).unwrap();
+    lab.machine.work();
+    lab.machine.run(fork.wait_for(fork_id)).unwrap();
+    let fork_entries = lab.machine.run(fork.entries(None)).unwrap();
+    let fork_lines: Vec<String> = fork_entries
+        .into_iter()
+        .flat_map(|entry| entry.model.unwrap_or_default())
+        .map(|message| line(&serde_json::from_value(message).unwrap()))
+        .collect();
+    assert!(
+        fork_lines.contains(&"tool#p4 [1,true]".to_string()),
+        "{fork_lines:?}"
+    );
+}
+
+#[test]
+fn compaction_lists_kept_keys_and_values_survive_it() {
+    let seed = Turn::call(
+        "p1",
+        "codemode",
+        json!({"code": r#"store("beta", "hello"); store("alpha", [1, 2, 3]); return "saved""#}),
+    );
+    let verify = Turn::call(
+        "p2",
+        "codemode",
+        json!({"code": r#"return JSON.stringify([load("alpha"), load("beta")])"#}),
+    );
+    let lab = Lab::with(
+        with_code_mode,
+        [
+            seed,
+            Turn::say("Saved."),
+            Turn::say("Long."),
+            Turn::say("The summary."),
+            verify,
+            Turn::say("Loaded."),
+        ],
+    );
+    let id1 = lab.say("save");
+    assert_eq!(lab.answer(id1), "model Saved.");
+    let id2 = lab.say(&"x".repeat(90_000));
+    assert_eq!(lab.answer(id2), "model Long.");
+    let compact = lab
+        .machine
+        .run(lab.chat().compact(Compact::default()))
+        .unwrap();
+    lab.machine.work();
+    lab.machine.run(lab.chat().wait_for(compact)).unwrap();
+    let id3 = lab.say("load again");
+    assert_eq!(lab.answer(id3), "model Loaded.");
+
+    let seen = lab.seen();
+    let summary = seen
+        .iter()
+        .find(|line| line.contains("</summary>"))
+        .unwrap();
+    assert!(
+        summary.contains(
+            "Values kept in the codemode store (read with `load(key)`):\n\
+             - alpha (7 bytes)\n\
+             - beta (7 bytes)"
+        ),
+        "{summary}"
+    );
+    assert!(
+        lab.transcript()
+            .contains(&r#"tool#p2 [[1,2,3],"hello"]"#.to_string()),
+        "{:?}",
+        lab.transcript()
+    );
+}
+
+#[test]
+fn programs_can_shadow_store_and_load_and_handle_many_writes_and_bounded_compaction_recall() {
+    // 1. User code can declare top-level `const store` / `const load` without colliding.
+    assert_eq!(
+        result_of("const store = 1; const load = 2; return store + load"),
+        "tool#p 3"
+    );
+
+    // 2. Many writes in a loop stay linear and fast, and compaction recall stays bounded.
+    let fill = Turn::call(
+        "p1",
+        "codemode",
+        json!({"code": r#"
+            for (let i = 0; i < 2000; i += 1) store(`k${String(i).padStart(4, "0")}`, i);
+            store("z".repeat(400), "long-key");
+            return "filled";
+        "#}),
+    );
+    let check = Turn::call(
+        "p2",
+        "codemode",
+        json!({"code": r#"return JSON.stringify([load("k1999"), load("z".repeat(400))])"#}),
+    );
+    let lab = Lab::with(
+        with_code_mode,
+        [
+            fill,
+            Turn::say("Filled."),
+            Turn::say("Long."),
+            Turn::say("The summary."),
+            check,
+            Turn::say("Checked."),
+        ],
+    );
+    let id1 = lab.say("fill");
+    assert_eq!(lab.answer(id1), "model Filled.");
+    let id2 = lab.say(&"x".repeat(90_000));
+    assert_eq!(lab.answer(id2), "model Long.");
+    let compact = lab
+        .machine
+        .run(lab.chat().compact(Compact::default()))
+        .unwrap();
+    lab.machine.work();
+    lab.machine.run(lab.chat().wait_for(compact)).unwrap();
+    let id3 = lab.say("check");
+    assert_eq!(lab.answer(id3), "model Checked.");
+
+    let seen = lab.seen();
+    let summary = seen
+        .iter()
+        .find(|line| line.contains("</summary>"))
+        .unwrap();
+    assert!(summary.contains("- k0000 (1 bytes)"), "{summary}");
+    assert!(summary.contains("- k0049 (2 bytes)"), "{summary}");
+    assert!(!summary.contains("- k0050 "), "{summary}");
+    assert!(summary.contains("- … and 1951 more keys"), "{summary}");
+    assert!(summary.len() < 4_000, "recall too large: {}", summary.len());
+    assert!(
+        lab.transcript()
+            .contains(&r#"tool#p2 [1999,"long-key"]"#.to_string()),
+        "{:?}",
+        lab.transcript()
+    );
+}

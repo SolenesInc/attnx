@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::pending;
 use std::pin::pin;
 
@@ -12,7 +12,7 @@ use futures::future::{Either, select, select_all};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::documents::{Live, Slot};
+use crate::documents::{Live, Slot, Store};
 use crate::tool::{At, Call, Found, NestedCall, ToolError, ToolInput, ToolTask};
 
 /// How many calls of one tool run at once. On 24 cores, 1,000 reads took 5.4 s one by one, 0.9 s with
@@ -69,6 +69,9 @@ struct Journal {
     /// anything that can follow from it: before a call begins or is stopped, and before the tool
     /// waits.
     heard: Vec<(usize, u64)>,
+    /// The conversation's kept values when this call began, read again on every replay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    start_values: BTreeMap<String, Value>,
 }
 
 impl Journal {
@@ -98,11 +101,18 @@ impl<'a> Calls<'a> {
     pub(crate) async fn of(call: &'a Call<'a>) -> Result<Self, SessionError> {
         let session = call.run.session();
         let journal = session.snapshot::<Journal>(call.run.id()).await?;
-        let journal = journal.unwrap_or_else(|| Journal {
-            began_at: session.now(),
-            calls: Vec::new(),
-            heard: Vec::new(),
-        });
+        let journal = match journal {
+            Some(journal) => journal,
+            None => {
+                let store = session.snapshot::<Store>(call.run.conversation()).await?;
+                Journal {
+                    began_at: session.now(),
+                    calls: Vec::new(),
+                    heard: Vec::new(),
+                    start_values: store.map(|store| store.values).unwrap_or_default(),
+                }
+            }
+        };
         Ok(Calls {
             call,
             made: 0,
@@ -117,6 +127,11 @@ impl<'a> Calls<'a> {
     /// When the tool began, in milliseconds since 1970. A crash does not change it.
     pub fn began_at(&self) -> u64 {
         self.journal.began_at
+    }
+
+    /// The conversation's kept values when this call began. A crash or sleep does not change them.
+    pub fn start_values(&self) -> &BTreeMap<String, Value> {
+        &self.journal.start_values
     }
 
     /// Makes a call, which begins with the next `hear`, or later when many others run.

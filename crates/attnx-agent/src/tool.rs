@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::pin::pin;
 use std::rc::Rc;
 
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::calls::{Calls, stop_calls_of};
-use crate::documents::{Ask, BackgroundCall, Decision, Live, Note, Settings, SlotStatus};
+use crate::documents::{Ask, BackgroundCall, Decision, Live, Note, Settings, SlotStatus, Store};
 use crate::host::Host;
 use crate::progress::show_while;
 use crate::runs;
@@ -104,6 +105,10 @@ pub struct ToolOutput {
     /// The call has more to do in the background, where `Tool::go_on` gets this.
     #[serde(skip)]
     pub goes_on: Option<Value>,
+    /// Per-key updates (`Some(value)` to set, `None` to delete) applied atomically to the
+    /// conversation's kept-value store when the call finishes with `ToolCallEnd::Done`.
+    #[serde(skip)]
+    pub store_updates: BTreeMap<String, Option<Value>>,
 }
 
 /// Why a tool has no result.
@@ -508,14 +513,37 @@ impl ToolTask {
         &self,
         run: &Run<Self>,
         asked: &ToolCall,
-        output: ToolOutput,
-        end: ToolCallEnd,
+        mut output: ToolOutput,
+        mut end: ToolCallEnd,
         milliseconds: u64,
     ) -> Result<(), TaskError> {
-        let new = output.clone();
+        let updates = std::mem::take(&mut output.store_updates);
         let mut has_started = false;
         run.commit(async |tx| {
-            let stored = store(tx, run.record(), run.input(), asked, new, end).await?;
+            if end == ToolCallEnd::Done && !updates.is_empty() {
+                let applied = match tx.existing_doc::<Store>(run.conversation()).await? {
+                    Some(kept) => kept.apply(updates),
+                    None if updates.values().any(Option::is_some) => {
+                        let mut fresh = Store::default();
+                        match fresh.apply(updates) {
+                            Ok(()) => {
+                                tx.doc(run.conversation(), || fresh).await?;
+                                Ok(())
+                            }
+                            Err(why) => Err(why),
+                        }
+                    }
+                    None => Ok(()),
+                };
+                if let Err(why) = applied {
+                    output
+                        .notes
+                        .push(format!("Could not save stored values: {why}"));
+                    output.is_error = true;
+                    end = ToolCallEnd::Failed;
+                }
+            }
+            let stored = store(tx, run.record(), run.input(), asked, output.clone(), end).await?;
             let Stored { result, started } = stored;
             has_started = started;
             Ok::<_, SessionError>(match end {
@@ -707,6 +735,34 @@ pub(crate) async fn recall(
             _ => name,
         };
         text += &format!("\n- {id}: {what}");
+    }
+    Ok(Some(text))
+}
+
+/// How many kept keys and bytes per key name are listed after a summary, so a store with many
+/// small keys or a huge key name cannot overflow the compacted context.
+const RECALLED_KEYS: usize = 50;
+const RECALLED_KEY_BYTES: usize = 200;
+
+/// What the model reads after a summary about values kept in the store. None when it is empty.
+pub(crate) async fn recall_store(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+) -> Result<Option<String>, SessionError> {
+    let store = tx.existing_doc::<Store>(conversation).await?;
+    let Some(store) = store.filter(|store| !store.values.is_empty()) else {
+        return Ok(None);
+    };
+    let mut text = "Values kept in the codemode store (read with `load(key)`):".to_owned();
+    for (key, value) in store.values.iter().take(RECALLED_KEYS) {
+        let shown = match key.len() > RECALLED_KEY_BYTES {
+            true => format!("{}…", &key[..key.floor_char_boundary(RECALLED_KEY_BYTES)]),
+            false => key.clone(),
+        };
+        text += &format!("\n- {shown} ({} bytes)", Store::value_bytes(value));
+    }
+    if store.values.len() > RECALLED_KEYS {
+        text += &format!("\n- … and {} more keys", store.values.len() - RECALLED_KEYS);
     }
     Ok(Some(text))
 }
