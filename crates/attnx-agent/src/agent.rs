@@ -378,7 +378,23 @@ impl Conversation {
             let live = tx.existing_doc::<Live>(self.id).await?;
             let running = live.map(|live| live.background.clone()).unwrap_or_default();
             let running = running.into_iter().map(|call| (call, ToolCallEnd::Aborted));
-            let calls = ended.into_iter().chain(running);
+            let queued_hear: Vec<_> = tx
+                .existing_doc::<Inbox>(self.id)
+                .await?
+                .map(|inbox| {
+                    inbox
+                        .items
+                        .iter()
+                        .filter_map(|item| match &item.ask {
+                            Ask::Hear {
+                                background, end, ..
+                            } => Some((background.clone(), *end)),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let calls = ended.into_iter().chain(queued_hear).chain(running);
             let fork = tx.fork_conversation(self.id, at, None).await?;
             for (call, end) in calls.filter(|(call, _)| call.id.0 < at.0) {
                 runs::tell_gone(tx, fork, call, end).await?;

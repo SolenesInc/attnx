@@ -196,7 +196,7 @@ pub(crate) async fn place_messages(
     Ok(inputs)
 }
 
-async fn place(
+pub(crate) async fn place(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
     item: Queued,

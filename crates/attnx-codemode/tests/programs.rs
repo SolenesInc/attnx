@@ -751,6 +751,52 @@ fn stop_parent_before_and_after_move_and_stop_program_scope() {
     assert!(lab.agents(true)[0].archived);
     // Parent was STILL not woken!
     assert_eq!(main_reqs(), reqs_before_stop);
+
+    // --- D: Stop foreground program leaves an active parent approval with the SAME call ID `"c"`
+    // untouched, and releases the launcher so the model hears the program was aborted! ---
+    let lab = Lab::with(
+        with_movable,
+        [
+            Turn::call(
+                "p",
+                "codemode",
+                json!({ "code": "return await tools.echo({ text: 'nested-c' })" }),
+            )
+            .and_call("c", "echo", json!({ "text": "parent-c-live" })),
+            Turn::say("model saw aborted program and approved c"),
+        ],
+    );
+    free_codemode_and_agent(&lab);
+    lab.say("parallel");
+    let fg_host = programs_of(&lab, lab.chat().id())[0].task;
+    let parent_c_hold = live_of(&lab, lab.chat().id())
+        .tools
+        .iter()
+        .find(|s| s.call == "c" && s.status == SlotStatus::Asking)
+        .unwrap()
+        .task;
+    let nested_hold = programs_of(&lab, lab.chat().id())[0].slots[0].task;
+    assert_ne!(parent_c_hold, nested_hold);
+
+    // Stop the foreground program while parent's "c" is STILL asking!
+    assert!(lab.machine.run(lab.chat().stop_program(fg_host)).unwrap());
+    lab.machine.work();
+    // Nested hold is closed, while parent's "c" approval is STILL alive and runs once!
+    assert_eq!(
+        lab.machine
+            .run(lab.chat().decide(nested_hold, Decision::Allow))
+            .unwrap(),
+        Delivery::Closed
+    );
+    allow_on(&lab, lab.chat().id(), parent_c_hold);
+    assert_eq!(log(&lab), vec!["parent-c-live began"]);
+    let tx = lab.transcript();
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#p error") && l.contains("codemode was aborted")),
+        "{tx:?}"
+    );
+    assert!(tx.iter().any(|l| l == "tool#c parent-c-live"), "{tx:?}");
 }
 
 // =========================================================================
@@ -1206,6 +1252,19 @@ fn stop_preview_and_group_stop_preserve_personal_turns_require_shared_confirmati
     lab.machine.work();
     let personal_hold = lab.asking(shared);
 
+    // Fresh preview during the later personal turn MUST exclude the personal turn!
+    let preview_during_personal = lab
+        .machine
+        .run(lab.agent.preview_stop(StopScope::Program {
+            conversation: lab.chat().id(),
+            program: host,
+        }))
+        .unwrap();
+    assert!(
+        preview_during_personal.agents.is_empty(),
+        "later personal turn must be excluded from fresh preview: {preview_during_personal:?}"
+    );
+
     // Preview of P (or stale StopSelection) MUST NOT include or touch the later personal turn!
     let stale_res = lab
         .machine
@@ -1443,6 +1502,48 @@ fn would_cycle_sees_moved_programs_and_program_reports_survive_parent_stop_and_f
     assert!(
         lab.seen().iter().any(|l| l.contains("important-result")),
         "next model turn must see preserved background report: {:?}",
+        lab.seen()
+    );
+
+    // --- C: Detached program report (`Ask::Hear`) also survives parent run FAILURE (`modelError`) ---
+    let lab = Lab::with(
+        with_movable,
+        [
+            Turn::call(
+                "bg",
+                "codemode",
+                json!({
+                    "code": "return await tools.echo({ text: 'after-parent-fail' })",
+                    "background": true,
+                    "description": "survives failure"
+                }),
+            ),
+            Turn::say("started bg"),
+            nap("n", "failing-round", 50),
+            Turn::default().and_fail(CallError::lasting("provider down")),
+            Turn::say("recovered after failure"),
+        ],
+    );
+    lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "nap".into()]));
+    lab.say("turn 1");
+    let host = programs_of(&lab, lab.chat().id())[0].task;
+    let bg_hold = asking_in_conversation(&lab, lab.chat().id());
+
+    let turn2 = lab.say("turn 2");
+    allow_on(&lab, lab.chat().id(), bg_hold);
+    lab.pass(50);
+    assert_eq!(lab.why(turn2).0, "modelError");
+    let tx = lab.transcript();
+    assert!(
+        tx.iter().any(
+            |l| l.contains(&format!("background as {host}")) && l.contains("after-parent-fail")
+        ),
+        "detached program report must survive parent modelError via is_notice: {tx:?}"
+    );
+    lab.say("turn 3 recover");
+    assert!(
+        lab.seen().iter().any(|l| l.contains("after-parent-fail")),
+        "next turn after failure must see preserved background report: {:?}",
         lab.seen()
     );
 }
@@ -1898,7 +1999,17 @@ fn session_close_with_active_and_moved_programs_resumes_cleanly_without_repeatin
                 && l.contains("bg-once+worker answer")),
         "{main_hist:?}"
     );
-    // Nonrepeatable effects ran ONCE each!
+    // Nonrepeatable effects AND earlier journaled calls ran ONCE each!
+    assert_eq!(
+        resumed
+            .record
+            .tools
+            .borrow()
+            .iter()
+            .filter(|s| s.as_str() == "bg-once began")
+            .count(),
+        1
+    );
     assert_eq!(
         resumed
             .record
@@ -2315,5 +2426,706 @@ fn invalid_launch_args_compaction_recall_and_failed_or_stopped_programs_save_not
         lab.transcript().iter().any(|l| l == "tool#chk safe"),
         "{:?}",
         lab.transcript()
+    );
+}
+
+// =========================================================================
+// 8. Adversarial Review Regression Tests (R1–R10)
+// =========================================================================
+
+#[test]
+fn r1_family_stop_preview_includes_unbound_agents_respects_selection_and_drains_subagent_inbox() {
+    // Part A: `preview_stop(StopScope::Family)` must include freshly spawned deferred-binding
+    // subagents whose `Live` doc does not exist yet.
+    let lab = RoutedLab::new_with(
+        AgentBinding::Deferred,
+        [
+            (
+                "main",
+                vec![
+                    Turn::call(
+                        "sp",
+                        "agent",
+                        json!({ "name": "Unbound", "task": "[actor:Unbound] never run" }),
+                    ),
+                    Turn::say("main done"),
+                ],
+            ),
+            ("Unbound", vec![Turn::say("BUG ran")]),
+        ],
+    );
+    lab.configure(|s| s.free_tools = None);
+    lab.say("spawn unbound");
+    let unbound = id_of(&lab.agents(false)[0]);
+    let preview = lab
+        .machine
+        .run(lab.agent.preview_stop(StopScope::Family {
+            root: lab.chat().id(),
+        }))
+        .unwrap();
+    assert!(
+        preview.agents.iter().any(|a| a.conversation == unbound),
+        "StopScope::Family preview must include pre-queue unbound agent without Live doc: {preview:?}"
+    );
+
+    // Part B: `stop_with_agents(StopScope::Family)` must respect `selection.agents` (leaving
+    // unselected subagents and their Anchors alive), AND when a subagent IS selected, must drain
+    // its queued Inbox so `Generation::abort -> start_next` does NOT launch a new turn!
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "sA",
+                    "agent",
+                    json!({ "name": "Alpha", "task": "[actor:Alpha] hold" }),
+                )
+                .and_call(
+                    "sB",
+                    "agent",
+                    json!({ "name": "Beta", "task": "[actor:Beta] hold" }),
+                ),
+                Turn::say("main idle"),
+            ],
+        ),
+        (
+            "Alpha",
+            vec![
+                Turn::call("a1", "echo", json!({ "text": "a-hold" })),
+                Turn::say("BUG Alpha restarted queued turn after family stop"),
+            ],
+        ),
+        (
+            "Beta",
+            vec![
+                Turn::call("b1", "echo", json!({ "text": "b-hold" })),
+                Turn::say("Beta survived unselected"),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "agent".into()]));
+    lab.say("spawn two");
+    let agents = lab.agents(false);
+    let alpha = id_of(agents.iter().find(|a| a.name == "Alpha").unwrap());
+    let beta = id_of(agents.iter().find(|a| a.name == "Beta").unwrap());
+    let _a_hold = lab.asking(alpha);
+    let b_hold = lab.asking(beta);
+
+    // Queue a second user message on Alpha while Alpha is busy!
+    lab.machine
+        .run(
+            lab.agent
+                .conversation(alpha)
+                .submit(Input::text("queued on alpha")),
+        )
+        .unwrap();
+    lab.machine.work();
+
+    let preview = lab
+        .machine
+        .run(lab.agent.preview_stop(StopScope::Family {
+            root: lab.chat().id(),
+        }))
+        .unwrap();
+    let alpha_prev = preview
+        .agents
+        .iter()
+        .find(|a| a.conversation == alpha)
+        .expect("Alpha in family preview");
+
+    // Select ONLY Alpha (leave Beta unselected!).
+    let res = lab
+        .machine
+        .run(lab.agent.stop_with_agents(StopSelection {
+            scope: StopScope::Family {
+                root: lab.chat().id(),
+            },
+            agents: vec![ConfirmedAgentStop {
+                conversation: alpha,
+                operation: alpha_prev.operation.clone(),
+                allow_shared: true,
+            }],
+        }))
+        .unwrap();
+    lab.machine.work();
+    assert_eq!(res.stopped_agents, vec![alpha]);
+
+    // Alpha must NOT have restarted its queued message!
+    let alpha_hist = lab.history(alpha);
+    assert!(
+        !alpha_hist.iter().any(|l| l.contains("BUG Alpha restarted")),
+        "Alpha must not restart queued turn after confirmed Family stop: {alpha_hist:?}"
+    );
+    // Unselected Beta MUST still be alive with its hold intact and finish cleanly!
+    assert_eq!(lab.asking(beta), b_hold);
+    lab.allow(beta, b_hold);
+    assert_eq!(
+        lab.history(beta).last().unwrap(),
+        "model Beta survived unselected"
+    );
+}
+
+#[test]
+fn r2_group_stop_does_not_silence_unstopped_intermediate_sender() {
+    // Program P -> Alpha (shared with User) -> detached send to Beta.
+    // Stopping P + Beta while skipping Alpha (`allow_shared: false`) must NOT silence Beta's
+    // stop report back to Alpha!
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "p",
+                    "codemode",
+                    json!({
+                        "code": r#"return await tools.agent({ name: "Alpha", task: "[actor:Alpha] spawn beta", wait: true })"#,
+                        "background": true
+                    }),
+                ),
+                Turn::say("main idle"),
+            ],
+        ),
+        (
+            "Alpha",
+            vec![
+                Turn::call(
+                    "sb",
+                    "agent",
+                    json!({ "name": "Beta", "task": "[actor:Beta] hold" }),
+                )
+                .and_call("a1", "echo", json!({ "text": "alpha-r1" })),
+                Turn::call("a2", "echo", json!({ "text": "alpha-r2" })),
+                Turn::say("alpha done"),
+                Turn::say("alpha heard beta stopped"),
+            ],
+        ),
+        (
+            "Beta",
+            vec![
+                Turn::call("bh", "echo", json!({ "text": "beta-hold" })),
+                Turn::say("beta never finishes"),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "agent".into()]));
+    lab.say("go");
+    let host = lab.live(lab.chat().id()).programs[0].task;
+    let agents = lab.agents(false);
+    let alpha = id_of(agents.iter().find(|a| a.name == "Alpha").unwrap());
+    let beta = id_of(agents.iter().find(|a| a.name == "Beta").unwrap());
+    let a1_hold = lab.asking(alpha);
+    let _b_hold = lab.asking(beta);
+
+    // User steers Alpha while a1 is asking; approve a1 so User joins Alpha's SAME turn, and a2 holds!
+    lab.machine
+        .run(
+            lab.agent
+                .conversation(alpha)
+                .submit(Input::text("user steer").steer()),
+        )
+        .unwrap();
+    lab.allow(alpha, a1_hold);
+    let a2_hold = lab.asking(alpha);
+
+    let preview = lab
+        .machine
+        .run(lab.agent.preview_stop(StopScope::Program {
+            conversation: lab.chat().id(),
+            program: host,
+        }))
+        .unwrap();
+    let alpha_prev = preview
+        .agents
+        .iter()
+        .find(|a| a.conversation == alpha)
+        .expect("Alpha in preview");
+    let beta_prev = preview
+        .agents
+        .iter()
+        .find(|a| a.conversation == beta)
+        .expect("Beta in preview");
+    assert!(alpha_prev.other_senders.contains(&StopSender::User));
+
+    // Confirm Beta, but pass allow_shared: false for Alpha so Alpha stays running!
+    let res = lab
+        .machine
+        .run(lab.agent.stop_with_agents(StopSelection {
+            scope: StopScope::Program {
+                conversation: lab.chat().id(),
+                program: host,
+            },
+            agents: vec![
+                ConfirmedAgentStop {
+                    conversation: alpha,
+                    operation: alpha_prev.operation.clone(),
+                    allow_shared: false,
+                },
+                ConfirmedAgentStop {
+                    conversation: beta,
+                    operation: beta_prev.operation.clone(),
+                    allow_shared: false,
+                },
+            ],
+        }))
+        .unwrap();
+    lab.machine.work();
+    assert_eq!(res.stopped_agents, vec![beta]);
+
+    // Finish Alpha's active turn -> Alpha MUST hear `[agent: Beta stopped]` because Alpha was NOT stopped!
+    lab.allow(alpha, a2_hold);
+    let alpha_hist = lab.history(alpha);
+    assert!(
+        alpha_hist
+            .iter()
+            .any(|l| l.contains("[agent: Beta stopped]")),
+        "unstopped Alpha must receive stop report for Beta: {alpha_hist:?}"
+    );
+}
+
+#[test]
+fn r3_stopping_pending_request_does_not_abort_unrelated_active_schema_turn() {
+    // Subagent Worker runs an unrelated schema-constrained turn (attempt 1 without reply -> needs
+    // corrective attempt 2). Meanwhile Program P2 queues a follow-up request on Worker.
+    // Stopping P2 + Worker's PendingRequests must NOT bump StopsDoc(Worker) or abort the schema turn!
+    let schema = json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"],
+        "additionalProperties": false
+    });
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "p1",
+                    "codemode",
+                    json!({
+                        "code": format!(
+                            r#"return await tools.agent({{ name: "Worker", task: "[actor:Worker] schema task", wait: true, schema: {} }})"#,
+                            schema
+                        ),
+                        "background": true
+                    }),
+                ),
+                Turn::say("started p1"),
+                Turn::call(
+                    "p2",
+                    "codemode",
+                    json!({
+                        "code": r#"return await tools.agent({ action: "send", to: "Worker", message: "[actor:Worker] queued from p2", wait: true })"#,
+                        "background": true
+                    }),
+                ),
+                Turn::say("started p2"),
+                Turn::say("main heard p1 schema result"),
+            ],
+        ),
+        (
+            "Worker",
+            vec![
+                Turn::call("wh", "echo", json!({ "text": "worker-hold" })),
+                Turn::say("plain text attempt 1"),
+                Turn::call("rep", "reply", json!({ "ok": true })),
+                Turn::say("replied attempt 2"),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "agent".into(), "reply".into()]));
+    lab.say("turn 1");
+    let p1 = lab.live(lab.chat().id()).programs[0].task;
+    let worker = id_of(&lab.agents(false)[0]);
+    let w_hold = lab.asking(worker);
+
+    lab.say("turn 2");
+    let p2 = lab
+        .live(lab.chat().id())
+        .programs
+        .iter()
+        .find(|p| p.task != p1)
+        .unwrap()
+        .task;
+
+    // Preview stopping p2 -> sees Worker with PendingRequests (NOT ActiveTurn!).
+    let preview = lab
+        .machine
+        .run(lab.agent.preview_stop(StopScope::Program {
+            conversation: lab.chat().id(),
+            program: p2,
+        }))
+        .unwrap();
+    let w_prev = preview
+        .agents
+        .iter()
+        .find(|a| a.conversation == worker)
+        .expect("Worker pending request in p2 preview");
+    assert!(matches!(
+        w_prev.operation,
+        StopOperation::PendingRequests { .. }
+    ));
+
+    // Stop p2 + Worker's PendingRequests!
+    let res = lab
+        .machine
+        .run(lab.agent.stop_with_agents(StopSelection {
+            scope: StopScope::Program {
+                conversation: lab.chat().id(),
+                program: p2,
+            },
+            agents: vec![ConfirmedAgentStop {
+                conversation: worker,
+                operation: w_prev.operation.clone(),
+                allow_shared: false,
+            }],
+        }))
+        .unwrap();
+    lab.machine.work();
+    assert_eq!(res.stopped_agents, vec![worker]);
+
+    // Now allow Worker's active turn hold -> attempt 1 ends in plain text -> corrective attempt 2
+    // MUST run and return `{"result":{"ok":true}}` to p1 (NOT falsely aborted as stopped)!
+    lab.allow(worker, w_hold);
+    let main_hist = lab.history(lab.chat().id());
+    assert!(
+        main_hist
+            .iter()
+            .any(|l| l.contains(&format!("background as {p1}"))
+                && l.contains(r#"{"result":{"ok":true}}"#)),
+        "p1's unrelated schema turn must complete corrective reply after p2 pending stop: {main_hist:?}"
+    );
+}
+
+#[test]
+fn r4_nested_goes_on_inside_background_program_runs_and_keeps_origin_generation() {
+    let lab = Lab::with(
+        with_movable,
+        [
+            Turn::call(
+                "bg",
+                "codemode",
+                json!({
+                    "code": r#"
+                        const first = await tools.echo({ text: "gate" });
+                        const started = await tools.echo({ text: "bg-job", goes_on: 50 });
+                        return `${first}:${started}`;
+                    "#,
+                    "background": true,
+                    "description": "nested goes_on"
+                }),
+            ),
+            Turn::say("main idle"),
+            Turn::say("heard program"),
+            Turn::say("heard nested bg-job"),
+        ],
+    );
+    free_codemode_and_agent(&lab);
+    lab.say("go");
+    assert_eq!(lab.transcript().last().unwrap(), "model main idle");
+    let orig_gen = programs_of(&lab, lab.chat().id())[0].generation;
+
+    // Approve both nested echo calls while parent `Live.run` is None!
+    let hold1 = asking_in_conversation(&lab, lab.chat().id());
+    allow_on(&lab, lab.chat().id(), hold1);
+    let hold2 = asking_in_conversation(&lab, lab.chat().id());
+    allow_on(&lab, lab.chat().id(), hold2);
+
+    // The nested `goes_on` background task MUST have started and finish when clock advances!
+    lab.pass(50);
+    let tx = lab.transcript();
+    assert!(
+        tx.iter().any(|l| l.contains("later bg-job")),
+        "nested goes_on inside detached program must run and deliver its result: {tx:?}"
+    );
+    let bg_gen = lab.entries().into_iter().find_map(|e| match Note::of(&e) {
+        Some(Note::Background { background, .. }) if background.name == "echo" => {
+            Some(background.generation)
+        }
+        _ => None,
+    });
+    assert_eq!(
+        bg_gen,
+        Some(orig_gen),
+        "nested goes_on must keep the program's original generation"
+    );
+}
+
+#[test]
+fn r5_turn_stop_preview_finds_legacy_codemode_skips_self_and_lists_subagent_fg_programs() {
+    // Part A: Non-movable (legacy) codemode spawning an agent MUST appear in StopScope::Turn!
+    let lab = Lab::with(
+        |h| h.tool(CodeMode).with_agents(AgentBinding::Immediate),
+        [
+            Turn::call(
+                "cm",
+                "codemode",
+                json!({ "code": r#"return await tools.agent({ name: "LegacyChild", task: "hold", wait: true })"# }),
+            ),
+            call("c", "child-hold"),
+        ],
+    );
+    free_codemode_and_agent(&lab);
+    lab.say("go");
+    let child = id_of(
+        &lab.machine
+            .run(lab.agent.agents(lab.chat().id(), false))
+            .unwrap()[0],
+    );
+    let preview = lab
+        .machine
+        .run(lab.agent.preview_stop(StopScope::Turn {
+            conversation: lab.chat().id(),
+        }))
+        .unwrap();
+    assert!(
+        preview.agents.iter().any(|a| a.conversation == child),
+        "StopScope::Turn preview must include subagents spawned by legacy codemode: {preview:?}"
+    );
+
+    // Part B: StopScope::Turn on subagent A must NOT include A itself when sibling B messages A,
+    // and MUST include matched subagent B's foreground program in `preview.programs`!
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "sA",
+                    "agent",
+                    json!({ "name": "Alpha", "task": "[actor:Alpha] ping beta" }),
+                )
+                .and_call(
+                    "sB",
+                    "agent",
+                    json!({ "name": "Beta", "task": "[actor:Beta] ready" }),
+                ),
+                Turn::say("main idle"),
+            ],
+        ),
+        (
+            "Alpha",
+            vec![
+                Turn::call(
+                    "askB",
+                    "agent",
+                    json!({ "action": "send", "to": "Beta", "message": "[actor:Beta] run fg program", "wait": true }),
+                ),
+                Turn::say("alpha done"),
+            ],
+        ),
+        (
+            "Beta",
+            vec![
+                Turn::say("beta ready"),
+                Turn::call(
+                    "bp",
+                    "codemode",
+                    json!({
+                        "code": r#"
+                            await tools.agent({ action: "send", to: "Alpha", message: "[actor:Alpha] back-ping" });
+                            return await tools.echo({ text: "beta-fg-hold" });
+                        "#
+                    }),
+                ),
+                Turn::say("beta done"),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "agent".into()]));
+    lab.say("go");
+    let agents = lab.agents(false);
+    let alpha = id_of(agents.iter().find(|a| a.name == "Alpha").unwrap());
+    let beta = id_of(agents.iter().find(|a| a.name == "Beta").unwrap());
+    let beta_prog = lab.live(beta).programs[0].task;
+
+    let preview = lab
+        .machine
+        .run(lab.agent.preview_stop(StopScope::Turn {
+            conversation: alpha,
+        }))
+        .unwrap();
+    assert!(
+        !preview.agents.iter().any(|a| a.conversation == alpha),
+        "StopScope::Turn(Alpha) must never include Alpha itself in preview.agents: {preview:?}"
+    );
+    assert!(
+        preview.programs.iter().any(|p| p.task == beta_prog),
+        "StopScope::Turn(Alpha) must include matched Beta's foreground program in preview.programs: {preview:?}"
+    );
+}
+
+#[test]
+fn r6_background_program_context_fork_while_parent_idle_copies_history_and_store() {
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "seed",
+                    "codemode",
+                    json!({ "code": "store('secret', 'from-parent'); return 'seeded'" }),
+                ),
+                Turn::say("turn 1 done"),
+                Turn::call(
+                    "bg",
+                    "codemode",
+                    json!({
+                        "code": r#"
+                            await tools.echo({ text: "wait-for-idle" });
+                            return await tools.agent({
+                                name: "IdleFork",
+                                task: "[actor:IdleFork] read secret",
+                                context: "fork",
+                                wait: true
+                            });
+                        "#,
+                        "background": true
+                    }),
+                ),
+                Turn::say("main now idle"),
+                Turn::say("main got fork answer"),
+            ],
+        ),
+        (
+            "IdleFork",
+            vec![
+                Turn::call(
+                    "rd",
+                    "codemode",
+                    json!({ "code": "return String(load('secret'))" }),
+                ),
+                Turn::say("fork read done"),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "agent".into()]));
+    lab.say("turn 1");
+    lab.say("turn 2");
+    assert!(
+        lab.live(lab.chat().id()).run.is_none(),
+        "parent must be idle"
+    );
+
+    let hold = lab.asking(lab.chat().id());
+    lab.allow(lab.chat().id(), hold);
+    let fork_child = id_of(&lab.agents(false)[0]);
+    let child_hist = lab.history(fork_child);
+    assert!(
+        child_hist.iter().any(|l| l == "tool#rd from-parent"),
+        "context:fork from idle parent's background program must inherit parent Store & history: {child_hist:?}"
+    );
+}
+
+#[test]
+fn r7_archive_agent_preserves_queued_background_program_notice_in_log() {
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "sp",
+                    "agent",
+                    json!({ "name": "Sub", "task": "[actor:Sub] start" }),
+                ),
+                Turn::say("main idle"),
+            ],
+        ),
+        (
+            "Sub",
+            vec![
+                Turn::call(
+                    "bg",
+                    "codemode",
+                    json!({
+                        "code": "return await tools.echo({ text: 'bg-notice-data' })",
+                        "background": true,
+                        "description": "must not drop"
+                    }),
+                )
+                .and_call(
+                    "slow",
+                    "nap",
+                    json!({ "text": "sub-slow", "takes": 5000 }),
+                ),
+                Turn::say("sub never finishes"),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "agent".into(), "nap".into()]));
+    lab.say("go");
+    let sub = id_of(&lab.agents(false)[0]);
+    let bg_host = lab.live(sub).programs[0].task;
+    let bg_hold = lab.asking(sub);
+
+    // Finish Sub's background program while Sub is still busy on `slow` -> Ask::Hear sits in Inbox(Sub)!
+    lab.allow(sub, bg_hold);
+    // Archive Sub BEFORE `slow` finishes -> Ask::Hear MUST be placed into Sub's log, never dropped!
+    lab.machine
+        .run(lab.agent.archive_agent(lab.chat().id(), sub))
+        .unwrap();
+    lab.machine.work();
+
+    let sub_hist = lab.history(sub);
+    assert!(
+        sub_hist.iter().any(
+            |l| l.contains(&format!("background as {bg_host}")) && l.contains("bg-notice-data")
+        ),
+        "archiving busy agent must preserve queued Ask::Hear notice in log: {sub_hist:?}"
+    );
+}
+
+#[test]
+fn r8_r9_r10_store_conflict_null_roundtrip_and_fork_with_queued_hear() {
+    // R9: StoreConflict with JSON null must round-trip through serde without losing Some(Value::Null)!
+    let conflict = StoreConflict {
+        key: "k".into(),
+        current: Some(serde_json::Value::Null),
+        missing: false,
+        too_large: false,
+        bytes: None,
+        hint: None,
+    };
+    let encoded = serde_json::to_string(&conflict).unwrap();
+    let decoded: StoreConflict = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(
+        decoded.current,
+        Some(serde_json::Value::Null),
+        "StoreConflict::current must preserve Some(Value::Null) on serde round-trip: {encoded}"
+    );
+
+    // R10: Forking while a background program's Ask::Hear is still queued in Inbox (removed from
+    // live.background, not yet an entry) must still emit `tell_gone` on the fork!
+    let lab = Lab::with(
+        with_movable,
+        [
+            Turn::call(
+                "bg",
+                "codemode",
+                json!({
+                    "code": "return await tools.echo({ text: 'queued-hear' })",
+                    "background": true
+                }),
+            ),
+            Turn::say("turn 1 done"),
+            nap("n", "busy-turn", 5000),
+            Turn::say("turn 2 done"),
+        ],
+    );
+    lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "nap".into()]));
+    lab.say("turn 1");
+    let at_turn1 = lab.entries().last().unwrap().id;
+    let bg_hold = asking_in_conversation(&lab, lab.chat().id());
+
+    // Start turn 2 (blocked in nap), then complete bg program so Ask::Hear sits queued in Inbox
+    // (live.background is now empty, and Ask::Hear is not an entry yet!).
+    lab.say("turn 2");
+    allow_on(&lab, lab.chat().id(), bg_hold);
+    assert!(live_of(&lab, lab.chat().id()).background.is_empty());
+
+    let fork = lab.machine.run(lab.chat().fork(at_turn1)).unwrap();
+    let fork_hist = history(&lab, fork.id());
+    assert!(
+        fork_hist
+            .iter()
+            .any(|l| l.contains("does not run any more")),
+        "fork while Ask::Hear is still queued in Inbox must emit tell_gone: {fork_hist:?}"
     );
 }

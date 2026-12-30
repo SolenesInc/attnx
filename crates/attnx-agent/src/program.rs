@@ -272,21 +272,18 @@ pub(crate) async fn apply_store_updates(
     if *end != ToolCallEnd::Done || updates.is_empty() {
         return Ok(());
     }
-    let existing_values = tx
-        .existing_doc::<Store>(conversation)
-        .await?
-        .map(|store| store.values.clone())
-        .unwrap_or_default();
-
+    let existing = tx.existing_doc::<Store>(conversation).await?;
     if let Some(expected) = expected {
-        let conflicts = Store::conflicts(&existing_values, &expected, &updates);
+        let empty = BTreeMap::new();
+        let current_values = existing.as_deref().map(|s| &s.values).unwrap_or(&empty);
+        let conflicts = Store::conflicts(current_values, &expected, &updates);
         if !conflicts.is_empty() {
             record_store_conflict(output, end, conflicts);
             return Ok(());
         }
     }
 
-    let applied = match tx.existing_doc::<Store>(conversation).await? {
+    let applied = match existing {
         Some(kept) => kept.apply(updates),
         None if updates.values().any(Option::is_some) => {
             let mut fresh = Store::default();
@@ -310,6 +307,10 @@ pub(crate) async fn apply_store_updates(
     Ok(())
 }
 
+/// Maximum bytes of `result` repeated inside the conflict JSON note (larger results stay in
+/// `output.content` and `output.details` without being duplicated in `output.notes`).
+const CONFLICT_NOTE_RESULT_LIMIT: usize = 4 * 1024;
+
 fn record_store_conflict(
     output: &mut ToolOutput,
     end: &mut ToolCallEnd,
@@ -324,17 +325,25 @@ fn record_store_conflict(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let payload = json!({
+    let details_payload = json!({
         "saved": false,
         "result": result_text,
         "conflicts": conflicts,
     });
+    let note_payload = if result_text.len() <= CONFLICT_NOTE_RESULT_LIMIT {
+        &details_payload
+    } else {
+        &json!({
+            "saved": false,
+            "conflicts": conflicts,
+        })
+    };
     let summary = match conflicts.as_slice() {
         [only] => format!(
             "Could not save stored values: Key {:?} changed while this program ran. No stored \
              values changed.\n{}",
             only.key,
-            serde_json::to_string(&payload).expect("conflict payload serializes")
+            serde_json::to_string(note_payload).expect("conflict payload serializes")
         ),
         many => {
             let names: Vec<String> = many.iter().map(|c| format!("{:?}", c.key)).collect();
@@ -342,11 +351,11 @@ fn record_store_conflict(
                 "Could not save stored values: Keys {} changed while this program ran. No stored \
                  values changed.\n{}",
                 names.join(", "),
-                serde_json::to_string(&payload).expect("conflict payload serializes")
+                serde_json::to_string(note_payload).expect("conflict payload serializes")
             )
         }
     };
-    output.details = Some(payload);
+    output.details = Some(details_payload);
     output.notes.push(summary);
     output.is_error = true;
     *end = ToolCallEnd::Failed;
@@ -579,8 +588,9 @@ pub(crate) async fn preview_stop(
 ///
 /// Stops only the primary target and the confirmed live agent operations whose `operation`
 /// still matches live state (and whose `allow_shared` is `true` if additional senders share the
-/// turn). Never archives any agent, and preserves later personal turns, personal follow-ups, and
-/// unrelated senders' queued work.
+/// turn). Never archives any agent, never touches `Anchor` tasks, never silences senders that
+/// were not stopped, and preserves later personal turns, personal follow-ups, and unrelated
+/// senders' queued work.
 pub(crate) async fn stop_with_agents(
     session: &Session,
     selection: StopSelection,
@@ -597,7 +607,173 @@ pub(crate) async fn stop_with_agents(
             let mut result = StopResult::default();
             let root = scope_root(tx, selection.scope).await?;
 
-            // 1. Stop the primary scope target.
+            // Phase 1: Validate every confirmed agent selection BEFORE mutating anything, so we
+            // know the exact set of actually-stopped origins (preventing us from silencing or
+            // withdrawing carriers belonging to unstopped/skipped intermediate senders).
+            enum ValidatedAgentStop {
+                ActiveTurn {
+                    conversation: ConversationId,
+                    run_origin: TaskId,
+                    preview: StopAgentPreview,
+                },
+                PendingRequests {
+                    conversation: ConversationId,
+                    submissions: BTreeSet<SubmissionId>,
+                    carriers: BTreeSet<TaskId>,
+                    preview: StopAgentPreview,
+                },
+            }
+
+            let mut validated = Vec::new();
+            let mut handled = BTreeSet::new();
+            for confirmed in selection.agents {
+                if !handled.insert(confirmed.conversation) {
+                    continue;
+                }
+                let Some(current) = fresh_by_agent.get(&confirmed.conversation) else {
+                    result.skipped.push(SkippedStop {
+                        conversation: confirmed.conversation,
+                        reason: SkippedStopReason::Stale,
+                    });
+                    continue;
+                };
+                match (&confirmed.operation, &current.operation) {
+                    (
+                        StopOperation::ActiveTurn { run_origin: want },
+                        StopOperation::ActiveTurn { run_origin: now },
+                    ) if want == now => {
+                        if !current.other_senders.is_empty() && !confirmed.allow_shared {
+                            result.skipped.push(SkippedStop {
+                                conversation: confirmed.conversation,
+                                reason: SkippedStopReason::SharedTurnNeedsSelection,
+                            });
+                            continue;
+                        }
+                        validated.push(ValidatedAgentStop::ActiveTurn {
+                            conversation: confirmed.conversation,
+                            run_origin: *now,
+                            preview: current.clone(),
+                        });
+                    }
+                    (
+                        StopOperation::PendingRequests {
+                            submissions: want_subs,
+                            carriers: want_carriers,
+                        },
+                        StopOperation::PendingRequests {
+                            submissions: now_subs,
+                            carriers: now_carriers,
+                        },
+                    ) => {
+                        let sub_set: BTreeSet<SubmissionId> = want_subs
+                            .iter()
+                            .copied()
+                            .filter(|s| now_subs.contains(s))
+                            .collect();
+                        let carrier_set: BTreeSet<TaskId> = want_carriers
+                            .iter()
+                            .copied()
+                            .filter(|c| now_carriers.contains(c))
+                            .collect();
+                        let has_family_programs =
+                            matches!(selection.scope, StopScope::Family { .. })
+                                && fresh
+                                    .programs
+                                    .iter()
+                                    .any(|p| p.conversation == confirmed.conversation);
+                        if sub_set.is_empty() && carrier_set.is_empty() && !has_family_programs {
+                            result.skipped.push(SkippedStop {
+                                conversation: confirmed.conversation,
+                                reason: SkippedStopReason::Stale,
+                            });
+                            continue;
+                        }
+                        validated.push(ValidatedAgentStop::PendingRequests {
+                            conversation: confirmed.conversation,
+                            submissions: sub_set,
+                            carriers: carrier_set,
+                            preview: current.clone(),
+                        });
+                    }
+                    _ => {
+                        result.skipped.push(SkippedStop {
+                            conversation: confirmed.conversation,
+                            reason: SkippedStopReason::Stale,
+                        });
+                    }
+                }
+            }
+
+            // Compute exact origins actually being stopped (primary + confirmed non-skipped agents).
+            let mut stopped_programs: BTreeSet<TaskId> = BTreeSet::new();
+            let mut stopped_runs: BTreeSet<(ConversationId, TaskId)> = BTreeSet::new();
+            match selection.scope {
+                StopScope::Program {
+                    conversation,
+                    program,
+                } => {
+                    if let Some(live) = tx.existing_doc::<Live>(conversation).await?
+                        && live.programs.iter().any(|p| p.task == program)
+                    {
+                        stopped_programs.insert(program);
+                    }
+                }
+                StopScope::Turn { conversation } => {
+                    if let Some(live) = tx.existing_doc::<Live>(conversation).await? {
+                        if let Some(run) = &live.run {
+                            stopped_runs.insert((conversation, run.origin.unwrap_or(run.task)));
+                        }
+                        for p in &live.programs {
+                            if p.state == ProgramState::Foreground {
+                                stopped_programs.insert(p.task);
+                            }
+                        }
+                    }
+                }
+                StopScope::Family { root } => {
+                    if let Some(live) = tx.existing_doc::<Live>(root).await? {
+                        if let Some(run) = &live.run {
+                            stopped_runs.insert((root, run.origin.unwrap_or(run.task)));
+                        }
+                        for p in &live.programs {
+                            stopped_programs.insert(p.task);
+                        }
+                    }
+                }
+            }
+            for item in &validated {
+                match item {
+                    ValidatedAgentStop::ActiveTurn {
+                        conversation,
+                        run_origin,
+                        ..
+                    } => {
+                        stopped_runs.insert((*conversation, *run_origin));
+                        if let Some(live) = tx.existing_doc::<Live>(*conversation).await? {
+                            for p in &live.programs {
+                                if matches!(selection.scope, StopScope::Family { .. })
+                                    || p.state == ProgramState::Foreground
+                                {
+                                    stopped_programs.insert(p.task);
+                                }
+                            }
+                        }
+                    }
+                    ValidatedAgentStop::PendingRequests { conversation, .. }
+                        if matches!(selection.scope, StopScope::Family { .. }) =>
+                    {
+                        if let Some(live) = tx.existing_doc::<Live>(*conversation).await? {
+                            for p in &live.programs {
+                                stopped_programs.insert(p.task);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Phase 2: Stop the primary scope target (without ever blindly killing unselected
+            // subagents or `Anchor` tasks).
             match selection.scope {
                 StopScope::Program {
                     conversation,
@@ -625,7 +801,11 @@ pub(crate) async fn stop_with_agents(
                             || tx
                                 .existing_doc::<Inbox>(conversation)
                                 .await?
-                                .is_some_and(|inbox| !inbox.items.is_empty());
+                                .is_some_and(|inbox| !inbox.items.is_empty())
+                            || tx
+                                .existing_doc::<CarriersDoc>(conversation)
+                                .await?
+                                .is_some_and(|doc| !doc.pending.is_empty());
                     let stop_count = agents::record_stop(tx, conversation).await?;
                     let aborted_fg = abort_foreground_in_tx(tx, conversation).await?;
                     let aborted_conv = tx.abort_conversation(conversation, false);
@@ -649,100 +829,74 @@ pub(crate) async fn stop_with_agents(
                         || !withdrawn.is_empty();
                 }
                 StopScope::Family { root } => {
-                    let mut stopped_any = false;
-                    for prog in &fresh.programs {
-                        stopped_any |= tx.abort_task(prog.task).await?;
-                    }
-                    let stop_count = agents::record_stop(tx, root).await?;
-                    stopped_any |= !tx.abort_conversation(root, true).is_empty();
-                    let withdrawn = runs::extract_non_notices(tx, root).await?;
-                    for item in &withdrawn {
-                        tx.settle_submission(item.id, runs::unanswered("aborted", None))
-                            .await?;
-                    }
-                    agents::cancel_pending_carriers(tx, root, root, None, "aborted", stop_count)
-                        .await?;
-                    result.stopped_primary = stopped_any || !withdrawn.is_empty();
+                    result.stopped_primary =
+                        stop_conversation_all_work_in_tx(tx, root, root, &BTreeSet::new()).await?;
                 }
             }
 
-            // 2. Stop each explicitly confirmed agent operation whose fresh state still matches.
-            let mut handled = BTreeSet::new();
-            for confirmed in selection.agents {
-                if !handled.insert(confirmed.conversation) {
-                    continue;
-                }
-                let Some(current) = fresh_by_agent.get(&confirmed.conversation) else {
-                    result.skipped.push(SkippedStop {
-                        conversation: confirmed.conversation,
-                        reason: SkippedStopReason::Stale,
-                    });
-                    continue;
-                };
-                let scope_carriers: BTreeSet<TaskId> = current.carriers.iter().copied().collect();
-                match (&confirmed.operation, &current.operation) {
-                    (
-                        StopOperation::ActiveTurn { run_origin: want },
-                        StopOperation::ActiveTurn { run_origin: now },
-                    ) if want == now => {
-                        if !current.other_senders.is_empty() && !confirmed.allow_shared {
-                            result.skipped.push(SkippedStop {
-                                conversation: confirmed.conversation,
-                                reason: SkippedStopReason::SharedTurnNeedsSelection,
-                            });
-                            continue;
-                        }
-                        stop_agent_active_turn_in_tx(
+            // Phase 3: Stop each validated agent operation.
+            let is_family = matches!(selection.scope, StopScope::Family { .. });
+            for item in validated {
+                match item {
+                    ValidatedAgentStop::ActiveTurn {
+                        conversation,
+                        preview,
+                        ..
+                    } => {
+                        let quiet_carriers = carriers_from_stopped_origins(
                             tx,
-                            root,
-                            confirmed.conversation,
-                            &scope_carriers,
+                            &preview.carriers,
+                            &stopped_programs,
+                            &stopped_runs,
                         )
                         .await?;
-                        result.stopped_agents.push(confirmed.conversation);
-                    }
-                    (
-                        StopOperation::PendingRequests {
-                            submissions: want_subs,
-                            carriers: want_carriers,
-                        },
-                        StopOperation::PendingRequests {
-                            submissions: now_subs,
-                            carriers: now_carriers,
-                        },
-                    ) => {
-                        let sub_set: BTreeSet<SubmissionId> = want_subs
-                            .iter()
-                            .copied()
-                            .filter(|s| now_subs.contains(s))
-                            .collect();
-                        let carrier_set: BTreeSet<TaskId> = want_carriers
-                            .iter()
-                            .copied()
-                            .filter(|c| now_carriers.contains(c))
-                            .collect();
-                        if sub_set.is_empty() && carrier_set.is_empty() {
-                            result.skipped.push(SkippedStop {
-                                conversation: confirmed.conversation,
-                                reason: SkippedStopReason::Stale,
-                            });
-                            continue;
+                        if is_family {
+                            stop_conversation_all_work_in_tx(
+                                tx,
+                                root,
+                                conversation,
+                                &quiet_carriers,
+                            )
+                            .await?;
+                        } else {
+                            stop_agent_active_turn_in_tx(tx, root, conversation, &quiet_carriers)
+                                .await?;
                         }
-                        stop_agent_pending_in_tx(
+                        result.stopped_agents.push(conversation);
+                    }
+                    ValidatedAgentStop::PendingRequests {
+                        conversation,
+                        submissions,
+                        carriers,
+                        preview,
+                    } => {
+                        let quiet_carriers = carriers_from_stopped_origins(
                             tx,
-                            root,
-                            confirmed.conversation,
-                            &sub_set,
-                            &carrier_set,
+                            &preview.carriers,
+                            &stopped_programs,
+                            &stopped_runs,
                         )
                         .await?;
-                        result.stopped_agents.push(confirmed.conversation);
-                    }
-                    _ => {
-                        result.skipped.push(SkippedStop {
-                            conversation: confirmed.conversation,
-                            reason: SkippedStopReason::Stale,
-                        });
+                        if is_family {
+                            stop_conversation_all_work_in_tx(
+                                tx,
+                                root,
+                                conversation,
+                                &quiet_carriers,
+                            )
+                            .await?;
+                        } else {
+                            stop_agent_pending_in_tx(
+                                tx,
+                                root,
+                                conversation,
+                                &submissions,
+                                &carriers,
+                                &quiet_carriers,
+                            )
+                            .await?;
+                        }
+                        result.stopped_agents.push(conversation);
                     }
                 }
             }
@@ -752,25 +906,102 @@ pub(crate) async fn stop_with_agents(
         .await
 }
 
-/// Stops an agent's active turn and foreground program hosts, quieting ONLY carriers belonging to
-/// `scope_carriers` and preserving personal follow-ups and unrelated senders' queued work in
-/// `Inbox` (never archiving).
+/// Stops all work belonging directly to `conversation` (its active turn, foreground and background
+/// programs, background shell tasks, queued non-notice inbox items, and pre-queue carriers) WITHOUT
+/// aborting `Anchor` tasks or other conversations.
+async fn stop_conversation_all_work_in_tx(
+    tx: &mut Tx<'_>,
+    root: ConversationId,
+    conversation: ConversationId,
+    quiet_carriers: &BTreeSet<TaskId>,
+) -> Result<bool, SessionError> {
+    let stop_count = agents::record_stop(tx, conversation).await?;
+    agents::quiet_specific_carriers(tx, quiet_carriers).await?;
+    let mut stopped_any = false;
+    let (progs, bgs): (Vec<TaskId>, Vec<TaskId>) = tx
+        .existing_doc::<Live>(conversation)
+        .await?
+        .map(|live| {
+            (
+                live.programs.iter().map(|p| p.task).collect(),
+                live.background.iter().map(|b| b.task).collect(),
+            )
+        })
+        .unwrap_or_default();
+    for task in progs {
+        stopped_any |= tx.abort_task(task).await?;
+    }
+    for task in bgs {
+        stopped_any |= tx.abort_task(task).await?;
+    }
+    stopped_any |= !tx.abort_conversation(conversation, false).is_empty();
+    let withdrawn = runs::extract_non_notices(tx, conversation).await?;
+    for item in &withdrawn {
+        tx.settle_submission(item.id, runs::unanswered("aborted", None))
+            .await?;
+    }
+    stopped_any |= !withdrawn.is_empty();
+    let pending: BTreeSet<TaskId> = tx
+        .existing_doc::<CarriersDoc>(conversation)
+        .await?
+        .map(|doc| doc.pending.iter().map(|p| p.task).collect())
+        .unwrap_or_default();
+    if !pending.is_empty() {
+        agents::cancel_specific_pending_carriers(
+            tx,
+            root,
+            conversation,
+            &pending,
+            quiet_carriers,
+            "aborted",
+            stop_count,
+        )
+        .await?;
+        stopped_any = true;
+    }
+    Ok(stopped_any)
+}
+
+/// Filters `carriers` down to only those whose originating program or run is actually being
+/// stopped, so unstopped senders are never silenced and their queued requests are not withdrawn.
+async fn carriers_from_stopped_origins(
+    tx: &Tx<'_>,
+    carriers: &[TaskId],
+    stopped_programs: &BTreeSet<TaskId>,
+    stopped_runs: &BTreeSet<(ConversationId, TaskId)>,
+) -> Result<BTreeSet<TaskId>, SessionError> {
+    let mut matched = BTreeSet::new();
+    for &carrier_id in carriers {
+        if let Some(input) = carrier_input(tx, carrier_id).await?
+            && carrier_matches_origin(&input, stopped_programs, stopped_runs)
+        {
+            matched.insert(carrier_id);
+        }
+    }
+    Ok(matched)
+}
+
+/// Stops an agent's active turn and foreground program hosts, quieting/withdrawing ONLY carriers
+/// belonging to actually-stopped origins (`stopped_scope_carriers`) and preserving personal
+/// follow-ups and unrelated/unstopped senders' queued work in `Inbox` (never archiving).
 async fn stop_agent_active_turn_in_tx(
     tx: &mut Tx<'_>,
     root: ConversationId,
     target: ConversationId,
-    scope_carriers: &BTreeSet<TaskId>,
+    stopped_scope_carriers: &BTreeSet<TaskId>,
 ) -> Result<(), SessionError> {
     let stop_count = agents::record_stop(tx, target).await?;
-    // Quiet only carriers in scope_carriers so unrelated senders on a shared turn still hear of
-    // the stop.
-    agents::quiet_specific_carriers(tx, scope_carriers).await?;
+    // Quiet only carriers whose sender/program is also being stopped, so unstopped senders
+    // (including skipped intermediate agents or unrelated siblings on a shared turn) still hear
+    // of the stop.
+    agents::quiet_specific_carriers(tx, stopped_scope_carriers).await?;
     abort_foreground_in_tx(tx, target).await?;
     tx.abort_conversation(target, false);
 
-    // Withdraw ONLY queued submissions belonging to `scope_carriers`; keep personal follow-ups
-    // and unrelated senders' queued work in `Inbox` so they run next after `Generation::abort`.
-    let scope_subs = queued_submissions_for_carriers(tx, target, scope_carriers).await?;
+    // Withdraw ONLY queued submissions belonging to `stopped_scope_carriers`; keep personal
+    // follow-ups and unstopped senders' queued work in `Inbox` so they run next after
+    // `Generation::abort`.
+    let scope_subs = queued_submissions_for_carriers(tx, target, stopped_scope_carriers).await?;
     if !scope_subs.is_empty() {
         let inbox = tx.doc(target, Inbox::default).await?;
         let removed: Vec<_> = inbox
@@ -783,12 +1014,13 @@ async fn stop_agent_active_turn_in_tx(
         }
     }
 
-    // Cancel ONLY pre-queue carriers belonging to `scope_carriers`.
+    // Cancel ONLY pre-queue carriers belonging to `stopped_scope_carriers`.
     agents::cancel_specific_pending_carriers(
         tx,
         root,
         target,
-        scope_carriers,
+        stopped_scope_carriers,
+        stopped_scope_carriers,
         "aborted",
         stop_count,
     )
@@ -797,16 +1029,17 @@ async fn stop_agent_active_turn_in_tx(
 }
 
 /// Withdraws only specific queued submissions and cancels specific pre-queue carriers on `target`
-/// without interrupting any active unrelated turn.
+/// without interrupting or mutating `StopsDoc` for any active unrelated turn.
 async fn stop_agent_pending_in_tx(
     tx: &mut Tx<'_>,
     root: ConversationId,
     target: ConversationId,
     submissions: &BTreeSet<SubmissionId>,
     carriers: &BTreeSet<TaskId>,
+    quiet_carriers: &BTreeSet<TaskId>,
 ) -> Result<(), SessionError> {
-    let stop_count = agents::record_stop(tx, target).await?;
-    agents::quiet_specific_carriers(tx, carriers).await?;
+    let stop_count = agents::stop_count_of(tx, target).await?;
+    agents::quiet_specific_carriers(tx, quiet_carriers).await?;
     if !submissions.is_empty() {
         let inbox = tx.doc(target, Inbox::default).await?;
         let removed: Vec<_> = inbox
@@ -814,7 +1047,9 @@ async fn stop_agent_pending_in_tx(
             .extract_if(.., |item| submissions.contains(&item.id))
             .collect();
         for item in removed {
-            if let Some(carrier) = submission_carrier_task(tx, item.id).await? {
+            if let Some(carrier) = submission_carrier_task(tx, item.id).await?
+                && quiet_carriers.contains(&carrier)
+            {
                 let mut one = BTreeSet::new();
                 one.insert(carrier);
                 agents::quiet_specific_carriers(tx, &one).await?;
@@ -824,8 +1059,16 @@ async fn stop_agent_pending_in_tx(
         }
     }
     if !carriers.is_empty() {
-        agents::cancel_specific_pending_carriers(tx, root, target, carriers, "aborted", stop_count)
-            .await?;
+        agents::cancel_specific_pending_carriers(
+            tx,
+            root,
+            target,
+            carriers,
+            quiet_carriers,
+            "aborted",
+            stop_count,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -837,6 +1080,13 @@ async fn scope_root(tx: &Tx<'_>, scope: StopScope) -> Result<ConversationId, Ses
         }
         StopScope::Family { root } => Ok(root),
     }
+}
+
+async fn program_is_live(tx: &Tx<'_>, task_id: TaskId) -> Result<bool, SessionError> {
+    Ok(tx
+        .task(task_id)
+        .await?
+        .is_some_and(|t| !is_terminal(&t) && !t.abort_requested))
 }
 
 /// Computes a fresh `StopPreview` inside `tx`.
@@ -864,8 +1114,9 @@ async fn preview_stop_in_tx(
             conversation,
             program,
         } => {
-            if let Some(live) = tx.existing_doc::<Live>(conversation).await?
+            if let Some(live) = tx.existing_doc::<Live>(conversation).await?.cloned()
                 && let Some(entry) = live.programs.iter().find(|p| p.task == program)
+                && program_is_live(tx, entry.task).await?
             {
                 programs.push(program_preview(conversation, entry));
                 visited_programs.insert(program);
@@ -880,7 +1131,9 @@ async fn preview_stop_in_tx(
                     queue_runs.push((conversation, origin));
                 }
                 for entry in &live.programs {
-                    if entry.state == ProgramState::Foreground {
+                    if entry.state == ProgramState::Foreground
+                        && program_is_live(tx, entry.task).await?
+                    {
                         programs.push(program_preview(conversation, entry));
                         if visited_programs.insert(entry.task) {
                             queue_programs.push(entry.task);
@@ -894,43 +1147,69 @@ async fn preview_stop_in_tx(
             convs.extend(registry.agents.keys().copied());
             let mut agents_out = Vec::new();
             for conv in convs {
-                let Some(live) = tx.existing_doc::<Live>(conv).await?.cloned() else {
-                    continue;
-                };
+                let live = tx
+                    .existing_doc::<Live>(conv)
+                    .await?
+                    .cloned()
+                    .unwrap_or_default();
+                let mut conv_programs = Vec::new();
                 for entry in &live.programs {
-                    programs.push(program_preview(conv, entry));
+                    if program_is_live(tx, entry.task).await? {
+                        let preview = program_preview(conv, entry);
+                        conv_programs.push(preview.clone());
+                        programs.push(preview);
+                    }
                 }
                 if conv != root
                     && let Some(rec) = registry.agents.get(&conv)
                 {
+                    let mut all_carriers = BTreeSet::new();
                     let pending_carriers: Vec<TaskId> = tx
                         .existing_doc::<CarriersDoc>(conv)
                         .await?
                         .map(|doc| doc.pending.iter().map(|p| p.task).collect())
                         .unwrap_or_default();
-                    let queued_subs: Vec<SubmissionId> = tx
+                    all_carriers.extend(pending_carriers.iter().copied());
+
+                    let inbox_items = tx
                         .existing_doc::<Inbox>(conv)
                         .await?
-                        .map(|inbox| inbox.items.iter().map(|i| i.id).collect())
+                        .map(|inbox| inbox.items.clone())
                         .unwrap_or_default();
+                    let mut queued_subs = Vec::new();
+                    for item in &inbox_items {
+                        queued_subs.push(item.id);
+                        if let Some(c) = submission_carrier_task(tx, item.id).await? {
+                            all_carriers.insert(c);
+                        }
+                    }
+
                     if let Some(run) = &live.run {
+                        for &sub_id in &run.inputs {
+                            if let Some(c) = submission_carrier_task(tx, sub_id).await? {
+                                all_carriers.insert(c);
+                            }
+                        }
                         let run_origin = run.origin.unwrap_or(run.task);
                         agents_out.push(StopAgentPreview {
                             conversation: conv,
                             name: rec.name.clone(),
                             operation: StopOperation::ActiveTurn { run_origin },
-                            carriers: pending_carriers,
+                            carriers: all_carriers.into_iter().collect(),
                             other_senders: Vec::new(),
                         });
-                    } else if !queued_subs.is_empty() || !pending_carriers.is_empty() {
+                    } else if !queued_subs.is_empty()
+                        || !pending_carriers.is_empty()
+                        || !conv_programs.is_empty()
+                    {
                         agents_out.push(StopAgentPreview {
                             conversation: conv,
                             name: rec.name.clone(),
                             operation: StopOperation::PendingRequests {
                                 submissions: queued_subs,
-                                carriers: pending_carriers.clone(),
+                                carriers: pending_carriers,
                             },
-                            carriers: pending_carriers,
+                            carriers: all_carriers.into_iter().collect(),
                             other_senders: Vec::new(),
                         });
                     }
@@ -954,7 +1233,16 @@ async fn preview_stop_in_tx(
     }
 
     let mut hits: BTreeMap<ConversationId, AgentHits> = BTreeMap::new();
-    let all_agents: Vec<ConversationId> = registry.agents.keys().copied().collect();
+    let excluded_self = match scope {
+        StopScope::Turn { conversation } => Some(conversation),
+        _ => None,
+    };
+    let all_agents: Vec<ConversationId> = registry
+        .agents
+        .keys()
+        .copied()
+        .filter(|id| Some(*id) != excluded_self)
+        .collect();
 
     loop {
         if queue_programs.is_empty() && queue_runs.is_empty() {
@@ -986,11 +1274,13 @@ async fn preview_stop_in_tx(
                         queue_runs.push((agent_id, run_origin));
                     }
                     // Foreground programs owned by this matched active turn are part of its
-                    // recursive originating requests too.
+                    // recursive originating requests and previewed alongside it.
                     for prog in &live.programs {
                         if prog.state == ProgramState::Foreground
+                            && program_is_live(tx, prog.task).await?
                             && visited_programs.insert(prog.task)
                         {
+                            programs.push(program_preview(agent_id, prog));
                             queue_programs.push(prog.task);
                         }
                     }
@@ -1086,8 +1376,7 @@ fn carrier_matches_origin(
     {
         return true;
     }
-    if input.origin_program.is_none()
-        && let Some(origin_run) = input.origin_run
+    if let Some(origin_run) = input.origin_run
         && runs.contains(&(input.from, origin_run))
     {
         return true;

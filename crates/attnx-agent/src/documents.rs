@@ -31,12 +31,21 @@ const CONFLICT_VALUE_BUDGET: usize = 4 * 1024;
 /// Maximum total serialized UTF-8 bytes of current values across all keys in one conflict payload.
 const CONFLICT_TOTAL_BUDGET: usize = 16 * 1024;
 
+/// Preserves an explicit `"current": null` as `Some(Value::Null)` instead of `None`.
+fn some_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
 /// One conflicting key reported when a program's atomic store save is rejected.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoreConflict {
     pub key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "some_value"
+    )]
     pub current: Option<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missing: bool,

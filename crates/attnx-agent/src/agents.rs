@@ -241,6 +241,18 @@ impl Document for StopsDoc {
     }
 }
 
+/// Returns the current stop counter of `conversation` without mutating `StopsDoc`.
+pub(crate) async fn stop_count_of(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+) -> Result<u64, SessionError> {
+    Ok(tx
+        .existing_doc::<StopsDoc>(conversation)
+        .await?
+        .map(|s| s.count)
+        .unwrap_or(0))
+}
+
 /// Records an explicit stop on `conversation` before calling `abort_conversation` and returns the
 /// incremented stop counter.
 pub(crate) async fn record_stop(
@@ -2011,8 +2023,9 @@ async fn quiet_run_carriers_for(
     Ok(())
 }
 
-/// Withdraws every queued item in `conversation`'s `Inbox`, quieting only carriers whose sender is
-/// `stopper` (R1 + R2).
+/// Withdraws every queued item in `conversation`'s `Inbox`, placing passive notices (`Ask::Hear`,
+/// agent reports, one-way steers) into the log so they are never dropped on archive, and quieting
+/// only carriers whose sender is `stopper` (R1 + R2).
 async fn withdraw_all_queued(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
@@ -2024,6 +2037,12 @@ async fn withdraw_all_queued(
     };
     let items: Vec<_> = std::mem::take(&mut inbox.items);
     for item in items {
+        if runs::is_notice(tx, &item).await? {
+            let (id, _) = runs::place(tx, conversation, item).await?;
+            tx.settle_submission(id, runs::unanswered(reason, None))
+                .await?;
+            continue;
+        }
         if let Some(stopper) = stopper {
             quiet_submission_carrier_for(tx, item.id, stopper).await?;
         }
@@ -2090,12 +2109,13 @@ pub(crate) async fn quiet_specific_carriers(
 }
 
 /// Cancels ONLY the named pre-queue `carriers` in `CarriersDoc(target)`, leaving any unrelated
-/// senders' pending carriers untouched.
+/// senders' pending carriers untouched. Only carriers present in `quiet_carriers` are silenced.
 pub(crate) async fn cancel_specific_pending_carriers(
     tx: &mut Tx<'_>,
     root: ConversationId,
     target: ConversationId,
     carriers: &BTreeSet<TaskId>,
+    quiet_carriers: &BTreeSet<TaskId>,
     reason: &str,
     stop_count: u64,
 ) -> Result<(), SessionError> {
@@ -2133,7 +2153,7 @@ pub(crate) async fn cancel_specific_pending_carriers(
         } else {
             let carrier_stop = StopSignal {
                 reason: reason.to_owned(),
-                quiet: true,
+                quiet: quiet_carriers.contains(&item.task),
                 stop_count,
             };
             let _ = tx.signal(item.task, StopSignal::KEY, &carrier_stop).await?;
@@ -2219,23 +2239,27 @@ async fn would_cycle(
     Ok(false)
 }
 
-/// Finds `fork_point` for `context: "fork"`: newest visible entry with `id <= Live.run.first - 1`.
-/// Returns `None` when turn 1 has no prior entry (caller starts fresh).
+/// Finds `fork_point` for `context: "fork"`:
+/// - During an active run, newest visible entry with `id <= Live.run.first - 1` (fresh if turn 1
+///   has no prior entry).
+/// - When `sender` is idle (`Live.run` is `None`, e.g. a detached background program), newest
+///   visible entry of `sender` (fresh if `sender` has no entries yet).
 async fn fork_point_for(
     session: &Session,
     sender: ConversationId,
 ) -> Result<Option<EntryId>, SessionError> {
     let live = session.snapshot::<Live>(sender).await?;
-    let Some(EntryId(first)) = live.and_then(|l| l.run).and_then(|r| r.first) else {
-        return Ok(None);
+    let newest = match live.and_then(|l| l.run) {
+        Some(run) => match run.first {
+            Some(EntryId(first)) if first > 1 => Some(EntryId(first - 1)),
+            _ => return Ok(None),
+        },
+        None => None,
     };
-    if first <= 1 {
-        return Ok(None);
-    }
     let query = EntryQuery {
         conversation: sender,
         oldest: None,
-        newest: Some(EntryId(first - 1)),
+        newest,
         order: Some(ScanOrder::Descending),
     };
     let page = session
@@ -2876,9 +2900,26 @@ async fn handle_spawn(
         let child = match fork_point {
             None => tx.create_conversation(Some(anchor)).await?,
             Some(at) => {
+                let queued_hear: Vec<_> = tx
+                    .existing_doc::<Inbox>(sender)
+                    .await?
+                    .map(|inbox| {
+                        inbox
+                            .items
+                            .iter()
+                            .filter_map(|item| match &item.ask {
+                                Ask::Hear {
+                                    background, end, ..
+                                } => Some((background.clone(), *end)),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let forked = tx.fork_conversation(sender, at, Some(anchor)).await?;
                 let gone = fork_ended_bg
                     .into_iter()
+                    .chain(queued_hear)
                     .chain(running_bg.into_iter().map(|c| (c, ToolCallEnd::Aborted)));
                 for (bg, end) in gone.filter(|(bg, _)| bg.id.0 < at.0) {
                     runs::tell_gone(tx, forked, bg, end).await?;

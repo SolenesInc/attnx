@@ -586,8 +586,19 @@ impl Task for ToolTask {
         let end = ToolCallEnd::Aborted;
         match at {
             At::Execute { .. } | At::Rest { .. } => self.cut_off(run, &asked, end).await,
-            At::AwaitProgram { host, .. } => {
-                self.abort_foreground_host(run, host, &asked, end).await
+            At::AwaitProgram { host, description } => {
+                match run.signal::<ProgramSignal>(ProgramSignal::KEY).await? {
+                    Some(Signalled::Value(ProgramSignal::Moved { host })) => {
+                        let receipt =
+                            program::background_receipt(host, description.as_deref(), true);
+                        self.settle(run, &asked, receipt, ToolCallEnd::Done, 0)
+                            .await
+                    }
+                    Some(Signalled::Value(ProgramSignal::Finished { end, output })) => {
+                        self.settle(run, &asked, *output, end, 0).await
+                    }
+                    _ => self.abort_foreground_host(run, host, &asked, end).await,
+                }
             }
             At::AwaitAgent { .. } | At::AwaitBind { .. } => {
                 let output = failure(format!("{} was aborted while waiting.", asked.name));
@@ -1283,7 +1294,12 @@ async fn store(
     }
     let started = false;
     let live = tx.existing_doc::<Live>(conversation).await?;
-    let generation = live.and_then(|live| live.run.as_ref()).map(|run| run.task);
+    let live_generation = live.and_then(|live| live.run.as_ref()).map(|run| run.task);
+    let nested_gen = match input {
+        ToolInput::Nested { generation, .. } => *generation,
+        _ => None,
+    };
+    let generation = nested_gen.or(live_generation);
     if let (Some(with), Some(generation)) = (output.goes_on.take(), generation) {
         let call = asked.clone();
         let input = ToolInput::Background { call, with };
@@ -1298,15 +1314,9 @@ async fn store(
         let live = tx.doc(conversation, Live::default).await?;
         live.background.push(background);
     }
-    if let ToolInput::Nested {
-        generation: nested_gen,
-        ..
-    } = input
-    {
+    if let ToolInput::Nested { .. } = input {
         let task = task.id;
-        let note = nested_gen
-            .or(generation)
-            .map(|generation| Note::Nested { generation, task });
+        let note = generation.map(|generation| Note::Nested { generation, task });
         let entry = NewEntry {
             kind: "nested-call".into(),
             data: note.map(|note| note.json()),
