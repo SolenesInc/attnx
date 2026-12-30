@@ -2559,6 +2559,11 @@ fn stopped_partial_answer_commits_aborted_usage_record() {
     assert_eq!(rec.end, attnx_telemetry::ModelCallEnd::Aborted);
     assert_eq!(rec.usage, partial_usage);
     assert_eq!(rec.billing, Billing::default());
+    assert!(
+        rec.milliseconds >= 2_000,
+        "partial aborted attempt usage must record elapsed duration, got {}ms",
+        rec.milliseconds
+    );
 
     let end_report = c
         .streams
@@ -2576,4 +2581,260 @@ fn stopped_partial_answer_commits_aborted_usage_record() {
         .expect("run end report");
     assert_eq!(end_report.end, attnx_telemetry::RunEnd::Aborted);
     assert_eq!(end_report.usage, partial_usage);
+}
+
+/// R5a: A forked agent's `entries()` begins with its parent's pre-fork entries. Discovering
+/// `ProgramStart` only for entries owned by `self.chat.id()` prevents a forked agent from
+/// re-naming and re-streaming its parent's already-finished programs.
+#[test]
+fn forked_agent_does_not_replay_parent_finished_programs() {
+    let model = RoutedModel::new([
+        (
+            "default",
+            vec![
+                turn_call(
+                    "p1",
+                    "codemode",
+                    json!({
+                        "code": "return await tools.echo_actor({tag: 'parent-prog'});",
+                        "description": "Parent program"
+                    }),
+                ),
+                turn_text("Parent program done."),
+                turn_call(
+                    "sp1",
+                    "agent",
+                    json!({
+                        "action": "spawn",
+                        "name": "forked",
+                        "task": "FORKED_CHECK",
+                        "context": "fork",
+                        "once": true
+                    }),
+                ),
+                turn_text("Forked agent done."),
+            ],
+        ),
+        (
+            "FORKED_CHECK",
+            vec![turn_text("Forked child finished without programs.")],
+        ),
+    ]);
+
+    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
+    rig.open(json!({}));
+    let root = rig.client.borrow().root.unwrap();
+
+    // Turn 1: main runs a program to completion.
+    rig.work(
+        root,
+        Subject::Main,
+        "r-prog",
+        json!({"op": "submit", "content": [{"type": "text", "text": "run program"}]}),
+    );
+    let prog_id = rig
+        .client
+        .borrow()
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            Message::Family { changed, .. } => changed.iter().find_map(|w| match w.subject {
+                Subject::Program { program } => Some(program),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("main's program must appear in Family");
+    let prog_frames_before = rig
+        .client
+        .borrow()
+        .streams
+        .get(&Subject::program(prog_id))
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let prog_family_before = rig
+        .client
+        .borrow()
+        .messages
+        .iter()
+        .filter(|m| {
+            matches!(m, Message::Family { changed, .. }
+                if changed.iter().any(|w| w.subject == Subject::program(prog_id)))
+        })
+        .count();
+
+    // Turn 2 (same connection): main spawns a forked agent.
+    rig.work(
+        root,
+        Subject::Main,
+        "r-fork",
+        json!({"op": "submit", "content": [{"type": "text", "text": "spawn forked"}]}),
+    );
+
+    let c = rig.client.borrow();
+    let prog_frames_after = c
+        .streams
+        .get(&Subject::program(prog_id))
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let prog_family_after = c
+        .messages
+        .iter()
+        .filter(|m| {
+            matches!(m, Message::Family { changed, .. }
+                if changed.iter().any(|w| w.subject == Subject::program(prog_id)))
+        })
+        .count();
+    assert_eq!(
+        prog_frames_after, prog_frames_before,
+        "forked agent must not replay parent's finished program frames"
+    );
+    assert_eq!(
+        prog_family_after, prog_family_before,
+        "forked agent must not re-add parent's finished program to Family"
+    );
+
+    // Also verify after a fresh reopen at main's latest cursor (where `attached_programs` is
+    // empty), spawning a second forked agent still does not replay the parent's program.
+    let main_after = *c.positions.get(&Subject::Main).unwrap();
+    let existing_agents: Vec<Value> = c
+        .positions
+        .iter()
+        .filter(|(s, _)| matches!(s, Subject::Agent { .. }))
+        .map(|(s, after)| json!({"subject": s, "after": after}))
+        .collect();
+    drop(c);
+
+    model.push(
+        "default",
+        turn_call(
+            "sp2",
+            "agent",
+            json!({
+                "action": "spawn",
+                "name": "forked2",
+                "task": "FORKED_CHECK_2",
+                "context": "fork",
+                "once": true
+            }),
+        ),
+    );
+    model.push("default", turn_text("Second fork done."));
+    model.push("FORKED_CHECK_2", turn_text("Second forked child done."));
+
+    let (rig2, _) = rig.close_and_reopen(model, AgentBinding::Immediate, None);
+    rig2.open(json!({
+        "conversation": root,
+        "after": main_after,
+        "resumeWork": existing_agents,
+        "setup": setup_json(&["*"], None),
+    }));
+    rig2.work(
+        root,
+        Subject::Main,
+        "r-fork-2",
+        json!({"op": "submit", "content": [{"type": "text", "text": "spawn second fork"}]}),
+    );
+    let c2 = rig2.client.borrow();
+    assert!(
+        !c2.streams.contains_key(&Subject::program(prog_id)),
+        "forked agent after reopen must not replay parent's finished program: {:?}",
+        c2.streams.get(&Subject::program(prog_id))
+    );
+    assert!(
+        !c2.messages.iter().any(|m| matches!(
+            m,
+            Message::Family { changed, .. }
+                if changed.iter().any(|w| w.subject == Subject::program(prog_id))
+        )),
+        "forked agent after reopen must not re-add parent's finished program to Family"
+    );
+}
+
+/// R5b: Reopening with `resumeWork` holding a finished program's last position and an older
+/// `after` on its owner must not rediscover and replay the program from the start.
+#[test]
+fn resumed_finished_program_does_not_replay_when_owner_after_is_older() {
+    let model = RoutedModel::new([(
+        "default",
+        vec![
+            turn_text("First turn done."),
+            turn_call(
+                "p1",
+                "codemode",
+                json!({
+                    "code": "return await tools.echo_actor({tag: 'already-seen'});",
+                    "description": "Finished program"
+                }),
+            ),
+            turn_text("Second turn done."),
+        ],
+    )]);
+
+    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
+    rig.open(json!({}));
+    let root = rig.client.borrow().root.unwrap();
+
+    // Turn 1: record an owner cursor strictly before the program starts.
+    rig.work(
+        root,
+        Subject::Main,
+        "r-1",
+        json!({"op": "submit", "content": [{"type": "text", "text": "turn one"}]}),
+    );
+    let main_before_prog = *rig.client.borrow().positions.get(&Subject::Main).unwrap();
+
+    // Turn 2: run the program to completion and save its last position.
+    rig.work(
+        root,
+        Subject::Main,
+        "r-2",
+        json!({"op": "submit", "content": [{"type": "text", "text": "turn two"}]}),
+    );
+    let prog_id = rig
+        .client
+        .borrow()
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            Message::Family { changed, .. } => changed.iter().find_map(|w| match w.subject {
+                Subject::Program { program } => Some(program),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("program id");
+    let prog_last_pos = *rig
+        .client
+        .borrow()
+        .positions
+        .get(&Subject::program(prog_id))
+        .expect("program last position");
+
+    // Reopen with main's older cursor (before ProgramStart) and the program's final cursor.
+    let (rig2, _) = rig.close_and_reopen(model, AgentBinding::Immediate, None);
+    rig2.open(json!({
+        "conversation": root,
+        "after": main_before_prog,
+        "resumeWork": [
+            {"subject": {"program": prog_id}, "after": prog_last_pos}
+        ],
+        "setup": setup_json(&["*"], None),
+    }));
+
+    let c2 = rig2.client.borrow();
+    assert!(c2.refused.is_empty(), "reopen refused: {:?}", c2.refused);
+    assert!(
+        !c2.streams.contains_key(&Subject::program(prog_id)),
+        "finished program resumed at its last position must emit no frames again: {:?}",
+        c2.streams.get(&Subject::program(prog_id))
+    );
+    assert!(
+        !c2.messages.iter().any(|m| matches!(
+            m,
+            Message::Family { changed, .. }
+                if changed.iter().any(|w| w.subject == Subject::program(prog_id))
+        )),
+        "finished program resumed at its last position must not be re-added to Family"
+    );
 }

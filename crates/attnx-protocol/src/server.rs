@@ -306,6 +306,9 @@ struct ServerState {
     idle_agents: HashSet<ConversationId>,
     agent_cancels: HashMap<ConversationId, oneshot::Sender<()>>,
     watched_programs: HashSet<TaskId>,
+    /// Every program attached during this connection (including resumed ones), so a program that
+    /// already finished and left `watched_programs` is never rediscovered and replayed from start.
+    attached_programs: HashSet<TaskId>,
     agent_cursors: HashMap<ConversationId, Option<EntryId>>,
     last_skills: HashMap<Subject, Vec<Skill>>,
 }
@@ -421,13 +424,14 @@ impl ServerState {
     ) -> Result<(), SessionError> {
         let mut changed = Vec::new();
         for &pid in discovered {
-            if !self.watched_programs.insert(pid) {
+            if self.attached_programs.contains(&pid) {
                 continue;
             }
             let Some(info) = agent.program_task(pid).await? else {
-                self.watched_programs.remove(&pid);
                 continue;
             };
+            self.attached_programs.insert(pid);
+            self.watched_programs.insert(pid);
             let psub = Subject::Program { program: pid };
             if let std::collections::btree_map::Entry::Vacant(slot) = self.works.entry(psub) {
                 let live = agent
@@ -541,9 +545,11 @@ impl ServerState {
                 changed.push(work.clone());
                 self.works.insert(psub, work);
             }
-            if self.watched_programs.insert(prog.task)
+            if !self.attached_programs.contains(&prog.task)
                 && let Some(info) = agent.program_task(prog.task).await?
             {
+                self.attached_programs.insert(prog.task);
+                self.watched_programs.insert(prog.task);
                 let view = ProgramView::open(agent.conversation(conv_id), info, None).await?;
                 program_futures.push(drive_program_view(prog.task, view));
             }
@@ -627,9 +633,11 @@ impl ServerState {
         }
 
         for (conv_id, prog_task) in live_programs {
-            if self.watched_programs.insert(prog_task)
+            if !self.attached_programs.contains(&prog_task)
                 && let Some(info) = agent.program_task(prog_task).await?
             {
+                self.attached_programs.insert(prog_task);
+                self.watched_programs.insert(prog_task);
                 let view = ProgramView::open(agent.conversation(conv_id), info, None).await?;
                 program_futures.push(drive_program_view(prog_task, view));
             }
@@ -887,6 +895,7 @@ async fn open(
     let mut initial_program_views = Vec::new();
     let mut watched_agents = HashSet::new();
     let mut watched_programs = HashSet::new();
+    let mut attached_programs = HashSet::new();
     let mut agent_cursors = HashMap::new();
 
     if !fork {
@@ -911,8 +920,11 @@ async fn open(
             initial_chat_views.push((Subject::Agent { agent: id }, view));
         }
         for (pid, view) in preflight_programs {
-            watched_programs.insert(pid);
-            initial_program_views.push((pid, view));
+            attached_programs.insert(pid);
+            if !view.is_ended() {
+                watched_programs.insert(pid);
+                initial_program_views.push((pid, view));
+            }
         }
         let convs: Vec<ConversationId> = std::iter::once(final_root)
             .chain(reg.agents.keys().copied())
@@ -925,9 +937,11 @@ async fn open(
                 .unwrap_or_default();
             for prog in live.programs {
                 if !resume_program_set.contains(&prog.task)
-                    && watched_programs.insert(prog.task)
+                    && !attached_programs.contains(&prog.task)
                     && let Some(info) = agent.program_task(prog.task).await?
                 {
+                    attached_programs.insert(prog.task);
+                    watched_programs.insert(prog.task);
                     let view = ProgramView::open(agent.conversation(conv_id), info, None).await?;
                     initial_program_views.push((prog.task, view));
                 }
@@ -945,6 +959,7 @@ async fn open(
         idle_agents: HashSet::new(),
         agent_cancels: HashMap::new(),
         watched_programs,
+        attached_programs,
         agent_cursors,
         last_skills: HashMap::new(),
     })

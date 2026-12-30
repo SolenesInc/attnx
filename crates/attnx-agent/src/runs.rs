@@ -598,6 +598,7 @@ pub(crate) async fn keep_partial(
         let usage = message.usage;
         let provider = message.provider.clone();
         let model = message.model.clone();
+        let milliseconds = tx.now().saturating_sub(message.timestamp);
         let stop_reason = StopReason::Aborted;
         let message = AssistantMessage {
             stop_reason,
@@ -614,7 +615,7 @@ pub(crate) async fn keep_partial(
                     kind: crate::documents::UsageKind::Generation,
                     attempt,
                     end: attnx_telemetry::ModelCallEnd::Aborted,
-                    milliseconds: 0,
+                    milliseconds,
                     usage,
                     billing: attnx_models::Billing::default(),
                 },

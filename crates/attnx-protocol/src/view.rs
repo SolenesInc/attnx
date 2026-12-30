@@ -132,7 +132,9 @@ impl View {
             let mut own_entries = Vec::new();
             for entry in entries {
                 self.scan_after = Some(entry.id);
-                if let Some(Note::ProgramStart { program, .. }) = Note::of(&entry) {
+                if entry.conversation_id == self.chat.id()
+                    && let Some(Note::ProgramStart { program, .. }) = Note::of(&entry)
+                {
                     self.discovered_programs.push(program);
                 }
                 if !is_program_owned(&entry) {

@@ -72,6 +72,11 @@ impl ProgramView {
         self.after == Some(entry)
     }
 
+    /// True once `ProgramEnd` has already been applied (including during `open` at the final cursor).
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
     /// True once this program has committed `ProgramEnd` and emitted its idle status.
     pub fn is_terminal_caught_up(&self) -> bool {
         self.ended
