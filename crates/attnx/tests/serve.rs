@@ -32,8 +32,9 @@ fn a_run_goes_on_with_its_client_after_a_kill() {
 
     let service = Service::new([whole([said("Done.")])]);
     let mut client = Client::start(&folder, &service, &client.after);
+    client.until(|m| m["type"] == "family");
     client.ask("r1", "go");
-    client.send(json!({"type": "decide", "call": call, "decision": "allow"}));
+    client.allow_main(&call);
     let rest = client.until(is_idle);
     let model = client::model_call(&rest);
     assert_eq!(model["payer"], "key");
@@ -86,7 +87,7 @@ fn a_command_in_the_background_ends_with_attnx_and_the_model_hears_of_it() {
     client.ask("r1", "go");
     let asked = client.until(is_call("asking"));
     let call = asked.last().unwrap()["id"].clone();
-    client.send(json!({"type": "decide", "call": call, "decision": "allow"}));
+    client.allow_main(&call);
     client.until(|message| *message == json!({"type": "background", "calls": [call]}));
     let mut pulse = File::open(pulse).unwrap();
     pulse.read_exact(&mut [0; 6]).unwrap();
@@ -135,11 +136,11 @@ fn attnx_ends_when_nobody_can_read_it() {
     let call = called("a", "bash", json!({"command": "echo word; sleep 1000"}));
     let service = Service::new([whole([call])]);
     let mut client = Client::start(&folder, &service, &Value::Null);
-    client.send(json!({"type": "configure", "setup": {
+    client.configure(json!({
         "cwd": folder.path(),
         "model": {"provider": "openai", "model": "one"},
         "freeTools": ["bash"],
-    }}));
+    }));
     client.ask("r1", "go");
     client.until(is_call("running"));
     let Client {
@@ -168,7 +169,7 @@ fn a_client_that_names_no_model_gets_the_first_one() {
             .iter()
             .all(|model| matches!(model["provider"].as_str(), Some("openai" | "anthropic")))
     );
-    client.send(json!({"type": "configure", "setup": {"cwd": folder.path()}}));
+    client.configure(json!({"cwd": folder.path()}));
     client.ask("r1", "hi");
     assert_eq!(service.requests.recv().unwrap()["model"], models[0]["id"]);
 }
@@ -225,7 +226,7 @@ fn a_session_of_an_earlier_release_goes_on() {
     assert_eq!(texts, ["The first answer.", "The second answer."]);
     let call = shown.last().unwrap();
     assert_eq!(call["item"]["arguments"]["command"], "echo two");
-    client.send(json!({"type": "decide", "call": call["id"], "decision": "allow"}));
+    client.allow_main(&call["id"]);
     client.until(is_idle);
 
     let request = service.requests.recv().unwrap().to_string();
@@ -377,7 +378,7 @@ fn bash_description_is_advertised_and_forwarded_in_serve() {
     );
     assert!(bash_tool["parameters"]["properties"]["background"].is_object());
 
-    client.send(json!({"type": "decide", "call": item["id"], "decision": "allow"}));
+    client.allow_main(&item["id"]);
     let rest = client.until(is_idle);
     let done = rest
         .iter()
@@ -457,8 +458,13 @@ fn a_client_hears_of_the_skills_and_updates_when_they_change() {
         {"name": "ship", "description": "Ships it"},
         {"name": "milk", "description": "Milk: \"warm\""},
     ]);
+    let skills_at = startup
+        .iter()
+        .position(|message| message["type"] == "skills")
+        .unwrap();
+    assert!(skills_at > opened_at, "{startup:?}");
     assert_eq!(
-        startup[opened_at + 1],
+        startup[skills_at],
         json!({"type": "skills", "skills": expected_sub})
     );
     assert_eq!(
@@ -471,7 +477,7 @@ fn a_client_hears_of_the_skills_and_updates_when_they_change() {
     );
 
     // Unchanged Configure and a completed run emit no duplicate skills frames.
-    client.send(json!({"type": "configure", "setup": setup("project-a/sub", "Still sub.")}));
+    client.configure(setup("project-a/sub", "Still sub."));
     client.ask("r1", "one");
     let first_run = client.until(is_idle);
     assert!(
@@ -487,7 +493,7 @@ fn a_client_hears_of_the_skills_and_updates_when_they_change() {
     assert!(!prompt.contains("notes.txt"), "{prompt}");
 
     // Configure changing cwd from sub to project-a drops sub's tea override.
-    client.send(json!({"type": "configure", "setup": setup("project-a", "Project A.")}));
+    client.configure(setup("project-a", "Project A."));
     let moved_a = client
         .until(|message| message["type"] == "skills")
         .pop()
@@ -503,7 +509,7 @@ fn a_client_hears_of_the_skills_and_updates_when_they_change() {
     );
 
     // Configure changing cwd to project-b picks up project-b plus user skills.
-    client.send(json!({"type": "configure", "setup": setup("project-b", "Project B.")}));
+    client.configure(setup("project-b", "Project B."));
     let moved_b = client
         .until(|message| message["type"] == "skills")
         .pop()

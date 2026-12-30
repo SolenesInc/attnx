@@ -34,6 +34,10 @@ Never open a pull request, and never push to `main` directly. Run `land guide` b
 
 ## Releases
 
+> **Do not raise `version` in `Cargo.toml` or release `attnx` from `main` yet.** `main` speaks
+> protocol 2 (`VERSION = 2`), and the release stays held until `attn` ships protocol 2 support
+> (L10 in the `attnx` agent sessions and movable programs plot).
+
 Raise `version` in `Cargo.toml` in a landing. When the gate has passed in CI, a version that has no
 release yet gets one, with programs for Linux and macOS on x86-64 and arm64.
 

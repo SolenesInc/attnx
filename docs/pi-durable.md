@@ -30,7 +30,7 @@ Nothing in attnx needs these yet:
 | Rounds that run one call after the other | A host has a tool that needs it |
 | In code mode: a tool search, namespaces, images and long program output in files, and model calls from a program | A model needs one of them for a task that it does today |
 | `maxTurns` | A host wants to limit a run by its number of model calls |
-| A cost worked out from the tokens | A host needs an estimate. `modelCalled` gives the payer and the amounts the provider reports, because the same model can cost money or draw on a plan. The totals hold tokens |
+| A cost worked out from the tokens | A host needs an estimate. Each settled durable model call attempt (generation, retry, compaction, and ahead summary) commits a `Note::Usage` (`AttemptUsage`) entry atomically with its outcome, emitted in protocol 2 as `usageRecord` keyed by committed `EntryId` (ephemeral `ask_beside` stays outside durable usage). `modelCalled` also emits the payer and amounts the provider reports; `Totals` holds token sums (reset on fork) |
 
 ## Stored differently
 
@@ -38,7 +38,7 @@ Nothing in attnx needs these yet:
 | --- | --- | --- |
 | Names of record kinds and tasks | Start with `pi.` | Have no prefix |
 | A signal that a task holds | A memo named `pi.signal.<name>/<key>` | A memo named `signal.<name>/<key>` |
-| SQLite schema | One set of tables for node:sqlite and other drivers, with the next ID as text | Its own tables, with every ID as an integer |
+| SQLite schema | One set of tables for node:sqlite and other drivers, with the next ID as text | Its own tables, with every ID as an integer, upgraded on open through ordered forward-only migrations recorded in `schema_migrations` (`session.schema` preflights read-only so newer schemas are refused without mutating) |
 
 A session of one cannot be opened by the other. Apart from these names and the numbers of IDs and
 commits, both store the same records: `crates/attnx-sqlite/tests/pi_durable.rs` compares them for the

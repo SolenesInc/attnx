@@ -192,6 +192,7 @@ pub async fn serve(
                             }
                         )
                     });
+                    let may_affect_family = frames_may_affect_family(&frames);
                     for frame in frames {
                         send(Message::Stream {
                             root,
@@ -219,13 +220,23 @@ pub async fn serve(
                     } else {
                         chat_futures.push(drive_chat_view(subject, view));
                     }
-                    state
-                        .sync_family_and_watches(agent, &send, &mut chat_futures, &mut program_futures)
-                        .await?;
+                    if may_affect_family {
+                        let conv_id = match subject {
+                            Subject::Main => root,
+                            Subject::Agent { agent: id } => id,
+                            Subject::Program { .. } => unreachable!(),
+                        };
+                        state
+                            .sync_conversation_family(agent, conv_id, &send, &mut program_futures)
+                            .await?;
+                    }
                 }
                 Event::Program(pid, view, res) => {
                     let frames = res?;
                     let subject = Subject::Program { program: pid };
+                    let conv_id = view.conversation();
+                    let may_affect_family = frames_may_affect_family(&frames);
+                    let terminal = view.is_terminal_caught_up();
                     for frame in frames {
                         send(Message::Stream {
                             root,
@@ -233,14 +244,16 @@ pub async fn serve(
                             frame,
                         });
                     }
-                    if view.is_terminal_caught_up() {
+                    if terminal {
                         state.watched_programs.remove(&pid);
                     } else {
                         program_futures.push(drive_program_view(pid, view));
                     }
-                    state
-                        .sync_family_and_watches(agent, &send, &mut chat_futures, &mut program_futures)
-                        .await?;
+                    if may_affect_family || terminal {
+                        state
+                            .sync_conversation_family(agent, conv_id, &send, &mut program_futures)
+                            .await?;
+                    }
                 }
                 Event::Beside(res) => {
                     for msg in res? {
@@ -357,6 +370,110 @@ impl ServerState {
         }))
     }
 
+    async fn sync_conversation_family(
+        &mut self,
+        agent: &Agent,
+        conv_id: ConversationId,
+        send: &impl Fn(Message),
+        program_futures: &mut FuturesUnordered<
+            LocalBoxFuture<'static, (TaskId, ProgramView, Result<Frames, SessionError>)>,
+        >,
+    ) -> Result<(), SessionError> {
+        let live = agent
+            .session()
+            .snapshot::<Live>(conv_id)
+            .await?
+            .unwrap_or_default();
+        let settings = agent.conversation(conv_id).settings().await?;
+        let subject = if conv_id == self.root {
+            Subject::Main
+        } else {
+            Subject::Agent { agent: conv_id }
+        };
+
+        let mut changed = Vec::new();
+        let mut removed = Vec::new();
+
+        if conv_id == self.root {
+            let main_session = agent.main_actor(self.root).map(|a: MainActor| a.session);
+            let work = work_for_conversation(
+                Subject::Main,
+                self.root,
+                main_session,
+                None,
+                "main".into(),
+                false,
+                None,
+                &live,
+                &settings,
+            );
+            if self.works.get(&Subject::Main) != Some(&work) {
+                changed.push(work.clone());
+                self.works.insert(Subject::Main, work);
+            }
+        } else {
+            let reg = agent
+                .session()
+                .snapshot::<Registry>(self.root)
+                .await?
+                .unwrap_or_default();
+            if let Some(rec) = reg.agents.get(&conv_id) {
+                let work = work_for_registered_agent(conv_id, rec, &live, &settings);
+                if self.works.get(&subject) != Some(&work) {
+                    changed.push(work.clone());
+                    self.works.insert(subject, work);
+                }
+            } else if self.works.remove(&subject).is_some() {
+                removed.push(subject);
+            }
+        }
+
+        let live_prog_ids: HashSet<TaskId> = live.programs.iter().map(|p| p.task).collect();
+        let stale_progs: Vec<Subject> = self
+            .works
+            .iter()
+            .filter_map(|(&sub, work)| match sub {
+                Subject::Program { program }
+                    if work.owner == conv_id && !live_prog_ids.contains(&program) =>
+                {
+                    Some(sub)
+                }
+                _ => None,
+            })
+            .collect();
+        for sub in stale_progs {
+            self.works.remove(&sub);
+            removed.push(sub);
+        }
+
+        for prog in &live.programs {
+            let psub = Subject::Program { program: prog.task };
+            let work = work_for_program(conv_id, prog);
+            if self.works.get(&psub) != Some(&work) {
+                changed.push(work.clone());
+                self.works.insert(psub, work);
+            }
+            if self.watched_programs.insert(prog.task)
+                && let Some(info) = agent.program_task(prog.task).await?
+            {
+                let view = ProgramView::open(agent.conversation(conv_id), info, None).await?;
+                program_futures.push(drive_program_view(prog.task, view));
+            }
+        }
+
+        if !changed.is_empty() || !removed.is_empty() {
+            self.revision += 1;
+            send(Message::Family {
+                root: self.root,
+                revision: self.revision,
+                full: false,
+                changed,
+                removed,
+            });
+        }
+        Ok(())
+    }
+
     async fn sync_family_and_watches(
         &mut self,
         agent: &Agent,
@@ -368,7 +485,7 @@ impl ServerState {
             LocalBoxFuture<'static, (TaskId, ProgramView, Result<Frames, SessionError>)>,
         >,
     ) -> Result<(), SessionError> {
-        let new_works = build_family(agent, self.root).await?;
+        let (new_works, reg, live_programs) = build_family_snapshot(agent, self.root).await?;
         let mut changed = Vec::new();
         let mut removed = Vec::new();
         for (subject, work) in &new_works {
@@ -394,12 +511,7 @@ impl ServerState {
         }
 
         // Attach watches for any newly-created or newly-restored active subagents and any newly
-        // launched programs across the family.
-        let reg = agent
-            .session()
-            .snapshot::<Registry>(self.root)
-            .await?
-            .unwrap_or_default();
+        // launched programs across the family, reusing the snapshot already read above.
         for (&id, rec) in &reg.agents {
             let terminal =
                 rec.archived || matches!(rec.binding, AgentBindingState::Refused { .. });
@@ -414,27 +526,37 @@ impl ServerState {
             }
         }
 
-        let convs: Vec<ConversationId> = std::iter::once(self.root)
-            .chain(reg.agents.keys().copied())
-            .collect();
-        for conv_id in convs {
-            let live = agent
-                .session()
-                .snapshot::<Live>(conv_id)
-                .await?
-                .unwrap_or_default();
-            for prog in live.programs {
-                if self.watched_programs.insert(prog.task)
-                    && let Some(info) = agent.program_task(prog.task).await?
-                {
-                    let view =
-                        ProgramView::open(agent.conversation(conv_id), info, None).await?;
-                    program_futures.push(drive_program_view(prog.task, view));
-                }
+        for (conv_id, prog_task) in live_programs {
+            if self.watched_programs.insert(prog_task)
+                && let Some(info) = agent.program_task(prog_task).await?
+            {
+                let view = ProgramView::open(agent.conversation(conv_id), info, None).await?;
+                program_futures.push(drive_program_view(prog_task, view));
             }
         }
         Ok(())
     }
+}
+
+/// Pure streaming text/thinking/position/usage/skill/submission batches never alter `Family`
+/// state (`phase`, `run`, `holds`, `programs`, `error`), so we skip family refreshes for them.
+fn frames_may_affect_family(frames: &[Frame]) -> bool {
+    frames.iter().any(|frame| {
+        !matches!(
+            frame,
+            Frame::Text { .. }
+                | Frame::Answer { .. }
+                | Frame::Position { .. }
+                | Frame::UsageRecord { .. }
+                | Frame::Skills { .. }
+                | Frame::Beside { .. }
+                | Frame::Submission { .. }
+                | Frame::Item {
+                    item: Item::Text { .. } | Item::Thinking { .. } | Item::User { .. },
+                    ..
+                }
+        )
+    })
 }
 
 fn drive_chat_view(
@@ -1193,7 +1315,15 @@ async fn build_family(
     agent: &Agent,
     root: ConversationId,
 ) -> Result<BTreeMap<Subject, Work>, SessionError> {
+    Ok(build_family_snapshot(agent, root).await?.0)
+}
+
+async fn build_family_snapshot(
+    agent: &Agent,
+    root: ConversationId,
+) -> Result<(BTreeMap<Subject, Work>, Registry, Vec<(ConversationId, TaskId)>), SessionError> {
     let mut works = BTreeMap::new();
+    let mut live_programs = Vec::new();
     let reg = agent
         .session()
         .snapshot::<Registry>(root)
@@ -1223,6 +1353,7 @@ async fn build_family(
         ),
     );
     for prog in &main_live.programs {
+        live_programs.push((root, prog.task));
         works.insert(
             Subject::Program { program: prog.task },
             work_for_program(root, prog),
@@ -1237,31 +1368,12 @@ async fn build_family(
             .await?
             .unwrap_or_default();
         let settings = agent.conversation(id).settings().await?;
-        let (session, bind_override) = match &rec.binding {
-            AgentBindingState::Pending { request, .. } => {
-                (None, Some((WorkPhase::Binding, Some(request.clone()), None)))
-            }
-            AgentBindingState::Bound { session, .. } => (session.clone(), None),
-            AgentBindingState::Refused { reason } => {
-                (None, Some((WorkPhase::Refused, None, Some(reason.clone()))))
-            }
-        };
-        let origin = origin_of(rec);
         works.insert(
             Subject::Agent { agent: id },
-            work_for_conversation(
-                Subject::Agent { agent: id },
-                rec.parent,
-                session,
-                origin,
-                rec.name.clone(),
-                rec.archived,
-                bind_override,
-                &live,
-                &settings,
-            ),
+            work_for_registered_agent(id, rec, &live, &settings),
         );
         for prog in &live.programs {
+            live_programs.push((id, prog.task));
             works.insert(
                 Subject::Program { program: prog.task },
                 work_for_program(id, prog),
@@ -1269,7 +1381,36 @@ async fn build_family(
         }
     }
 
-    Ok(works)
+    Ok((works, reg, live_programs))
+}
+
+fn work_for_registered_agent(
+    id: ConversationId,
+    rec: &AgentRecord,
+    live: &Live,
+    settings: &Settings,
+) -> Work {
+    let (session, bind_override) = match &rec.binding {
+        AgentBindingState::Pending { request, .. } => {
+            (None, Some((WorkPhase::Binding, Some(request.clone()), None)))
+        }
+        AgentBindingState::Bound { session, .. } => (session.clone(), None),
+        AgentBindingState::Refused { reason } => {
+            (None, Some((WorkPhase::Refused, None, Some(reason.clone()))))
+        }
+    };
+    let origin = origin_of(rec);
+    work_for_conversation(
+        Subject::Agent { agent: id },
+        rec.parent,
+        session,
+        origin,
+        rec.name.clone(),
+        rec.archived,
+        bind_override,
+        live,
+        settings,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

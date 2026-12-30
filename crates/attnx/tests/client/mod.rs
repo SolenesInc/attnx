@@ -1,7 +1,8 @@
-//! A program that has attnx work for it.
+//! A program that has attnx work for it over protocol 2 stdio JSONL.
 
 #![allow(dead_code)]
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Lines, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -15,8 +16,16 @@ pub struct Client {
     pub attnx: Child,
     pub commands: Option<ChildStdin>,
     pub messages: Lines<BufReader<ChildStdout>>,
-    /// The last position.
+    /// Messages already read while waiting for a hold, drained by `until`/`until_raw` first.
+    buffered: VecDeque<Value>,
+    /// Opened root conversation ID.
+    pub root: u64,
+    /// The last committed position for `main`.
     pub after: Value,
+    /// Active holds on `main`, keyed by call item ID -> task ID.
+    pub holds: HashMap<String, u64>,
+    /// Monotonic request counter for helper commands.
+    next_req: u64,
 }
 
 impl Client {
@@ -58,16 +67,31 @@ impl Client {
     }
 
     pub fn open(command: &mut Command, after: &Value, setup: Value) -> Self {
+        Self::open_with(command, after, setup, json!({}))
+    }
+
+    pub fn open_with(command: &mut Command, after: &Value, setup: Value, extra: Value) -> Self {
         let mut attnx = command.spawn().unwrap();
         let mut client = Client {
             commands: attnx.stdin.take(),
             messages: BufReader::new(attnx.stdout.take().unwrap()).lines(),
+            buffered: VecDeque::new(),
             attnx,
+            root: 1,
             after: after.clone(),
+            holds: HashMap::new(),
+            next_req: 0,
         };
-        client.send(json!({
-            "type": "open", "protocol": VERSION, "after": after, "setup": setup,
-        }));
+        let mut open = json!({
+            "type": "open",
+            "protocol": VERSION,
+            "after": after,
+            "setup": setup,
+        });
+        if let Some(map) = extra.as_object() {
+            open.as_object_mut().unwrap().extend(map.clone());
+        }
+        client.send(open);
         client
     }
 
@@ -76,21 +100,151 @@ impl Client {
         writeln!(commands, "{command}").unwrap();
     }
 
-    pub fn ask(&mut self, request: &str, text: &str) {
-        let content = json!([{"type": "text", "text": text}]);
-        self.send(json!({"type": "submit", "request": request, "content": content}));
+    pub fn req(&mut self) -> String {
+        self.next_req += 1;
+        format!("auto-{}", self.next_req)
     }
 
-    /// Reads until a message is the right one, and returns all up to it.
+    pub fn work(&mut self, subject: Value, request: &str, op: Value) {
+        let mut cmd = json!({
+            "type": "work",
+            "root": self.root,
+            "subject": subject,
+            "request": request,
+        });
+        cmd.as_object_mut()
+            .unwrap()
+            .extend(op.as_object().unwrap().clone());
+        self.send(cmd);
+    }
+
+    pub fn work_main(&mut self, request: &str, op: Value) {
+        self.work(json!({"main": true}), request, op);
+    }
+
+    pub fn ask(&mut self, request: &str, text: &str) {
+        let content = json!([{"type": "text", "text": text}]);
+        self.work_main(request, json!({"op": "submit", "content": content}));
+    }
+
+    pub fn configure(&mut self, setup: Value) {
+        let req = self.req();
+        self.work_main(&req, json!({"op": "configure", "setup": setup}));
+    }
+
+    pub fn stop(&mut self) {
+        let req = self.req();
+        self.work_main(&req, json!({"op": "stop"}));
+    }
+
+    fn read_next_raw(&mut self) -> Value {
+        let line = self.messages.next().expect("attnx goes on").unwrap();
+        let message: Value = serde_json::from_str(&line).unwrap();
+        self.track(&message);
+        message
+    }
+
+    fn next_raw(&mut self) -> Value {
+        if let Some(message) = self.buffered.pop_front() {
+            return message;
+        }
+        self.read_next_raw()
+    }
+
+    fn wait_for_hold(&mut self, call_id: &str) -> u64 {
+        while !self.holds.contains_key(call_id) {
+            let message = self.read_next_raw();
+            self.buffered.push_back(message);
+        }
+        self.holds[call_id]
+    }
+
+    pub fn decide_main(&mut self, call: &Value, decision: Value) {
+        let call_id = call.as_str().expect("call id string");
+        let task = self.wait_for_hold(call_id);
+        let req = self.req();
+        let mut op = json!({"op": "decide", "call": call_id, "task": task});
+        op.as_object_mut()
+            .unwrap()
+            .extend(decision.as_object().unwrap().clone());
+        self.work_main(&req, op);
+    }
+
+    pub fn allow_main(&mut self, call: &Value) {
+        self.decide_main(call, json!({"decision": "allow"}));
+    }
+
+    fn track(&mut self, message: &Value) {
+        match message["type"].as_str() {
+            Some("opened") => {
+                if let Some(id) = message["conversation"].as_u64() {
+                    self.root = id;
+                }
+            }
+            Some("family") => {
+                if message["full"] == true {
+                    self.holds.clear();
+                }
+                if let Some(changed) = message["changed"].as_array() {
+                    for work in changed {
+                        if work["subject"] == json!({"main": true}) {
+                            self.holds.clear();
+                            if let Some(holds) = work["holds"].as_array() {
+                                for hold in holds {
+                                    if let (Some(c), Some(t)) =
+                                        (hold["call"].as_str(), hold["task"].as_u64())
+                                    {
+                                        self.holds.insert(c.to_owned(), t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(removed) = message["removed"].as_array() {
+                    for sub in removed {
+                        if *sub == json!({"main": true}) {
+                            self.holds.clear();
+                        }
+                    }
+                }
+            }
+            Some("stream") if message["subject"] == json!({"main": true}) => {
+                let frame = &message["frame"];
+                if frame["type"] == "position" {
+                    self.after = frame["after"].clone();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads raw protocol-2 messages until `is_it` matches (receiving the raw message),
+    /// returning all raw messages read up to and including the match.
+    pub fn until_raw(&mut self, is_it: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let mut read = Vec::new();
+        loop {
+            let message = self.next_raw();
+            read.push(message);
+            if is_it(read.last().unwrap()) {
+                return read;
+            }
+        }
+    }
+
+    /// Reads until `is_it` matches either a top-level message or an unwrapped `main` stream frame.
+    /// Returns the list of unwrapped `main` frames / top-level messages.
     pub fn until(&mut self, is_it: impl Fn(&Value) -> bool) -> Vec<Value> {
         let mut read = Vec::new();
         loop {
-            let line = self.messages.next().expect("attnx goes on").unwrap();
-            let message: Value = serde_json::from_str(&line).unwrap();
-            if message["type"] == "position" {
-                self.after = message["after"].clone();
-            }
-            read.push(message);
+            let message = self.next_raw();
+            let view = if message["type"] == "stream" && message["subject"] == json!({"main": true})
+            {
+                message["frame"].clone()
+            } else {
+                message
+            };
+            read.push(view);
             if is_it(read.last().unwrap()) {
                 return read;
             }

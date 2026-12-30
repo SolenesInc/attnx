@@ -17,7 +17,7 @@ use futures::lock::Mutex;
 use reqwest::redirect::Policy;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
-    EmbeddedResource, Implementation, ProtocolVersion, ResourceContents,
+    EmbeddedResource, Implementation, ProtocolVersion, RequestMetaObject, ResourceContents,
 };
 use rmcp::service::{
     ClientInitializeError, ClientLifecycleMode, ClientServiceExt, RunningService, ServiceError,
@@ -58,6 +58,9 @@ enum McpServer {
         url: String,
         #[serde(default)]
         headers: HashMap<String, String>,
+        /// Explicitly marks attn's own MCP server so per-call `_meta["attn/actor"]` is attached.
+        #[serde(default)]
+        attn: bool,
     },
     Program {
         command: String,
@@ -65,7 +68,18 @@ enum McpServer {
         args: Vec<String>,
         #[serde(default)]
         env: HashMap<String, String>,
+        /// Explicitly marks attn's own MCP server so per-call `_meta["attn/actor"]` is attached.
+        #[serde(default)]
+        attn: bool,
     },
+}
+
+impl McpServer {
+    fn is_attn(&self) -> bool {
+        match self {
+            McpServer::Http { attn, .. } | McpServer::Program { attn, .. } => *attn,
+        }
+    }
 }
 
 /// The MCP servers whose tools an agent has. A tool of theirs is called `mcp__server__tool`.
@@ -261,7 +275,7 @@ async fn connect(how: &McpServer, hidden: &[String]) -> Result<(Running, Unprove
     };
     let mut program = Unproven(None);
     let running = match how {
-        McpServer::Http { url, headers } => {
+        McpServer::Http { url, headers, .. } => {
             let headers = headers.iter().map(|(name, value)| {
                 let name = name.parse().map_err(|_| format!("{name:?} is no header"))?;
                 let value = value
@@ -289,7 +303,9 @@ async fn connect(how: &McpServer, hidden: &[String]) -> Result<(Running, Unprove
                 running => running,
             }
         }
-        McpServer::Program { command, args, env } => {
+        McpServer::Program {
+            command, args, env, ..
+        } => {
             let mut transport = || {
                 let mut command_line = Command::new(command);
                 command_line.args(args);
@@ -441,8 +457,18 @@ impl Tool for McpTool {
                 let server = &self.server.name;
                 ToolError::Failed(format!("The MCP server {server} failed: {why}."))
             };
-            let asked = CallToolRequestParams::new(self.name.clone());
-            let asked = asked.with_arguments(call.arguments()?);
+            let mut asked = CallToolRequestParams::new(self.name.clone())
+                .with_arguments(call.arguments()?);
+            if self.server.how.is_attn()
+                && let Some(actor) = call.actor()
+            {
+                let mut meta = RequestMetaObject::new();
+                meta.0.insert(
+                    "attn/actor".into(),
+                    serde_json::to_value(actor).expect("CallActor is plain JSON"),
+                );
+                asked.meta = Some(meta);
+            }
             let result = self.server.call(asked).await;
             Ok(output(result.map_err(failed)?, call.is_nested()))
         }

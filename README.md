@@ -128,43 +128,61 @@ export ATTNX_MCP_SERVERS='{
 
 The model knows the tool `find` of the first one as `mcp__notes__find`. attnx waits up to 30 seconds
 for the servers, says which of them do not work, and goes on without those. Neither a server nor a
-command gets to see this variable or the keys of the models.
+command gets to see this variable or the keys of the models. Adding `"attn": true` to a server entry
+marks attn's own MCP server so attnx attaches per-call `_meta["attn/actor"]` (`root`, `conversation`,
+`session`, and optional `anchor`) for `main` and bound subagents; unrelated servers never receive it.
 
 ## Use it from another program
 
-`attnx serve --stdio --session FILE` works for a program that starts it. Each command and each message
-is one line of JSON. The program sends:
+`attnx serve --stdio --session FILE` speaks protocol 2 for a program that starts it. Each command and
+each message is one line of JSON. The program sends:
 
 ```json
-{"type": "open", "protocol": 1, "setup": {"cwd": "/work", "model": {"provider": "openai", "model": "gpt-6-luna"}, "freeTools": ["read"]}}
-{"type": "submit", "request": "1", "content": [{"type": "text", "text": "How many files are here?"}]}
-{"type": "decide", "call": "6/call0", "decision": "allow"}
+{"type": "open", "protocol": 2, "mainActor": {"session": "s-main", "anchor": "t-main"}, "setup": {"cwd": "/work", "model": {"provider": "openai", "model": "gpt-6-luna"}, "freeTools": ["read"]}}
+{"type": "work", "root": 1, "subject": {"main": true}, "request": "1", "op": "submit", "content": [{"type": "text", "text": "How many files are here?"}]}
+{"type": "work", "root": 1, "subject": {"main": true}, "request": "2", "op": "decide", "call": "6/call0", "task": 7, "decision": "allow"}
 ```
 
 and gets, among others:
 
 ```json
-{"type": "opened", "protocol": 1, "conversation": 1, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "compactAt": 272000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"], "price": {"input": 0.1, "output": 0.5}, "more": false}]}
-{"type": "item", "id": "5", "item": {"kind": "user", "request": "1", "text": "How many files are here?", "images": 0}}
-{"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "asking", "text": "", "images": 0}}
-{"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "done", "end": "done", "text": "3\n", "images": 0, "details": {"exitCode": 0}}}
-{"type": "position", "after": 12}
-{"type": "item", "id": "13.0", "item": {"kind": "text", "text": "There are"}}
-{"type": "text", "id": "13.0", "at": 9, "text": " 3 files."}
+{"type": "opened", "protocol": 2, "conversation": 1, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "compactAt": 272000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"], "price": {"input": 0.1, "output": 0.5}, "more": false}]}
+{"type": "family", "root": 1, "revision": 1, "full": true, "changed": [{"subject": {"main": true}, "session": "s-main", "owner": 1, "title": "main", "phase": "idle"}]}
+{"type": "receipt", "root": 1, "subject": {"main": true}, "request": "1", "accepted": true}
+{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "item", "id": "5", "item": {"kind": "user", "request": "1", "text": "How many files are here?", "images": 0}}}
+{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "asking", "text": "", "images": 0}}}
+{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "done", "end": "done", "text": "3\n", "images": 0, "details": {"exitCode": 0}}}}
+{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "position", "after": 12}}
+{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "item", "id": "13.0", "item": {"kind": "text", "text": "There are"}}}
+{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "text", "id": "13.0", "at": 9, "text": " 3 files."}}}
 ```
 
-The program shows the items as a list. A tool that is not in `freeTools` waits for `decide`. A call that
-`codemode` made has the ID of the `codemode` call as `by`, and waits for `decide` as any other. After a
-crash, the program starts attnx again, opens the session after the last position that it stored, and
-sends again each message that it is not sure of, because one `request` counts once. When the session
-does not hold that position, or the conversation that the program names, attnx says `lost` and ends. The
-program then starts it again and opens the session with neither `after` nor `conversation`.
+Every command (`bind` or `work`) and every stream frame is explicitly addressed to a `root`
+conversation and a `subject`: `{"main": true}`, `{"agent": id}`, or `{"program": id}`. `family`
+gives a consistent snapshot (`full: true`) and incremental deltas (`full: false`) of live work items,
+their `phase`, `run`, `holds` (`call` and `task`), and `bindRequest` for subagents awaiting `bind`.
+Each mutating `work` command commits its effect and its `receipt` atomically, so replaying the same
+`(root, subject, request)` after a disconnect returns the cached receipt without re-running the
+effect, while reusing a `request` with a different operation is rejected.
+
+A tool that is not in `freeTools` waits for `decide` addressed to the exact owning `subject`, `call`,
+and `task`. Movable code-mode programs stream their own nested calls on `{"program": id}` with an
+independent `position` cursor, without leaking into the parent conversation stream. Subagents spawn
+with deferred identity binding (`phase: "binding"`) and wait for `bind` (with a `session` and
+optional `anchor`, or a `refusal`) before running. Under `attnx serve`, bash sets or clears
+`ATTN_TERMINAL_ID` per call from the calling actor's `anchor` and strips `ATTN_SESSION_ID`.
+
+After a crash or clean close, the program starts attnx again, opens the root conversation with `after`
+and any non-main cursors in `resumeWork`, and resends any command whose receipt it missed. `open`
+preflights `protocol`, `conversation`, `after`, and every cursor in `resumeWork` before mutating the
+session, stopping other roots, or driving tasks; when a conversation or cursor is missing, attnx
+sends `lost` and `refused` and ends without modifying storage.
 
 A program can let a person go back to an earlier message and go on from there. It starts attnx again on
 the same file, and opens the session with `fork` at the last `position` that came before that message:
 
 ```json
-{"type": "open", "protocol": 1, "conversation": 1, "after": 12, "fork": true, "setup": {"cwd": "/work", "model": {"provider": "openai", "model": "gpt-6-luna"}, "freeTools": ["read"]}}
+{"type": "open", "protocol": 2, "conversation": 1, "after": 12, "fork": true, "setup": {"cwd": "/work", "model": {"provider": "openai", "model": "gpt-6-luna"}, "freeTools": ["read"]}}
 ```
 
 No position comes before the first message of a session. To go back to that one, start a new session.
@@ -173,22 +191,20 @@ A fork starts a new conversation in the file. The model knows what came before t
 what came after it, and the provider's cache still has the part that stays. `opened` gives the
 `conversation` that is open now. The program stores it, and names it each time it opens the session. The
 earlier conversation stays whole, so the program can go back to it by naming that one, without `fork`. Only
-one conversation works at a time: opening one stops the work of the others, also their commands in the
+one root conversation family works at a time: opening one stops the work of the others, also their commands in the
 background. The model hears in each conversation which of its commands no longer run.
 
-`askBeside`, with a `request` and a `question`, asks the model something that stays out of the conversation.
+`askBeside` (a `work` op with `question` on `main` or a bound `agent`) asks the model something that stays out of the conversation.
 The model knows everything up to there, but no tool runs, and attnx stores neither the question nor the
-answer. The message `beside` has the same `request` and a `status`: `answered` with the `text`, or `failed`
-with `why`. Its `usage` has the tokens of every model call for it, which no run counts.
+answer. The stream frame `beside` has the same `request` and a `status`: `answered` with the `text`, or `failed`
+with `why`. Its `usage` has the tokens of every model call for it, which no run or `usageRecord` counts.
 
-An older attnx ignores `conversation` and `fork`, and opens the first conversation. It leaves
-`conversation` out of `opened`, so the program can tell. The program then has to end attnx before it
-submits anything, if it asked for another conversation or for a fork. When it named a position of another
-conversation, an older attnx can say `lost` instead, although the file still holds that conversation. That
-`lost` has no `conversation` either.
+Durable model call attempts (generations, retries, compactions, and ahead summaries) commit a
+`usageRecord` stream frame keyed by its committed entry `id`, so clients can deduplicate attempt
+costs across reconnects without relying on ephemeral `modelCalled` telemetry events.
 
 `opened.models` includes both OpenCode lists after the others only when `OPENCODE_API_KEY` is set.
-A `modelCalled` event gives the `payer`: `plan` for ChatGPT, `key` for a direct API key, or `go`,
+Both `usageRecord` frames and `modelCalled` events give the `payer`: `plan` for ChatGPT, `key` for a direct API key, or `go`,
 `go-plus`, `balance`, `byok` or `free` as reported by OpenCode. An unknown payer is `other`.
 `listCost` is the list price of this call and `cost` the charge, both in US dollars. OpenCode can
 estimate `cost` for `byok`. A zero charge on Go is `0`. An unknown amount is absent.
@@ -203,13 +219,15 @@ When a conversation takes up more than the `compactAt` tokens of its model, a su
 its older part before the model is asked again. The program can ask for that earlier with `compact`, which
 has a `request` as a message has. The list then has an item of the kind `compaction`, and keeps all that
 came before it. attnx writes the summary beside the run, some time before the conversation needs it, and
-nothing shows that. The `usage` of an `end` item leaves out a summary that ended after the run, but its
-`modelCalled` event comes all the same.
+nothing shows that. The `usage` of an `end` item leaves out a summary that ended after the run, while its
+durable `usageRecord` frame and `modelCalled` event arrive all the same.
 
-A call of `bash` with `background` is done at once, and its command goes on. The message `background` has
+A call of `bash` with `background` is done at once, and its command goes on. The stream frame `background` has
 the IDs of the calls that do so, and comes whenever they change. When the command ends, the model hears
 of it: the list gets an item of the kind `background`, and a run starts if none goes on. `stop` does not
-stop these commands. They end when attnx does, so the program keeps attnx for as long as there are any.
+stop background commands; `previewStop` and `stopGroup` preview and stop movable programs and confirmed
+child agent turns atomically, returning any withdrawn queued user messages per conversation. Background
+work ends when attnx does, so the program keeps attnx for as long as there is any.
 [wire.rs](crates/attnx-protocol/src/wire.rs) has every command and message.
 
 ## What works today

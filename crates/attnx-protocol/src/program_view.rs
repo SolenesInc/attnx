@@ -62,6 +62,11 @@ impl ProgramView {
         Ok(view)
     }
 
+    /// Owning conversation of this program host.
+    pub fn conversation(&self) -> attnx_kernel::ConversationId {
+        self.info.conversation
+    }
+
     /// True only when `entry` is a committed entry belonging specifically to this program.
     pub fn is_after(&self, entry: EntryId) -> bool {
         self.after == Some(entry)

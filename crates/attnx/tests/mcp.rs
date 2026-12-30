@@ -133,8 +133,8 @@ fn answer(mut stream: &TcpStream, asked: &Value) {
 /// Lets the call run that asks next.
 fn allow(client: &mut Client) {
     let asked = client.until(is_call("asking"));
-    let call = &asked.last().unwrap()["id"];
-    client.send(json!({"type": "decide", "call": call, "decision": "allow"}));
+    let call = asked.last().unwrap()["id"].clone();
+    client.allow_main(&call);
 }
 
 fn done(client: &mut Client) -> Value {
@@ -246,10 +246,10 @@ fn a_server_hears_that_its_call_was_stopped() {
     let mut client = Client::start_with(&folder, &service, &Value::Null, &notes.servers());
     client.ask("r1", "go");
     let asked = client.until(is_call("asking"));
-    let call = &asked.last().unwrap()["id"];
-    client.send(json!({"type": "decide", "call": call, "decision": "allow"}));
+    let call = asked.last().unwrap()["id"].clone();
+    client.allow_main(&call);
     let (_, asked) = notes.hears("tools/call");
-    client.send(json!({"type": "stop"}));
+    client.stop();
     let (_, cancelled) = notes.hears("notifications/cancelled");
     assert_eq!(cancelled["params"]["requestId"], asked["id"]);
     client.until(is_idle);

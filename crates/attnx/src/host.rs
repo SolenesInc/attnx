@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use attnx::{Bash, ChatGptAccount, Client, LocalFiles, McpProblem, McpServers, coding_sections};
-use attnx_agent::{Host, Offer};
+use attnx_agent::{AgentBinding, Host, Offer};
 use attnx_codemode::CodeMode;
 use attnx_models::{
     Answer, Anthropic, CallError, Model, OpenAi, OpenCode, Provider, Request, Source,
@@ -249,13 +249,22 @@ fn providers(keys: Keys, opencode: bool) -> Result<Host, Box<dyn Error>> {
 }
 
 fn with_tools(host: Host, background: Background) -> Host {
-    let shell = Rc::new(SECRETS.into_iter().fold(Bash::default(), Bash::hide));
+    let base_bash = match background {
+        Background::Offered => Bash::default().with_actor_env(),
+        Background::NotOffered => Bash::default(),
+    };
+    let shell = Rc::new(SECRETS.into_iter().fold(base_bash, Bash::hide));
     let commands = match background {
         Background::Offered => Vec::from(bash_with_background(shell)),
         Background::NotOffered => vec![bash(shell)],
     };
     let tools = commands.into_iter().chain(file_tools(Rc::new(LocalFiles)));
     let mut host = tools.fold(host, Host::tool).tool(CodeMode);
+    if matches!(background, Background::Offered) {
+        host = host
+            .with_agents(AgentBinding::Deferred)
+            .with_movable_programs();
+    }
     let of_project = project_sections(Rc::new(LocalFiles));
     for section in coding_sections().into_iter().chain(of_project) {
         host = host.section(section);
