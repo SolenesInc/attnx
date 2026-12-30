@@ -16,8 +16,12 @@ use serde_json::{Value, json};
 
 use crate::agents::{self, AGENT_TOOL, AgentToolStep};
 use crate::calls::{Calls, stop_calls_of};
-use crate::documents::{Ask, BackgroundCall, Decision, Live, Note, Settings, SlotStatus, Store};
+use crate::documents::{
+    Ask, BackgroundCall, Decision, Live, LiveProgram, Note, ProgramState, Settings, SlotStatus,
+    Store,
+};
 use crate::host::Host;
+use crate::program::{self, ProgramLaunch, ProgramSignal};
 use crate::progress::show_while;
 use crate::reply::{self, REPLY_TOOL, ReplyDoc};
 use crate::runs;
@@ -54,6 +58,17 @@ pub trait Tool {
     fn recall(&self, call: &ToolCall, _with: &Value) -> String {
         call.name.clone()
     }
+
+    /// Extended tool specification used when `Host::with_movable_programs` is enabled.
+    fn program_spec(&self) -> Option<ToolSpec> {
+        None
+    }
+
+    /// Parses program launch options (`background`, `description`) when `Host::with_movable_programs`
+    /// is enabled. Return `Ok(None)` for ordinary non-program tools.
+    fn program_launch(&self, _call: &ToolCall) -> Result<Option<ProgramLaunch>, ToolError> {
+        Ok(None)
+    }
 }
 
 impl<T: Tool + ?Sized> Tool for Rc<T> {
@@ -79,6 +94,14 @@ impl<T: Tool + ?Sized> Tool for Rc<T> {
 
     fn recall(&self, call: &ToolCall, with: &Value) -> String {
         (**self).recall(call, with)
+    }
+
+    fn program_spec(&self) -> Option<ToolSpec> {
+        (**self).program_spec()
+    }
+
+    fn program_launch(&self, call: &ToolCall) -> Result<Option<ProgramLaunch>, ToolError> {
+        (**self).program_launch(call)
     }
 }
 
@@ -121,6 +144,10 @@ pub struct ToolOutput {
     /// conversation's kept-value store when the call finishes with `ToolCallEnd::Done`.
     #[serde(skip)]
     pub store_updates: BTreeMap<String, Option<Value>>,
+    /// Frozen start baseline for each key in `store_updates` (`Some(value)` or `None` for absent),
+    /// checked atomically against the live store before applying `store_updates`.
+    #[serde(skip)]
+    pub store_expected: Option<BTreeMap<String, Option<Value>>>,
 }
 
 /// Why a tool has no result.
@@ -195,6 +222,10 @@ impl<'a> Call<'a> {
             return Ok(false);
         };
         let stop = self.run.commit(async |tx| {
+            let live = tx.doc(self.run.conversation(), Live::default).await?;
+            if live.programs.iter().any(|p| p.task == call.task) {
+                live.background.retain(|bg| bg.task != call.task);
+            }
             tx.abort_task(call.task).await?;
             Ok::<_, SessionError>(Step::Stay)
         });
@@ -211,6 +242,11 @@ impl<'a> Call<'a> {
     /// Whether another call (such as code mode) made this one, rather than the model directly.
     pub fn is_nested(&self) -> bool {
         matches!(self.run.input(), ToolInput::Nested { .. })
+    }
+
+    /// Whether this call is running inside a movable whole-program host (`ToolInput::Program`).
+    pub fn is_program(&self) -> bool {
+        matches!(self.run.input(), ToolInput::Program { .. })
     }
 
     pub fn arguments<T: DeserializeOwned>(&self) -> Result<T, ToolError> {
@@ -251,6 +287,22 @@ pub(crate) struct ToolTask(pub Rc<Host>);
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum ToolInput {
+    /// A whole program running under `TaskOwner::Background(conversation)`, either attached to its
+    /// foreground launcher or detached in the background.
+    Program {
+        launcher: TaskId,
+        generation: TaskId,
+        call: ToolCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        settings: Settings,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        start_values: BTreeMap<String, Value>,
+        #[serde(default)]
+        structured: bool,
+        #[serde(default)]
+        background: bool,
+    },
     /// The model made the call, in the answer that this entry holds.
     Answered {
         answer: EntryId,
@@ -265,6 +317,9 @@ pub(crate) enum ToolInput {
         /// The ID of that call.
         by: String,
         call: ToolCall,
+        /// Frozen generation task ID when spawned by a `ToolInput::Program` host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<TaskId>,
     },
     /// The call has its result, and goes on.
     Background { call: ToolCall, with: Value },
@@ -309,6 +364,12 @@ pub(crate) enum At {
         request: String,
         started: Value,
     },
+    /// A foreground launcher parked on its `ToolInput::Program` host until completion or Move.
+    AwaitProgram {
+        host: TaskId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
 }
 
 /// A call that another call made.
@@ -334,7 +395,7 @@ impl NestedCall {
         let record = session.read(move |records| records.task(task)).await?;
         let missing = || SessionError::Rejected(format!("task {task} is no nested call"));
         let record = record.ok_or_else(missing)?;
-        let Ok(ToolInput::Nested { by, call }) = serde_json::from_value(record.input) else {
+        let Ok(ToolInput::Nested { by, call, .. }) = serde_json::from_value(record.input) else {
             return Err(missing());
         };
         let (TaskState::Completing { outcome } | TaskState::Terminal { outcome }) = record.state
@@ -393,6 +454,23 @@ impl Task for ToolTask {
                         .await
                 }
             },
+            At::AwaitProgram { host, description } => {
+                match run.signal::<ProgramSignal>(ProgramSignal::KEY).await? {
+                    Some(Signalled::Value(ProgramSignal::Moved { host })) => {
+                        let receipt =
+                            program::background_receipt(host, description.as_deref(), true);
+                        self.settle(run, &asked, receipt, ToolCallEnd::Done, 0)
+                            .await
+                    }
+                    Some(Signalled::Value(ProgramSignal::Finished { end, output })) => {
+                        self.settle(run, &asked, *output, end, 0).await
+                    }
+                    None | Some(Signalled::Expired) => {
+                        self.abort_foreground_host(run, host, &asked, ToolCallEnd::Failed)
+                            .await
+                    }
+                }
+            }
             At::Call => {
                 if let Some(why) = &asked.arguments_error {
                     let end = ToolCallEnd::InvalidArguments;
@@ -411,8 +489,43 @@ impl Task for ToolTask {
                 let Some(tool) = self.0.tool_named(&asked.name).filter(|_| allowed) else {
                     return self.unavailable(run, &asked).await;
                 };
-                let settings = run.session().snapshot::<Settings>(run.conversation());
-                let free = settings.await?.and_then(|settings| settings.free_tools);
+                if self.0.movable_programs
+                    && let ToolInput::Answered { structured, .. } = run.input()
+                {
+                    match tool.program_launch(&asked) {
+                        Ok(Some(launch)) => {
+                            return self.launch_program(run, &asked, launch, *structured).await;
+                        }
+                        Ok(None) => {}
+                        Err(ToolError::Arguments(why)) => {
+                            return self
+                                .settle(
+                                    run,
+                                    &asked,
+                                    failure(format!(
+                                        "The arguments of {} are wrong: {why}",
+                                        asked.name
+                                    )),
+                                    ToolCallEnd::InvalidArguments,
+                                    0,
+                                )
+                                .await;
+                        }
+                        Err(ToolError::Failed(why)) => {
+                            return self
+                                .settle(run, &asked, failure(why), ToolCallEnd::Failed, 0)
+                                .await;
+                        }
+                    }
+                }
+                let free = match run.input() {
+                    ToolInput::Program { settings, .. } => settings.free_tools.clone(),
+                    _ => run
+                        .session()
+                        .snapshot::<Settings>(run.conversation())
+                        .await?
+                        .and_then(|settings| settings.free_tools),
+                };
                 let is_decided = matches!(run.input(), ToolInput::Background { .. });
                 if !is_decided && free.is_some_and(|free| !free.contains(&asked.name)) {
                     let ask = Step::Sleep {
@@ -473,6 +586,9 @@ impl Task for ToolTask {
         let end = ToolCallEnd::Aborted;
         match at {
             At::Execute { .. } | At::Rest { .. } => self.cut_off(run, &asked, end).await,
+            At::AwaitProgram { host, .. } => {
+                self.abort_foreground_host(run, host, &asked, end).await
+            }
             At::AwaitAgent { .. } | At::AwaitBind { .. } => {
                 let output = failure(format!("{} was aborted while waiting.", asked.name));
                 self.settle(run, &asked, output, end, 0).await
@@ -492,11 +608,25 @@ impl Task for ToolTask {
     ) -> Result<(), SessionError> {
         let unreadable = |error: serde_json::Error| SessionError::Rejected(error.to_string());
         let input: ToolInput = serde_json::from_value(task.input.clone()).map_err(unreadable)?;
+        // If a foreground launcher faults while attached to its program host, abort the foreground
+        // host and its nested calls in the same commit.
+        if matches!(input, ToolInput::Answered { .. })
+            && let Some(live) = tx.existing_doc::<Live>(task.conversation_id).await?
+        {
+            let host = live
+                .programs
+                .iter()
+                .find(|p| p.launcher == task.id && p.state == ProgramState::Foreground)
+                .map(|p| p.task);
+            if let Some(host) = host {
+                let _ = tx.abort_task(host).await?;
+            }
+        }
         let asked = match &input {
             ToolInput::Answered { answer, call, .. } => call_in(tx.entry(*answer).await?, call),
-            ToolInput::Nested { call, .. } | ToolInput::Background { call, .. } => {
-                Some(call.clone())
-            }
+            ToolInput::Program { call, .. }
+            | ToolInput::Nested { call, .. }
+            | ToolInput::Background { call, .. } => Some(call.clone()),
         };
         let Some(asked) = asked else {
             return Ok(());
@@ -513,6 +643,177 @@ impl Task for ToolTask {
 }
 
 impl ToolTask {
+    /// Launches a whole program as a `ToolInput::Program` task under `TaskOwner::Background`
+    /// even when starting in foreground. Background starts register and settle atomically;
+    /// foreground starts park the launcher on `ProgramSignal`.
+    async fn launch_program(
+        &self,
+        run: &Run<Self>,
+        asked: &ToolCall,
+        launch: ProgramLaunch,
+        structured: bool,
+    ) -> Result<(), TaskError> {
+        let conversation = run.conversation();
+        let settings = runs::settings_for_turn(run.session(), conversation).await?;
+        let description = program::normalize_description(launch.description.as_deref());
+        let launcher = run.id();
+        let began = run.session().now();
+        let mut settled: Option<SettledTelemetry> = None;
+
+        run.commit(async |tx| {
+            let live_snapshot = tx.existing_doc::<Live>(conversation).await?.cloned();
+            let generation = run
+                .record()
+                .owner
+                .or_else(|| {
+                    live_snapshot
+                        .as_ref()
+                        .and_then(|l| l.run.as_ref())
+                        .map(|r| r.task)
+                })
+                .unwrap_or(launcher);
+            let start_values = tx
+                .existing_doc::<Store>(conversation)
+                .await?
+                .map(|s| s.values.clone())
+                .unwrap_or_default();
+            let input = ToolInput::Program {
+                launcher,
+                generation,
+                call: asked.clone(),
+                description: description.clone(),
+                settings: settings.clone(),
+                start_values,
+                structured,
+                background: launch.background,
+            };
+            let host = tx
+                .create_task::<ToolTask>(TaskOwner::Background(conversation), input)
+                .await?;
+            let state = if launch.background {
+                ProgramState::Background
+            } else {
+                ProgramState::Foreground
+            };
+            let live = tx.doc(conversation, Live::default).await?;
+            live.programs.push(LiveProgram {
+                task: host,
+                launcher,
+                generation,
+                call: asked.id.clone(),
+                name: asked.name.clone(),
+                description: description.clone(),
+                state,
+                status: SlotStatus::Pending,
+                output: None,
+                slots: Vec::new(),
+            });
+            if launch.background {
+                live.background.push(BackgroundCall {
+                    id: host,
+                    generation,
+                    call: asked.id.clone(),
+                    name: asked.name.clone(),
+                    task: host,
+                });
+                let receipt = program::background_receipt(host, description.as_deref(), false);
+                let (step, tel) = settle_in_tx(tx, run, asked, Ok(receipt)).await?;
+                settled = Some(tel);
+                return Ok::<_, SessionError>(step);
+            }
+            if let Some(slot) = live.slot(launcher) {
+                slot.status = SlotStatus::Running;
+                slot.program = Some(host);
+            }
+            Ok(Step::Sleep {
+                then: At::AwaitProgram { host, description },
+                until: None,
+                signals: vec![ProgramSignal::key(ProgramSignal::KEY)],
+            })
+        })
+        .await?;
+
+        if let Some(tel) = settled {
+            let milliseconds = run.session().now().saturating_sub(began);
+            self.report(
+                conversation,
+                run.input(),
+                asked,
+                tel.bytes,
+                tel.end,
+                milliseconds,
+            );
+            self.0.report_run(conversation, None, tel.started);
+        }
+        Ok(())
+    }
+
+    /// Aborts a still-foreground program host in the same commit as its launcher's abort/failure,
+    /// settling the launcher with any partial output tail captured so far.
+    async fn abort_foreground_host(
+        &self,
+        run: &Run<Self>,
+        host: TaskId,
+        asked: &ToolCall,
+        end: ToolCallEnd,
+    ) -> Result<(), TaskError> {
+        let conversation = run.conversation();
+        let mut bytes = 0usize;
+        let mut started = false;
+        run.commit(async |tx| {
+            let mut tail: Option<Tail> = None;
+            let mut should_abort_host = false;
+            if let Some(live) = tx.existing_doc::<Live>(conversation).await? {
+                if let Some(program) = live.programs.iter().find(|p| p.task == host)
+                    && program.state == ProgramState::Foreground
+                {
+                    tail = program.output.clone();
+                    should_abort_host = true;
+                }
+                if tail.is_none()
+                    && let Some(slot) = live.tools.iter().find(|s| s.task == run.id())
+                {
+                    tail = slot.output.clone();
+                }
+            }
+            if should_abort_host {
+                let _ = tx.abort_task(host).await?;
+            }
+            let mut output = tail.unwrap_or_default();
+            output.cut();
+            let note = match end {
+                ToolCallEnd::Aborted => {
+                    format!(
+                        "{} was aborted. It may have done a part of its work.",
+                        asked.name
+                    )
+                }
+                _ => format!("{} failed while waiting on its program host.", asked.name),
+            };
+            let text = Some(output.text()).filter(|text| !text.is_empty());
+            let result_output = ToolOutput {
+                content: text.map(Part::text).into_iter().collect(),
+                notes: output.missing().into_iter().chain([note]).collect(),
+                is_error: true,
+                ..ToolOutput::default()
+            };
+            bytes = output_bytes(run.input(), &result_output);
+            let stored = store(tx, run.record(), run.input(), asked, result_output, end).await?;
+            started = stored.started;
+            Ok::<_, SessionError>(match end {
+                ToolCallEnd::Aborted => Step::Aborted {
+                    reason: None,
+                    result: Some(stored.result),
+                },
+                _ => Step::Done(stored.result),
+            })
+        })
+        .await?;
+        self.report(conversation, run.input(), asked, bytes, end, 0);
+        self.0.report_run(conversation, None, started);
+        Ok(())
+    }
+
     async fn unavailable(&self, run: &Run<Self>, asked: &ToolCall) -> Result<(), TaskError> {
         let output = failure(format!("There is no tool {}.", asked.name));
         self.settle(run, asked, output, ToolCallEnd::Unavailable, 0)
@@ -590,7 +891,14 @@ impl ToolTask {
         tool: &dyn Tool,
     ) -> Result<(), TaskError> {
         let began = run.session().now();
-        let settings = run.session().snapshot::<Settings>(run.conversation());
+        let cwd = match run.input() {
+            ToolInput::Program { settings, .. } => settings.cwd.clone(),
+            _ => run
+                .session()
+                .snapshot::<Settings>(run.conversation())
+                .await?
+                .and_then(|settings| settings.cwd),
+        };
         let allowed_tools =
             agents::effective_tools_for_session(run.session(), &self.0, run.conversation()).await?;
         let call = Call {
@@ -598,16 +906,29 @@ impl ToolTask {
             asked,
             host: &self.0,
             allowed_tools,
-            cwd: settings.await?.and_then(|settings| settings.cwd),
+            cwd,
             output: Growing::default(),
         };
         let work = match run.input() {
             ToolInput::Background { with, .. } => tool.go_on(&call, with),
             _ => tool.run(&call),
         };
+        let is_program = matches!(run.input(), ToolInput::Program { .. });
         let show = |live: &mut Live| {
-            if let Some(slot) = live.slot(run.id()) {
-                slot.output = Some(call.output.now().clone());
+            let tail = call.output.now().clone();
+            if is_program {
+                if let Some(program) = live.program(run.id()) {
+                    program.output = Some(tail.clone());
+                    let launcher =
+                        (program.state == ProgramState::Foreground).then_some(program.launcher);
+                    if let Some(launcher) = launcher
+                        && let Some(slot) = live.slot(launcher)
+                    {
+                        slot.output = Some(tail);
+                    }
+                }
+            } else if let Some(slot) = live.slot(run.id()) {
+                slot.output = Some(tail);
             }
         };
         let work = show_while(run, work, || call.output.changed(), show);
@@ -638,7 +959,10 @@ impl ToolTask {
         end: ToolCallEnd,
     ) -> Result<(), TaskError> {
         let live = run.session().snapshot::<Live>(run.conversation()).await?;
-        let output = live.and_then(|mut live| live.slot(run.id())?.output.take());
+        let output = live.and_then(|mut live| match run.input() {
+            ToolInput::Program { .. } => live.program(run.id())?.output.take(),
+            _ => live.slot(run.id())?.output.take(),
+        });
         let mut output = output.unwrap_or_default();
         output.cut();
         let name = &asked.name;
@@ -670,31 +994,27 @@ impl ToolTask {
         milliseconds: u64,
     ) -> Result<(), TaskError> {
         let updates = std::mem::take(&mut output.store_updates);
+        let expected = output.store_expected.take();
         let mut has_started = false;
         let mut bytes = 0;
         run.commit(async |tx| {
-            if end == ToolCallEnd::Done && !updates.is_empty() {
-                let applied = match tx.existing_doc::<Store>(run.conversation()).await? {
-                    Some(kept) => kept.apply(updates),
-                    None if updates.values().any(Option::is_some) => {
-                        let mut fresh = Store::default();
-                        match fresh.apply(updates) {
-                            Ok(()) => {
-                                tx.doc(run.conversation(), || fresh).await?;
-                                Ok(())
-                            }
-                            Err(why) => Err(why),
-                        }
-                    }
-                    None => Ok(()),
-                };
-                if let Err(why) = applied {
-                    output
-                        .notes
-                        .push(format!("Could not save stored values: {why}"));
-                    output.is_error = true;
-                    end = ToolCallEnd::Failed;
-                }
+            let aborted = matches!(run.input(), ToolInput::Program { .. })
+                && tx
+                    .task(run.id())
+                    .await?
+                    .is_some_and(|task| task.abort_requested);
+            if aborted {
+                end = ToolCallEnd::Aborted;
+            } else {
+                program::apply_store_updates(
+                    tx,
+                    run.conversation(),
+                    &mut output,
+                    &mut end,
+                    updates,
+                    expected,
+                )
+                .await?;
             }
             bytes = output_bytes(run.input(), &output);
             let stored = store(tx, run.record(), run.input(), asked, output, end).await?;
@@ -724,8 +1044,11 @@ impl ToolTask {
         end: ToolCallEnd,
         milliseconds: u64,
     ) {
-        // The call counted when it gave its result.
-        if let ToolInput::Background { .. } = input {
+        // The call counted when its launcher gave its result.
+        if matches!(
+            input,
+            ToolInput::Background { .. } | ToolInput::Program { .. }
+        ) {
             return;
         }
         self.0.telemetry.emit(|| Event::ToolCalled {
@@ -797,9 +1120,14 @@ async fn enter(
     status: SlotStatus,
     step: Step<ToolTask>,
 ) -> Result<(), TaskError> {
+    let is_program = matches!(run.input(), ToolInput::Program { .. });
     run.commit(async |tx| {
         let live: &mut Live = tx.doc(run.conversation(), Live::default).await?;
-        if let Some(slot) = live.slot(run.id()) {
+        if is_program {
+            if let Some(program) = live.program(run.id()) {
+                program.status = status;
+            }
+        } else if let Some(slot) = live.slot(run.id()) {
             slot.status = status;
         }
         Ok::<_, SessionError>(step)
@@ -851,7 +1179,9 @@ fn size(part: &Part) -> usize {
 async fn asked(run: &Run<ToolTask>) -> Result<ToolCall, SessionError> {
     let (id, call) = match run.input() {
         ToolInput::Answered { answer, call, .. } => (*answer, call),
-        ToolInput::Nested { call, .. } | ToolInput::Background { call, .. } => {
+        ToolInput::Program { call, .. }
+        | ToolInput::Nested { call, .. }
+        | ToolInput::Background { call, .. } => {
             return Ok(call.clone());
         }
     };
@@ -885,6 +1215,67 @@ async fn store(
     end: ToolCallEnd,
 ) -> Result<Stored, SessionError> {
     let conversation = task.conversation_id;
+    if let ToolInput::Program {
+        launcher,
+        generation,
+        description,
+        background: started_bg,
+        ..
+    } = input
+    {
+        let live = tx.doc(conversation, Live::default).await?;
+        let removed_program = live.programs.extract_if(.., |p| p.task == task.id).next();
+        let removed_bg = live
+            .background
+            .extract_if(.., |bg| bg.task == task.id)
+            .next();
+        let is_background = removed_bg.is_some()
+            || removed_program
+                .as_ref()
+                .map_or(*started_bg, |p| p.state == ProgramState::Background);
+        let fallback = program::fallback_description(asked);
+        let desc = description.as_deref().unwrap_or(fallback.as_str());
+        if is_background {
+            if end == ToolCallEnd::Aborted {
+                if let Some(bg) = removed_bg {
+                    let tail = removed_program.and_then(|p| p.output);
+                    program::tell_program_stopped(tx, conversation, bg, Some(desc), tail).await?;
+                }
+                return Ok(Stored {
+                    result: None,
+                    started: false,
+                });
+            }
+            let bg = removed_bg.unwrap_or(BackgroundCall {
+                id: task.id,
+                generation: *generation,
+                call: asked.id.clone(),
+                name: asked.name.clone(),
+                task: task.id,
+            });
+            let started =
+                program::tell_program_end(tx, conversation, task.id, bg, Some(desc), output, end)
+                    .await?;
+            return Ok(Stored {
+                result: None,
+                started,
+            });
+        }
+        let _ = tx
+            .signal(
+                *launcher,
+                ProgramSignal::KEY,
+                &ProgramSignal::Finished {
+                    end,
+                    output: Box::new(output),
+                },
+            )
+            .await?;
+        return Ok(Stored {
+            result: None,
+            started: false,
+        });
+    }
     if let ToolInput::Background { .. } = input {
         let started = tell_end(tx, task, output, end).await?;
         let result = None;
@@ -907,9 +1298,15 @@ async fn store(
         let live = tx.doc(conversation, Live::default).await?;
         live.background.push(background);
     }
-    if let ToolInput::Nested { .. } = input {
+    if let ToolInput::Nested {
+        generation: nested_gen,
+        ..
+    } = input
+    {
         let task = task.id;
-        let note = generation.map(|generation| Note::Nested { generation, task });
+        let note = nested_gen
+            .or(generation)
+            .map(|generation| Note::Nested { generation, task });
         let entry = NewEntry {
             kind: "nested-call".into(),
             data: note.map(|note| note.json()),
@@ -917,7 +1314,7 @@ async fn store(
         };
         tx.append_entry(conversation, entry).await?;
         let live = tx.doc(conversation, Live::default).await?;
-        live.tools.retain(|slot| slot.task != task);
+        live.remove_slot(task);
         let result = Some(Found { end, output });
         return Ok(Stored { result, started });
     }
@@ -961,6 +1358,12 @@ pub(crate) async fn recall(
         let input = input.and_then(|input| serde_json::from_value(input).ok());
         let what = match (input, host.tool_named(&name)) {
             (Some(ToolInput::Background { call, with }), Some(tool)) => tool.recall(&call, &with),
+            (
+                Some(ToolInput::Program {
+                    description, call, ..
+                }),
+                _,
+            ) => description.unwrap_or_else(|| program::fallback_description(&call)),
             _ => name,
         };
         text += &format!("\n- {id}: {what}");

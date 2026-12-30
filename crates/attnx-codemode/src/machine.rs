@@ -1,10 +1,20 @@
 //! The engine that runs a program. Nothing outside this file knows which one it is.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+thread_local! {
+    static ACTIVE_VMS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Number of live PsychoScript VM sessions currently resident on this thread.
+/// Drops to 0 when every waiting program has parked or finished.
+pub fn active_vms() -> usize {
+    ACTIVE_VMS.with(Cell::get)
+}
 
 use attnx_agent::{MAX_STORE_BYTES, MAX_STORE_VALUE_BYTES};
 use psychoscript::{
@@ -207,6 +217,7 @@ impl Machine {
             roots.map_err(|error| cx.format_val(error))
         });
         let (start, hear) = roots.map_err(why)??;
+        ACTIVE_VMS.with(|count| count.set(count.get() + 1));
         Ok(Machine {
             engine,
             start,
@@ -274,6 +285,12 @@ impl Machine {
             stretch.end = Some(Err(error));
         }
         stretch
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        ACTIVE_VMS.with(|count| count.set(count.get().saturating_sub(1)));
     }
 }
 

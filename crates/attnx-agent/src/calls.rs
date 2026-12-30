@@ -4,7 +4,7 @@ use std::pin::pin;
 
 use attnx_kernel::delta::Op;
 use attnx_kernel::{
-    Document, JoinPolicy, Place, Run, Session, SessionError, Step, TaskId, TaskOwner,
+    Document, JoinPolicy, Place, Run, Session, SessionError, Step, TaskId, TaskOwner, TaskState,
 };
 use attnx_models::ToolCall;
 use futures::FutureExt;
@@ -12,7 +12,7 @@ use futures::future::{Either, select, select_all};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::documents::{Live, Slot, Store};
+use crate::documents::{Live, ProgramState, Slot, Store};
 use crate::tool::{At, Call, Found, NestedCall, ToolError, ToolInput, ToolTask};
 
 /// How many calls of one tool run at once. On 24 cores, 1,000 reads took 5.4 s one by one, 0.9 s with
@@ -108,19 +108,29 @@ impl<'a> Calls<'a> {
         let journal = match journal {
             Some(journal) => journal,
             None => {
-                let store = session.snapshot::<Store>(call.run.conversation()).await?;
-                let structured = matches!(
-                    call.run.input(),
-                    ToolInput::Answered {
-                        structured: true,
+                let (start_values, structured) = match call.run.input() {
+                    ToolInput::Program {
+                        start_values,
+                        structured,
                         ..
+                    } => (start_values.clone(), *structured),
+                    ToolInput::Answered { structured, .. } => {
+                        let store = session.snapshot::<Store>(call.run.conversation()).await?;
+                        (
+                            store.map(|store| store.values).unwrap_or_default(),
+                            *structured,
+                        )
                     }
-                );
+                    _ => {
+                        let store = session.snapshot::<Store>(call.run.conversation()).await?;
+                        (store.map(|store| store.values).unwrap_or_default(), false)
+                    }
+                };
                 Journal {
                     began_at: session.now(),
                     calls: Vec::new(),
                     heard: Vec::new(),
-                    start_values: store.map(|store| store.values).unwrap_or_default(),
+                    start_values,
                     structured,
                 }
             }
@@ -271,6 +281,10 @@ impl<'a> Calls<'a> {
             return Err(ToolError::Failed(why));
         }
         let journal = &mut self.journal;
+        let (is_program, program_generation) = match run.input() {
+            ToolInput::Program { generation, .. } => (true, Some(*generation)),
+            _ => (false, None),
+        };
         let begin = run.commit(async |tx| {
             let by = &self.call.asked.id;
             let mut slots = Vec::new();
@@ -280,6 +294,7 @@ impl<'a> Calls<'a> {
                 let input = ToolInput::Nested {
                     by: by.clone(),
                     call,
+                    generation: program_generation,
                 };
                 let owner = TaskOwner::Task(run.id());
                 let task = tx.create_task::<ToolTask>(owner, input).await?;
@@ -288,7 +303,13 @@ impl<'a> Calls<'a> {
             }
             *tx.doc(run.id(), || journal.clone()).await? = journal.clone();
             let live = tx.doc(run.conversation(), Live::default).await?;
-            live.tools.extend(slots);
+            if is_program {
+                if let Some(program) = live.program(run.id()) {
+                    program.slots.extend(slots);
+                }
+            } else {
+                live.tools.extend(slots);
+            }
             let calls = journal.calls.len();
             Ok::<_, SessionError>(Step::Go(At::Execute { calls }))
         });
@@ -299,30 +320,82 @@ impl<'a> Calls<'a> {
         Ok(())
     }
 
-    /// Waits for the next end. When every call sleeps, the tool does too, so that a host can end its
-    /// process, and no crash counts against the tool meanwhile.
+    /// Waits for the next end. When every open call is parked (`Sleeping` or `Waiting`), parks
+    /// this tool task too (`Step::Wait` on `open`, policy `Any`) so its JS VM is dropped and
+    /// crashes/waits do not consume restarts.
     async fn wait(&mut self) -> Result<Option<usize>, SessionError> {
-        let (session, open) = (self.session(), self.open_tasks());
-        match select(pin!(self.next_end()), pin!(rest(session, &open))).await {
-            Either::Left((ended, _)) => return ended,
-            Either::Right((rested, _)) => rested?,
-        }
-        let (run, calls) = (self.call.run, self.journal.calls.len());
-        let output = self.call.output_now();
-        let sleep = run.commit(async |tx| {
-            let live = tx.doc(run.conversation(), Live::default).await?;
-            if let Some(slot) = live.slot(run.id()) {
-                slot.output = Some(output);
+        let is_program = matches!(self.call.run.input(), ToolInput::Program { .. });
+        loop {
+            let (session, open) = (self.session(), self.open_tasks());
+            let park_wait = async {
+                if is_program {
+                    if open.is_empty() {
+                        pending::<Result<(), SessionError>>().await
+                    } else {
+                        session.wait_until_at_rest(&open).await
+                    }
+                } else {
+                    rest(session, &open).await
+                }
+            };
+            match select(pin!(self.next_end()), pin!(park_wait)).await {
+                Either::Left((ended, _)) => return ended,
+                Either::Right((rested, _)) => rested?,
             }
-            Ok::<_, SessionError>(Step::Wait {
-                then: At::Rest { calls },
-                on: open,
-                policy: JoinPolicy::Any,
-            })
-        });
-        sleep.await?;
-        // The task drops the tool now.
-        pending().await
+            let (run, calls) = (self.call.run, self.journal.calls.len());
+            let output = self.call.output_now();
+            let mut parked = false;
+            let mut any_ended = false;
+            let sleep = run.commit(async |tx| {
+                for task_id in &open {
+                    let Some(task) = tx.task(*task_id).await? else {
+                        any_ended = true;
+                        return Ok::<_, SessionError>(Step::Stay);
+                    };
+                    if matches!(task.state, TaskState::Terminal { .. }) {
+                        any_ended = true;
+                        return Ok(Step::Stay);
+                    }
+                    if task.abort_requested
+                        || !matches!(
+                            task.state,
+                            TaskState::Sleeping { .. } | TaskState::Waiting { .. }
+                        )
+                    {
+                        return Ok(Step::Stay);
+                    }
+                }
+                let live = tx.doc(run.conversation(), Live::default).await?;
+                if is_program {
+                    if let Some(program) = live.program(run.id()) {
+                        program.output = Some(output.clone());
+                        let launcher =
+                            (program.state == ProgramState::Foreground).then_some(program.launcher);
+                        if let Some(launcher) = launcher
+                            && let Some(slot) = live.slot(launcher)
+                        {
+                            slot.output = Some(output);
+                        }
+                    }
+                } else if let Some(slot) = live.slot(run.id()) {
+                    slot.output = Some(output);
+                }
+                parked = true;
+                Ok(Step::Wait {
+                    then: At::Rest { calls },
+                    on: open.clone(),
+                    policy: JoinPolicy::Any,
+                })
+            });
+            sleep.await?;
+            if parked {
+                // The task drops the tool (and its PsychoScript VM) now.
+                pending().await
+            }
+            if any_ended {
+                return self.next_end().await;
+            }
+        }
     }
 
     /// Waits until one of the calls has ended.

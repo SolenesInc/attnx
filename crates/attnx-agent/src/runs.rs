@@ -316,6 +316,7 @@ async fn begin(
     };
     let run = LiveRun {
         task,
+        origin: Some(task),
         inputs,
         first,
         frozen,
@@ -333,8 +334,10 @@ async fn begin(
 /// Takes away all that belongs to a run.
 fn clear(live: &mut Live) -> Option<LiveRun> {
     let background = std::mem::take(&mut live.background);
+    let programs = std::mem::take(&mut live.programs);
     let before = Live {
         background,
+        programs,
         ..Live::default()
     };
     std::mem::replace(live, before).run
@@ -453,7 +456,7 @@ pub(crate) async fn end(
         for item in items {
             if is_notice(tx, &item).await? {
                 notices.push(item);
-            } else if matches!(item.ask, Ask::Agent { .. }) {
+            } else if end != RunEnd::Aborted && matches!(item.ask, Ask::Agent { .. }) {
                 carrier_requests.push(item);
             } else {
                 kept.push(item);

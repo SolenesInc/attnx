@@ -8,6 +8,7 @@ mod context;
 mod documents;
 mod generation;
 mod host;
+mod program;
 mod progress;
 mod reply;
 mod runs;
@@ -23,11 +24,16 @@ pub use beside::Beside;
 pub use calls::{Calls, Heard};
 pub use documents::{
     Ask, Attempt, BackgroundCall, CompactionEnd, CompactionReason, CompactionReport, Decision,
-    Inbox, Live, LiveCompaction, LiveRun, MAX_STORE_BYTES, MAX_STORE_VALUE_BYTES, Mode,
-    ModelFailure, ModelRef, Note, Queued, Retry, RunFailure, RunReport, Settings, Slot, SlotStatus,
-    Totals,
+    Inbox, Live, LiveCompaction, LiveProgram, LiveRun, MAX_STORE_BYTES, MAX_STORE_VALUE_BYTES,
+    Mode, ModelFailure, ModelRef, Note, ProgramState, Queued, Retry, RunFailure, RunReport,
+    Settings, Slot, SlotStatus, StoreConflict, Totals,
 };
 pub use host::{Host, Offer, Section, SectionText, Skill, SkillList};
+pub use program::{
+    ConfirmedAgentStop, MoveOutcome, ProgramLaunch, SkippedStop, SkippedStopReason,
+    StopAgentPreview, StopOperation, StopPreview, StopProgramPreview, StopResult, StopScope,
+    StopSelection, StopSender,
+};
 pub use reply::REPLY_TOOL;
 pub use tail::{MAX_BYTES, MAX_LINES, PROGRAM_MAX_BYTES, Tail};
 pub use tool::{Call, Found, NestedCall, Tool, ToolError, ToolOutput};

@@ -17,10 +17,11 @@ use crate::beside::{self, Beside};
 use crate::compaction::Compaction;
 use crate::context;
 use crate::documents::{
-    Ask, Decision, Inbox, Live, Mode, ModelRef, Note, Queued, Settings, Totals,
+    Ask, Decision, Inbox, Live, LiveProgram, Mode, ModelRef, Note, Queued, Settings, Totals,
 };
 use crate::generation::Generation;
 use crate::host::{Host, Offer, Skill};
+use crate::program::{self, MoveOutcome, StopPreview, StopResult, StopScope, StopSelection};
 use crate::runs;
 use crate::tool::{NestedCall, ToolTask};
 
@@ -194,6 +195,21 @@ impl Agent {
     pub async fn sweep_orphan_anchors(&self) -> Result<Vec<TaskId>, SessionError> {
         agents::sweep_orphan_anchors(&self.session).await
     }
+
+    /// Computes a fresh preview of the exact live programs and agent operations affected by
+    /// stopping `scope`.
+    pub async fn preview_stop(&self, scope: StopScope) -> Result<StopPreview, SessionError> {
+        program::preview_stop(&self.session, scope).await
+    }
+
+    /// Atomically stops the primary target of `selection.scope` and only the confirmed live agent
+    /// operations whose fresh state still matches `selection`. Never archives any agent.
+    pub async fn stop_with_agents(
+        &self,
+        selection: StopSelection,
+    ) -> Result<StopResult, SessionError> {
+        program::stop_with_agents(&self.session, selection).await
+    }
 }
 
 impl Conversation {
@@ -319,6 +335,24 @@ impl Conversation {
                 tx.signal(call, Decision::KEY, &decision).await
             })
             .await
+    }
+
+    /// Active whole-program hosts currently running on this conversation (foreground and background).
+    pub async fn programs(&self) -> Result<Vec<LiveProgram>, SessionError> {
+        let live = self.session().snapshot::<Live>(self.id).await?;
+        Ok(live.map(|live| live.programs).unwrap_or_default())
+    }
+
+    /// Atomically moves a foreground program on this conversation into the background and releases
+    /// its launcher with a receipt.
+    pub async fn move_program(&self, program: TaskId) -> Result<MoveOutcome, SessionError> {
+        program::move_program(self.session(), self.id, program).await
+    }
+
+    /// Stops one program host (foreground or background) and its nested tool calls on this
+    /// conversation without stopping subagents.
+    pub async fn stop_program(&self, program: TaskId) -> Result<bool, SessionError> {
+        program::stop_program(self.session(), self.id, program).await
     }
 
     /// Stops the run and everything below it, and returns the messages that waited, which no run
@@ -454,6 +488,9 @@ impl Conversation {
 
     async fn stop(&self, tx: &mut Tx<'_>, background: bool) -> Result<Vec<Queued>, SessionError> {
         let stop_count = agents::record_stop(tx, self.id).await?;
+        if !background {
+            program::abort_foreground_in_tx(tx, self.id).await?;
+        }
         tx.abort_conversation(self.id, background);
         let withdrawn = runs::extract_non_notices(tx, self.id).await?;
         for item in &withdrawn {

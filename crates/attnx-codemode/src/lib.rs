@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use attnx_agent::{
     Call, Calls, MAX_BYTES, MAX_LINES, MAX_STORE_BYTES, MAX_STORE_VALUE_BYTES, NestedCall,
-    PROGRAM_MAX_BYTES, Tool, ToolError, ToolOutput,
+    PROGRAM_MAX_BYTES, ProgramLaunch, Tool, ToolError, ToolOutput,
 };
 use attnx_models::{Part, ToolCall, ToolSpec};
 use attnx_telemetry::ToolCallEnd;
@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::machine::Machine;
+pub use crate::machine::active_vms;
 
 /// How many calls and notes the model hears of at the end.
 const TOLD: usize = 20;
@@ -28,8 +29,19 @@ const NOTE: usize = 500;
 pub struct CodeMode;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Arguments {
     code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProgramArguments {
+    code: String,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 impl Tool for CodeMode {
@@ -72,6 +84,41 @@ impl Tool for CodeMode {
         }
     }
 
+    fn program_spec(&self) -> Option<ToolSpec> {
+        let mut spec = self.spec();
+        spec.description.push_str(
+            " Pass `background: true` (with an optional short `description`) to start the whole \
+             program in the background and return its ID immediately; you will receive one \
+             message when it finishes.",
+        );
+        spec.parameters = json!({
+            "type": "object",
+            "properties": {
+                "code": {"type": "string"},
+                "background": {
+                    "type": "boolean",
+                    "description": "Start this program in the background and return immediately with its program ID."
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Short description shown while the program runs and in its completion notice."
+                }
+            },
+            "required": ["code"],
+            "additionalProperties": false,
+        });
+        Some(spec)
+    }
+
+    fn program_launch(&self, call: &ToolCall) -> Result<Option<ProgramLaunch>, ToolError> {
+        let args: ProgramArguments = serde_json::from_value(Value::Object(call.arguments.clone()))
+            .map_err(|error| ToolError::Arguments(error.to_string()))?;
+        Ok(Some(ProgramLaunch {
+            background: args.background,
+            description: args.description,
+        }))
+    }
+
     /// The program does nothing but compute and make calls, and those never run twice.
     fn can_repeat(&self) -> bool {
         true
@@ -79,7 +126,11 @@ impl Tool for CodeMode {
 
     fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
         async move {
-            let Arguments { code } = call.arguments()?;
+            let code = if call.is_program() {
+                call.arguments::<ProgramArguments>()?.code
+            } else {
+                call.arguments::<Arguments>()?.code
+            };
             let tools: Vec<&str> = call.tools().map(|tool| tool.name.as_str()).collect();
             let mut calls = call.calls().await?;
             // Two programs that begin at the same time get different numbers.
@@ -183,12 +234,19 @@ async fn result(
         })
         .collect();
     notes.extend(list(title, count, &told));
+    let store_expected = (!store_updates.is_empty()).then(|| {
+        store_updates
+            .keys()
+            .map(|k| (k.clone(), calls.start_values().get(k).cloned()))
+            .collect()
+    });
     let text = Some(output.text()).filter(|text| !text.is_empty());
     Ok(ToolOutput {
         content: text.map(Part::text).into_iter().collect(),
         notes,
         is_error,
         store_updates,
+        store_expected,
         ..ToolOutput::default()
     })
 }

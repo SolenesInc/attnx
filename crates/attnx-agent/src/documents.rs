@@ -26,6 +26,27 @@ pub const MAX_STORE_VALUE_BYTES: usize = 256 * 1024;
 /// Maximum serialized UTF-8 bytes across all kept values in a conversation. pi-durable draws the
 /// line here too.
 pub const MAX_STORE_BYTES: usize = 1024 * 1024;
+/// Maximum serialized UTF-8 bytes of one current value included directly in a store conflict note.
+const CONFLICT_VALUE_BUDGET: usize = 4 * 1024;
+/// Maximum total serialized UTF-8 bytes of current values across all keys in one conflict payload.
+const CONFLICT_TOTAL_BUDGET: usize = 16 * 1024;
+
+/// One conflicting key reported when a program's atomic store save is rejected.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreConflict {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub too_large: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
 
 /// Values kept across tool calls in a conversation. A fork starts with the values as of its entry.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -39,6 +60,61 @@ impl Store {
         serde_json::to_string(value)
             .expect("serde_json::Value serializes to JSON")
             .len()
+    }
+
+    /// Checks whether any updated or deleted key changed since `expected` to a value different from
+    /// both `expected` and the proposed value. JSON `null` differs from absence (`None`).
+    pub(crate) fn conflicts(
+        current_values: &BTreeMap<String, Value>,
+        expected: &BTreeMap<String, Option<Value>>,
+        updates: &BTreeMap<String, Option<Value>>,
+    ) -> Vec<StoreConflict> {
+        let mut out = Vec::new();
+        let mut budget_used = 0usize;
+        for (key, want) in updates {
+            let live = current_values.get(key);
+            let base = expected.get(key).and_then(Option::as_ref);
+            if live != base && live != want.as_ref() {
+                match live {
+                    None => out.push(StoreConflict {
+                        key: key.clone(),
+                        current: None,
+                        missing: true,
+                        too_large: false,
+                        bytes: None,
+                        hint: None,
+                    }),
+                    Some(value) => {
+                        let bytes = Self::value_bytes(value);
+                        if bytes <= CONFLICT_VALUE_BUDGET
+                            && budget_used.saturating_add(bytes) <= CONFLICT_TOTAL_BUDGET
+                        {
+                            budget_used += bytes;
+                            out.push(StoreConflict {
+                                key: key.clone(),
+                                current: Some(value.clone()),
+                                missing: false,
+                                too_large: false,
+                                bytes: None,
+                                hint: None,
+                            });
+                        } else {
+                            out.push(StoreConflict {
+                                key: key.clone(),
+                                current: None,
+                                missing: false,
+                                too_large: true,
+                                bytes: Some(bytes),
+                                hint: Some(format!(
+                                    "Call load({key:?}) in a fresh program to inspect the current value."
+                                )),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn entry_bytes(key: &str, value: &Value) -> usize {
@@ -265,6 +341,48 @@ pub struct Live {
     /// The calls that go on in the background, oldest first, also while no run does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background: Vec<BackgroundCall>,
+    /// Active whole-program hosts on this conversation (foreground and moved/background),
+    /// preserved across `runs::clear` until each program finishes or stops.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<LiveProgram>,
+}
+
+/// Whether a whole-program host is attached to its foreground launcher or detached in the background.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProgramState {
+    Foreground,
+    Background,
+}
+
+/// One active whole-program host on a conversation, owning its nested tool slots and output tail
+/// beyond `runs::clear`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveProgram {
+    /// The program host task ID (`TaskOwner::Background(conversation)`).
+    pub task: TaskId,
+    /// The foreground launcher `ToolTask` ID that started this program.
+    pub launcher: TaskId,
+    /// The generation `TaskId` that made this call.
+    pub generation: TaskId,
+    /// The model's tool call ID.
+    pub call: String,
+    /// Tool name (for example `"codemode"`).
+    pub name: String,
+    /// Short description from the call or fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Whether the program is currently foreground or detached in the background.
+    pub state: ProgramState,
+    /// Current status of the program host (`Pending`, `Asking`, `Running`, `Done`).
+    pub status: SlotStatus,
+    /// The end of what the program has put out so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Tail>,
+    /// Active nested tool calls owned by this program host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<Slot>,
 }
 
 /// A call that has given its result, and goes on beside the conversation.
@@ -297,6 +415,9 @@ pub struct TurnModel {
 pub struct LiveRun {
     /// The task that carries the run on now.
     pub task: TaskId,
+    /// The first generation task of this run, stable across tool rounds (`Generation::go_on`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<TaskId>,
     /// The submissions that the answer settles.
     pub inputs: Vec<SubmissionId>,
     /// The first entry ID placed by this run, used as the `first - 1` cut point for context forks.
@@ -387,6 +508,9 @@ pub struct Slot {
     /// The subagent conversation this call is waiting on, used to detect wait cycles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<ConversationId>,
+    /// The whole-program host task launched by this foreground tool slot, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<TaskId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,13 +576,33 @@ impl Slot {
             output: None,
             entry: None,
             waiting_for: None,
+            program: None,
         }
     }
 }
 
 impl Live {
     pub(crate) fn slot(&mut self, task: TaskId) -> Option<&mut Slot> {
-        self.tools.iter_mut().find(|slot| slot.task == task)
+        if let Some(slot) = self.tools.iter_mut().find(|slot| slot.task == task) {
+            return Some(slot);
+        }
+        self.programs
+            .iter_mut()
+            .flat_map(|program| program.slots.iter_mut())
+            .find(|slot| slot.task == task)
+    }
+
+    pub(crate) fn program(&mut self, task: TaskId) -> Option<&mut LiveProgram> {
+        self.programs
+            .iter_mut()
+            .find(|program| program.task == task)
+    }
+
+    pub(crate) fn remove_slot(&mut self, task: TaskId) {
+        self.tools.retain(|slot| slot.task != task);
+        for program in &mut self.programs {
+            program.slots.retain(|slot| slot.task != task);
+        }
     }
 }
 
@@ -473,7 +617,12 @@ impl Document for Live {
 
     fn checkpoint(&self, _: &[Op], changes_since_whole: usize) -> bool {
         let running = |slot: &Slot| slot.status == SlotStatus::Running;
-        let quiet = self.attempt.is_none() && !self.tools.iter().any(running);
+        let program_running = |program: &LiveProgram| {
+            program.status == SlotStatus::Running || program.slots.iter().any(running)
+        };
+        let quiet = self.attempt.is_none()
+            && !self.tools.iter().any(running)
+            && !self.programs.iter().any(program_running);
         quiet || changes_since_whole >= CHANGES
     }
 }

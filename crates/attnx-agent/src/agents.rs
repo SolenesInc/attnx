@@ -417,6 +417,13 @@ pub(crate) struct CarrierInput {
     pub waits: Option<WaitSpec>,
     #[serde(default)]
     pub needs_binding: bool,
+    /// The program host task that originated this request, if invoked inside a program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_program: Option<TaskId>,
+    /// The sender's stable run origin task ID (`LiveRun::origin`), when invoked outside a movable
+    /// program host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_run: Option<TaskId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -894,12 +901,8 @@ impl Carrier {
                             },
                             true,
                         );
-                        if waits.archive && !target_archived {
-                            return Ok::<_, SessionError>(Step::Go(CarrierState::Archive {
-                                outcome: stopped,
-                            }));
-                        }
-                        return Ok(Step::Done(Some(stopped)));
+                        // Stop never archives, even for `once: true` agents.
+                        return Ok::<_, SessionError>(Step::Done(Some(stopped)));
                     }
                     add_pending_carrier(
                         tx,
@@ -911,12 +914,12 @@ impl Carrier {
                         },
                     )
                     .await?;
-                    return Ok::<_, SessionError>(Step::Go(CarrierState::Ask));
+                    return Ok(Step::Go(CarrierState::Ask));
                 }
                 if waits.reply {
                     clear_reply_schema(tx, input.root, input.to).await?;
                 }
-                if waits.archive {
+                if waits.archive && !matches!(outcome, AgentOutcome::Stopped { .. }) {
                     Ok(Step::Go(CarrierState::Archive { outcome }))
                 } else {
                     Ok(Step::Done(Some(outcome)))
@@ -1000,7 +1003,29 @@ impl Carrier {
     async fn phase_archive(&self, run: &Run<Self>, outcome: AgentOutcome) -> Result<(), TaskError> {
         let input = run.input();
         run.commit(async |tx| {
-            stop_target(tx, input.root, input.to, None, true).await?;
+            // Auto-archive `once` after success or failure unless new work intervened.
+            let has_live_work = tx
+                .existing_doc::<Live>(input.to)
+                .await?
+                .is_some_and(|live| {
+                    live.run.is_some() || !live.programs.is_empty() || !live.background.is_empty()
+                });
+            let has_pending_carriers = tx
+                .existing_doc::<CarriersDoc>(input.to)
+                .await?
+                .is_some_and(|doc| !doc.pending.is_empty());
+            let mut has_queued_work = false;
+            if let Some(inbox) = tx.existing_doc::<Inbox>(input.to).await?.cloned() {
+                for item in &inbox.items {
+                    if !runs::is_notice(tx, item).await? {
+                        has_queued_work = true;
+                        break;
+                    }
+                }
+            }
+            if !has_live_work && !has_pending_carriers && !has_queued_work {
+                stop_target(tx, input.root, input.to, None, true).await?;
+            }
             Ok::<_, SessionError>(Step::Done(Some(outcome)))
         })
         .await?;
@@ -1022,16 +1047,8 @@ impl Carrier {
                 if waits.reply {
                     clear_reply_schema(tx, input.root, input.to).await?;
                 }
-                let already_archived = tx
-                    .existing_doc::<Registry>(input.root)
-                    .await?
-                    .and_then(|reg| reg.agents.get(&input.to))
-                    .is_some_and(|rec| rec.archived);
-                if waits.archive && !already_archived {
-                    Ok::<_, SessionError>(Step::Go(CarrierState::Archive { outcome }))
-                } else {
-                    Ok(Step::Done(Some(outcome)))
-                }
+                // Stop never archives a `once: true` agent; only an explicit archive does.
+                Ok::<_, SessionError>(Step::Done(Some(outcome)))
             })
             .await?;
             return Ok(());
@@ -1466,7 +1483,7 @@ pub(crate) async fn effective_tools_for_session(
     let names = effective_tool_names(host, registry.as_ref(), conversation);
     let mut specs: Vec<ToolSpec> = names
         .into_iter()
-        .filter_map(|name| host.tools.get(&name).map(|(spec, _)| spec.clone()))
+        .filter_map(|name| host.effective_spec(&name))
         .collect();
     if let Some(reply_doc) = session.snapshot::<ReplyDoc>(conversation).await? {
         specs.push(reply::reply_spec(reply_doc.schema));
@@ -2060,8 +2077,77 @@ pub(crate) async fn cancel_pending_carriers(
     Ok(())
 }
 
+/// Signals `Quiet` to an explicit set of `Carrier` tasks (used by confirmed group stops so only
+/// the stopped scope's own carriers are silenced and unrelated senders still hear of the stop).
+pub(crate) async fn quiet_specific_carriers(
+    tx: &mut Tx<'_>,
+    carriers: &BTreeSet<TaskId>,
+) -> Result<(), SessionError> {
+    for &carrier_id in carriers {
+        let _ = tx.signal(carrier_id, Quiet::KEY, &Quiet {}).await?;
+    }
+    Ok(())
+}
+
+/// Cancels ONLY the named pre-queue `carriers` in `CarriersDoc(target)`, leaving any unrelated
+/// senders' pending carriers untouched.
+pub(crate) async fn cancel_specific_pending_carriers(
+    tx: &mut Tx<'_>,
+    root: ConversationId,
+    target: ConversationId,
+    carriers: &BTreeSet<TaskId>,
+    reason: &str,
+    stop_count: u64,
+) -> Result<(), SessionError> {
+    if carriers.is_empty() {
+        return Ok(());
+    }
+    let cancelled: Vec<PendingCarrier> = match tx.existing_doc::<CarriersDoc>(target).await? {
+        Some(doc) => doc
+            .pending
+            .extract_if(.., |item| carriers.contains(&item.task))
+            .collect(),
+        None => Vec::new(),
+    };
+    let mut clear_schema = false;
+    for item in cancelled {
+        if let Some(task) = tx.task(item.task).await?
+            && let Ok(input) = serde_json::from_value::<CarrierInput>(task.input.clone())
+            && input.waits.as_ref().is_some_and(|w| w.reply)
+        {
+            clear_schema = true;
+        }
+        if let Some(launcher) = item.launcher {
+            let launcher_stop = StopSignal {
+                reason: reason.to_owned(),
+                quiet: false,
+                stop_count,
+            };
+            let _ = tx.signal(launcher, StopSignal::KEY, &launcher_stop).await?;
+            let carrier_stop = StopSignal {
+                reason: reason.to_owned(),
+                quiet: true,
+                stop_count,
+            };
+            let _ = tx.signal(item.task, StopSignal::KEY, &carrier_stop).await?;
+        } else {
+            let carrier_stop = StopSignal {
+                reason: reason.to_owned(),
+                quiet: true,
+                stop_count,
+            };
+            let _ = tx.signal(item.task, StopSignal::KEY, &carrier_stop).await?;
+        }
+    }
+    if clear_schema {
+        clear_reply_schema(tx, root, target).await?;
+    }
+    Ok(())
+}
+
 /// Atomically stops (and optionally archives) `target`: records stop, quiets only `stopper`'s
-/// carriers, aborts the active turn, withdraws queued items, and cancels all pre-queue carriers.
+/// carriers, aborts the active turn and foreground program hosts, withdraws queued items, and
+/// cancels all pre-queue carriers.
 async fn stop_target(
     tx: &mut Tx<'_>,
     root: ConversationId,
@@ -2072,6 +2158,7 @@ async fn stop_target(
     let reason = if archive { "archived" } else { "aborted" };
     quiet_run_carriers_for(tx, target, stopper).await?;
     let stop_count = record_stop(tx, target).await?;
+    crate::program::abort_foreground_in_tx(tx, target).await?;
     tx.abort_conversation(target, false);
     if archive {
         withdraw_all_queued(tx, target, "archived", stopper).await?;
@@ -2094,6 +2181,8 @@ async fn stop_target(
 }
 
 /// Checks if adding a foreground wait edge `sender -> target` would form a cycle.
+/// Scans both `Live.tools` and active `Live.programs[*].slots` so programs that leave the
+/// foreground stay visible to cycle detection.
 async fn would_cycle(
     tx: &mut Tx<'_>,
     sender: ConversationId,
@@ -2114,6 +2203,15 @@ async fn would_cycle(
                     && let Some(waiting) = slot.waiting_for
                 {
                     todo.push(waiting);
+                }
+            }
+            for program in &live.programs {
+                for slot in &program.slots {
+                    if slot.status != SlotStatus::Done
+                        && let Some(waiting) = slot.waiting_for
+                    {
+                        todo.push(waiting);
+                    }
                 }
             }
         }
@@ -2743,7 +2841,30 @@ async fn handle_spawn(
             .await?
             .cloned()
             .unwrap_or_default();
-        let origin_generation = parent_live.run.as_ref().map(|r| r.task);
+        let (origin_program, origin_generation, origin_run) = match run.input() {
+            ToolInput::Nested {
+                generation: Some(prog_gen),
+                ..
+            } => (run.record().owner, Some(*prog_gen), None),
+            ToolInput::Nested {
+                generation: None, ..
+            } => (
+                run.record().owner,
+                parent_live.run.as_ref().map(|r| r.task),
+                parent_live
+                    .run
+                    .as_ref()
+                    .map(|r| r.origin.unwrap_or(r.task)),
+            ),
+            _ => (
+                None,
+                parent_live.run.as_ref().map(|r| r.task),
+                parent_live
+                    .run
+                    .as_ref()
+                    .map(|r| r.origin.unwrap_or(r.task)),
+            ),
+        };
         let running_bg = parent_live.background.clone();
 
         // 1. Create Anchor background task owned by sender conversation.
@@ -2822,6 +2943,8 @@ async fn handle_spawn(
                     first: true,
                     waits: wait_spec,
                     needs_binding,
+                    origin_program,
+                    origin_run,
                 },
             )
             .await?;
@@ -2850,10 +2973,6 @@ async fn handle_spawn(
                 session: None,
                 anchor: None,
             }
-        };
-        let origin_program = match run.input() {
-            ToolInput::Nested { .. } => run.record().owner,
-            _ => None,
         };
         let record = AgentRecord {
             id: child,
@@ -3250,6 +3369,33 @@ async fn handle_send(
                     schema: None,
                 });
                 let needs_binding = matches!(record.binding, AgentBindingState::Pending { .. });
+                let sender_live = tx
+                    .existing_doc::<Live>(sender)
+                    .await?
+                    .cloned()
+                    .unwrap_or_default();
+                let (origin_program, origin_run) = match run.input() {
+                    ToolInput::Nested {
+                        generation: Some(_),
+                        ..
+                    } => (run.record().owner, None),
+                    ToolInput::Nested {
+                        generation: None, ..
+                    } => (
+                        run.record().owner,
+                        sender_live
+                            .run
+                            .as_ref()
+                            .map(|r| r.origin.unwrap_or(r.task)),
+                    ),
+                    _ => (
+                        None,
+                        sender_live
+                            .run
+                            .as_ref()
+                            .map(|r| r.origin.unwrap_or(r.task)),
+                    ),
+                };
                 // Follow-up send uses an independent background Carrier owned by the sender conversation.
                 let carrier = tx
                     .create_task::<Carrier>(
@@ -3264,6 +3410,8 @@ async fn handle_send(
                             first: false,
                             waits: wait_spec,
                             needs_binding,
+                            origin_program,
+                            origin_run,
                         },
                     )
                     .await?;

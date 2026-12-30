@@ -21,6 +21,7 @@ pub struct Host {
     pub(crate) skills: Option<SkillFinder>,
     pub(crate) telemetry: Telemetry,
     pub(crate) agent_binding: AgentBinding,
+    pub(crate) movable_programs: bool,
 }
 
 /// Validated model and effort resolved for a subagent.
@@ -119,6 +120,25 @@ impl Host {
     pub fn with_agents(mut self, binding: AgentBinding) -> Self {
         self.agent_binding = binding;
         self.tool(AgentTool)
+    }
+
+    /// Enables whole-program hosts (`ToolInput::Program`), background start, Move, and explicit
+    /// program Stop on this host. Left off by default until protocol 2 wires it.
+    pub fn with_movable_programs(mut self) -> Self {
+        self.movable_programs = true;
+        self
+    }
+
+    /// Effective tool spec for `name`, switching program tools to their extended spec when
+    /// `with_movable_programs` is enabled.
+    pub(crate) fn effective_spec(&self, name: &str) -> Option<ToolSpec> {
+        let (spec, tool) = self.tools.get(name)?;
+        if self.movable_programs
+            && let Some(program_spec) = tool.program_spec()
+        {
+            return Some(program_spec);
+        }
+        Some(spec.clone())
     }
 
     /// The models that a person can choose from.
