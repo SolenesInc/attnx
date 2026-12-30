@@ -26,7 +26,9 @@ pub use records::*;
 pub use runner::{Blocked, Next, Runner};
 pub use session::{Clock, Session, SessionError, StorageCall};
 pub use signal::{Delivery, Signal, Signalled, SubmissionSettled};
-pub use sqlite::{Sql, SqlValue, SqliteStorage};
+pub use sqlite::{
+    SQLITE_MIGRATIONS, SQLITE_SCHEMA_VERSION, Sql, SqlValue, SqliteMigration, SqliteStorage,
+};
 pub use storage::*;
 pub use task::{Run, Step, Task, TaskOwner, Tasks};
 pub use transaction::{Head, NewEntry, NewSubmission, Tx};

@@ -134,3 +134,113 @@ fn a_sqlite_file_keeps_the_promises_of_sql() {
     let folder = tempfile::tempdir().unwrap();
     check_sql(&attnx_sqlite::File::open(folder.path().join("checked.db")).unwrap());
 }
+
+#[test]
+fn forward_only_migrations_upgrade_v1_and_roll_back_on_failure() {
+    use attnx_kernel::{
+        SQLITE_MIGRATIONS, SQLITE_SCHEMA_VERSION, SqliteMigration, SqliteStorage,
+    };
+
+    // 1. Create a genuine v1 database using only migration 1, write data, then open with full
+    //    migrations and verify it upgrades atomically to SQLITE_SCHEMA_VERSION.
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("v1.db");
+    block_on(async {
+        let v1_file = attnx_sqlite::File::open(&path).unwrap();
+        let v1_storage =
+            SqliteStorage::open_with_migrations(v1_file, &SQLITE_MIGRATIONS[..1]).unwrap();
+        let root = serde_json::from_value(json!({"id": ROOT_CONVERSATION})).unwrap();
+        v1_storage
+            .commit(&[vec![Write::Conversation(root)]])
+            .await
+            .unwrap();
+        v1_storage.close().unwrap();
+    });
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("SELECT schema FROM session", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+    }
+
+    // Reopen with default migrations -> upgrades to v2 and preserves all records.
+    block_on(async {
+        let upgraded = attnx_sqlite::open(&path).unwrap();
+        assert!(
+            upgraded
+                .conversation(ROOT_CONVERSATION)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        upgraded.close().unwrap();
+    });
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("SELECT schema FROM session", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SQLITE_SCHEMA_VERSION);
+        let mut stmt = conn
+            .prepare("SELECT version FROM schema_migrations ORDER BY version")
+            .unwrap();
+        let applied: Vec<i64> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(applied, vec![1, 2]);
+    }
+
+    // 2. Reopening at the current schema is idempotent.
+    let again = attnx_sqlite::open(&path).unwrap();
+    drop(again);
+
+    // 3. A failing migration step rolls back all DDL/data changes atomically and keeps the
+    //    previous schema version intact.
+    let failing = [
+        SQLITE_MIGRATIONS[0],
+        SQLITE_MIGRATIONS[1],
+        SqliteMigration {
+            version: 3,
+            statements: &[
+                "CREATE TABLE extra_v3 (id INTEGER PRIMARY KEY) STRICT",
+                "INSERT INTO nonexistent_table VALUES (1)",
+            ],
+        },
+    ];
+    let file = attnx_sqlite::File::open(&path).unwrap();
+    let err = SqliteStorage::open_with_migrations(file, &failing).err();
+    assert!(matches!(err, Some(StorageError::Failed(_))));
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("SELECT schema FROM session", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SQLITE_SCHEMA_VERSION);
+        let has_extra: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'extra_v3'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_extra, 0, "failed migration must roll back DDL atomically");
+    }
+
+    // 4. Real 0.1.0.db session fixture upgrades from v1 to v2 cleanly.
+    let shipped = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../attnx/tests/sessions/0.1.0.db"
+    );
+    let copied = folder.path().join("0.1.0.db");
+    std::fs::copy(shipped, &copied).unwrap();
+    let storage = attnx_sqlite::open(&copied).unwrap();
+    drop(storage);
+    let conn = rusqlite::Connection::open(&copied).unwrap();
+    let version: i64 = conn
+        .query_row("SELECT schema FROM session", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, SQLITE_SCHEMA_VERSION);
+}

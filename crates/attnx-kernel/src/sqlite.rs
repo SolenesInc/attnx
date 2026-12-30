@@ -24,7 +24,36 @@ use crate::storage::{
     TaskQuery,
 };
 
-const SCHEMA: i64 = 1;
+/// One forward-only SQLite schema migration step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SqliteMigration {
+    pub version: i64,
+    pub statements: &'static [&'static str],
+}
+
+/// Ordered forward-only SQLite schema migrations applied on open (matching pi-durable).
+pub const SQLITE_MIGRATIONS: &[SqliteMigration] = &[
+    SqliteMigration {
+        version: 1,
+        statements: &[
+            include_str!("schema.sql"),
+            "INSERT INTO session (singleton, schema, next_id, next_seq) VALUES (1, 1, 2, 1)",
+        ],
+    },
+    SqliteMigration {
+        version: 2,
+        statements: &[
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY) STRICT",
+            "INSERT INTO schema_migrations (version) VALUES (1)",
+            "CREATE INDEX documents_by_scope_kind ON documents (scope, owner, kind, id)",
+            "CREATE INDEX tasks_by_abort_requested ON tasks (abort_requested, id)",
+            "CREATE INDEX tasks_by_background ON tasks (background, id)",
+        ],
+    },
+];
+
+/// The latest SQLite schema version understood by this build.
+pub const SQLITE_SCHEMA_VERSION: i64 = 2;
 
 /// The SQLite that a host has: a file, or the database of a Durable Object.
 pub trait Sql {
@@ -97,8 +126,18 @@ pub struct SqliteStorage<D> {
 
 impl<D: Sql> SqliteStorage<D> {
     pub fn open(sql: D) -> Result<Self, StorageError> {
+        Self::open_with_migrations(sql, SQLITE_MIGRATIONS)
+    }
+
+    /// Opens SQLite storage using an explicit ordered list of forward-only migrations.
+    pub fn open_with_migrations(
+        sql: D,
+        migrations: &[SqliteMigration],
+    ) -> Result<Self, StorageError> {
         let tables = Tables(sql);
-        let next_id = tables.set_up().map_err(StorageError::Failed)?;
+        let next_id = tables
+            .set_up(migrations)
+            .map_err(StorageError::Failed)?;
         Ok(SqliteStorage {
             tables: RefCell::new(Some(Rc::new(tables))),
             next_id: Cell::new(next_id),
@@ -123,27 +162,61 @@ type Row = Vec<SqlValue>;
 struct Tables<D>(D);
 
 impl<D: Sql> Tables<D> {
-    /// Creates the tables of a new session and returns the next ID. It changes nothing in a
-    /// database that a newer attnx wrote.
-    fn set_up(&self) -> Result<u64, String> {
-        self.0.transaction(&mut || {
-            let created = "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session'";
-            if self.0.query(created, &[])?.is_empty() {
-                let statements = include_str!("schema.sql").split(';').map(str::trim);
-                for statement in statements.filter(|statement| !statement.is_empty()) {
-                    self.0.query(statement, &[])?;
-                }
-                self.0.query(
-                    "INSERT INTO session (singleton, schema, next_id, next_seq) VALUES (1, ?, 2, 1)",
-                    &[SqlValue::Integer(SCHEMA)],
-                )?;
+    /// Creates or migrates the tables of a session in strict ascending version order and returns
+    /// the next ID. Refuses a database written by a newer schema without mutating anything.
+    fn set_up(&self, migrations: &[SqliteMigration]) -> Result<u64, String> {
+        let target = migrations
+            .last()
+            .map(|m| m.version)
+            .ok_or("at least one SQLite migration is required")?;
+        for (index, migration) in migrations.iter().enumerate() {
+            let expected = (index as i64) + 1;
+            if migration.version != expected {
+                return Err(format!(
+                    "SQLite migrations must be numbered sequentially from 1, got {} at position {}",
+                    migration.version, expected
+                ));
             }
-            Ok(())
-        })?;
-        let schema = self.0.query("SELECT schema FROM session", &[])?;
-        match integer(schema.first().ok_or("the session row is missing")?, 0)? as i64 {
-            SCHEMA => {}
-            other => return Err(format!("this attnx reads schema {SCHEMA}, not {other}")),
+        }
+        // Inspect existing schema before starting any mutating transaction so a newer schema is
+        // refused with zero writes.
+        let created = "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session'";
+        let current = if self.0.query(created, &[])?.is_empty() {
+            0
+        } else {
+            let schema = self.0.query("SELECT schema FROM session", &[])?;
+            let version = integer(schema.first().ok_or("the session row is missing")?, 0)? as i64;
+            if version > target {
+                return Err(format!(
+                    "this attnx reads up to schema {target}, not {version}"
+                ));
+            }
+            if version < 1 {
+                return Err(format!("this attnx cannot read schema {version}"));
+            }
+            version
+        };
+        if current < target {
+            self.0.transaction(&mut || {
+                for migration in migrations.iter().filter(|m| m.version > current) {
+                    for chunk in migration.statements {
+                        for statement in chunk.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                            self.0.query(statement, &[])?;
+                        }
+                    }
+                    if migration.version >= 2 {
+                        self.0.query(
+                            "INSERT INTO schema_migrations (version) VALUES (?)",
+                            &[SqlValue::Integer(migration.version)],
+                        )?;
+                        self.0.query(
+                            "UPDATE session SET schema = ?",
+                            &[SqlValue::Integer(migration.version)],
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
         }
         let row = self.0.query("SELECT next_id FROM session", &[])?;
         integer(row.first().ok_or("the session row is missing")?, 0)
