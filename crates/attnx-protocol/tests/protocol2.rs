@@ -1491,18 +1491,13 @@ fn preview_stop_and_stop_group_restore_withdrawn_queued_messages() {
     };
     let withdrawn = stop_val["withdrawn"].as_object().expect("withdrawn map");
     assert_eq!(
-        withdrawn[&root.0.to_string()][0]["requestId"],
-        json!("draft-main"),
+        withdrawn[&root.0.to_string()],
+        json!(["draft-main"]),
         "main draft missing from stopGroup receipt: {withdrawn:?}"
     );
     assert_eq!(
-        withdrawn[&root.0.to_string()][0]["kind"],
-        json!("answer"),
-        "expected tagged camelCase withdrawn kind: {withdrawn:?}"
-    );
-    assert_eq!(
-        withdrawn[&sub_id.0.to_string()][0]["requestId"],
-        json!("draft-sub"),
+        withdrawn[&sub_id.0.to_string()],
+        json!(["draft-sub"]),
         "sub draft missing from stopGroup receipt: {withdrawn:?}"
     );
     assert!(
@@ -2016,7 +2011,7 @@ fn streaming_text_deltas_with_many_agents_skip_family_rebuilds() {
     routes.push(("default", default_turns));
 
     let model = RoutedModel::new(routes);
-    let rig = Rig::start(Machine::new(), model, AgentBinding::Immediate, None);
+    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
     rig.open(json!({}));
     let root = rig.client.borrow().root.unwrap();
 
@@ -2079,7 +2074,7 @@ fn forked_subagent_does_not_replay_parent_usage_and_archive_restore_use_numeric_
         ),
         ("FORK_SUB", vec![turn_text("Forked child answer.")]),
     ]);
-    let rig = Rig::start(Machine::new(), model, AgentBinding::Immediate, None);
+    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
     rig.open(json!({}));
     let root = rig.client.borrow().root.unwrap();
 
@@ -2167,4 +2162,418 @@ fn forked_subagent_does_not_replay_parent_usage_and_archive_restore_use_numeric_
     assert_eq!(rest_val["parent"], json!(root.0));
     assert_eq!(rest_val["name"], json!("forked-back"));
     assert_eq!(rest_val["archived"], json!(false));
+}
+
+/// R1 (case 1): A quick program with nested calls that starts and finishes between `Watch<Live>`
+/// looks must still appear in `Family` (before `main`'s `Position` past `ProgramStart`) and
+/// deliver every nested call on `Subject::Program` to a connected client.
+#[test]
+fn quick_program_with_nested_calls_reaches_connected_client() {
+    let model = RoutedModel::new([(
+        "default",
+        vec![
+            turn_call(
+                "qp1",
+                "codemode",
+                json!({
+                    "code": "const r = await tools.echo_actor({tag: 'fast-nested'}); return r;",
+                    "description": "Quick nested program"
+                }),
+            ),
+            turn_text("Quick program done."),
+        ],
+    )]);
+    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
+    rig.open(json!({}));
+    let root = rig.client.borrow().root.unwrap();
+
+    rig.work(
+        root,
+        Subject::Main,
+        "q-fast",
+        json!({"op": "submit", "content": [{"type": "text", "text": "run fast program"}]}),
+    );
+
+    let c = rig.client.borrow();
+    // 1. A `Family` message must have named the program at least once.
+    let prog_id = c
+        .messages
+        .iter()
+        .find_map(|m| match m {
+            Message::Family { changed, .. } => changed.iter().find_map(|w| match w.subject {
+                Subject::Program { program } => Some(program),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("connected client must hear about quick program in Family");
+
+    // 2. That `Family` message must arrive BEFORE any `Position` of `main` past the tool result
+    //    (specifically before `main` reports its final `End` position).
+    let first_prog_family_idx = c
+        .messages
+        .iter()
+        .position(|m| {
+            matches!(m, Message::Family { changed, .. }
+                if changed.iter().any(|w| w.subject == Subject::Program { program: prog_id }))
+        })
+        .unwrap();
+    let main_end_pos_idx = c
+        .messages
+        .iter()
+        .rposition(|m| {
+            matches!(
+                m,
+                Message::Stream {
+                    subject: Subject::Main,
+                    frame: Frame::Position { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(
+        first_prog_family_idx < main_end_pos_idx,
+        "Family naming quick program must precede main Position past start"
+    );
+
+    // 3. The program stream must contain its nested `echo_actor` call + done + Position + idle.
+    let prog_frames = c
+        .streams
+        .get(&Subject::program(prog_id))
+        .expect("quick program must emit stream frames");
+    assert!(
+        prog_frames.iter().any(|f| matches!(
+            f,
+            Frame::Item {
+                item: Item::Call {
+                    tool,
+                    end: Some(attnx_telemetry::ToolCallEnd::Done),
+                    ..
+                },
+                ..
+            } if tool == "echo_actor"
+        )),
+        "quick program stream missing nested echo_actor call: {prog_frames:?}"
+    );
+    assert!(
+        prog_frames
+            .iter()
+            .any(|f| matches!(f, Frame::Status { working: false, .. })),
+        "quick program stream must settle idle: {prog_frames:?}"
+    );
+    // 4. Once finished, the program is removed from `Family`.
+    assert!(
+        !c.family.contains_key(&Subject::program(prog_id)),
+        "finished quick program should be removed from live Family"
+    );
+    drop(c);
+
+    // 5. Even when `Live.programs` is already empty (simulating Watch<Live> coalescing a quick
+    //    program that started and finished before the next look, or a fresh client replaying
+    //    from `after: None`), the server MUST still discover the program from committed
+    //    `ProgramStart` entries, name it in `Family` before main's `Position`, and stream its
+    //    nested calls on `Subject::Program`!
+    let (rig2, _) = rig.close_and_reopen(model, AgentBinding::Immediate, None);
+    rig2.open(json!({
+        "conversation": root,
+        "setup": setup_json(&["*"], None),
+    }));
+    let c2 = rig2.client.borrow();
+    let prog_frames2 = c2
+        .streams
+        .get(&Subject::program(prog_id))
+        .expect("replaying from start must discover finished program from ProgramStart entries");
+    assert!(
+        prog_frames2.iter().any(|f| matches!(
+            f,
+            Frame::Item {
+                item: Item::Call {
+                    tool,
+                    end: Some(attnx_telemetry::ToolCallEnd::Done),
+                    ..
+                },
+                ..
+            } if tool == "echo_actor"
+        )),
+        "finished program replay missing nested echo_actor call: {prog_frames2:?}"
+    );
+}
+
+/// R1 (case 2): A program that ended before the client stored its first `Position` must replay
+/// from the start when reopened with `resumeWork: [{"subject": {"program": id}}]` (absent `after`).
+#[test]
+fn program_ended_before_first_cursor_saved_replays_on_reopen() {
+    let model = RoutedModel::new([(
+        "default",
+        vec![
+            turn_call(
+                "bg1",
+                "codemode",
+                json!({
+                    "code": "return await tools.nap({ms: 50, label: 'before-cursor'});",
+                    "background": true,
+                    "description": "Fast bg"
+                }),
+            ),
+            turn_text("Launched bg."),
+            turn_text("Bg finished."),
+        ],
+    )]);
+    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
+    rig.open(json!({}));
+    let root = rig.client.borrow().root.unwrap();
+
+    rig.work(
+        root,
+        Subject::Main,
+        "r-bg",
+        json!({"op": "submit", "content": [{"type": "text", "text": "go"}]}),
+    );
+    let prog_id = rig.client.borrow().programs()[0];
+    // Program finishes while client has NOT saved any cursor for `prog_id`.
+    rig.pass(100);
+    let main_after = *rig.client.borrow().positions.get(&Subject::Main).unwrap();
+
+    let (rig2, _) = rig.close_and_reopen(model, AgentBinding::Immediate, None);
+    rig2.open(json!({
+        "conversation": root,
+        "after": main_after,
+        "resumeWork": [
+            {"subject": {"program": prog_id}}
+        ],
+        "setup": setup_json(&["*"], None),
+    }));
+
+    let c2 = rig2.client.borrow();
+    assert!(
+        c2.refused.is_empty(),
+        "open with absent cursor.after must succeed: {:?}",
+        c2.refused
+    );
+    let prog_frames = c2
+        .streams
+        .get(&Subject::program(prog_id))
+        .expect("finished program must replay from start when cursor.after is absent");
+    assert!(
+        prog_frames.iter().any(|f| matches!(
+            f,
+            Frame::Item {
+                item: Item::Call {
+                    tool,
+                    end: Some(attnx_telemetry::ToolCallEnd::Done),
+                    ..
+                },
+                ..
+            } if tool == "nap"
+        )),
+        "replayed program missing nested nap call: {prog_frames:?}"
+    );
+    assert!(
+        prog_frames
+            .iter()
+            .any(|f| matches!(f, Frame::Status { working: false, .. })),
+        "replayed finished program must end idle: {prog_frames:?}"
+    );
+}
+
+/// R1 (case 3): An agent that archived before the client saved its first `Position` must replay
+/// from the start on reopen (even when omitted from `resumeWork`).
+#[test]
+fn agent_archived_before_first_cursor_saved_replays_on_reopen() {
+    let model = RoutedModel::new([
+        (
+            "default",
+            vec![
+                turn_call(
+                    "sp1",
+                    "agent",
+                    json!({"action": "spawn", "name": "brief", "task": "BRIEF_ONCE", "once": true}),
+                ),
+                turn_text("Main got brief result."),
+            ],
+        ),
+        (
+            "BRIEF_ONCE",
+            vec![
+                turn_call("bc1", "echo_actor", json!({"tag": "brief"})),
+                turn_text("Brief agent finished."),
+            ],
+        ),
+    ]);
+    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
+    rig.open(json!({}));
+    let root = rig.client.borrow().root.unwrap();
+
+    rig.work(
+        root,
+        Subject::Main,
+        "r-once",
+        json!({"op": "submit", "content": [{"type": "text", "text": "spawn brief"}]}),
+    );
+    let agent_id = rig.client.borrow().agents()[0];
+    let main_after = *rig.client.borrow().positions.get(&Subject::Main).unwrap();
+
+    // Client crashes/reopens having saved ONLY main's `after` and NO cursor for `agent_id`
+    // (which already archived and is idle).
+    let (rig2, _) = rig.close_and_reopen(model, AgentBinding::Immediate, None);
+    rig2.open(json!({
+        "conversation": root,
+        "after": main_after,
+        "resumeWork": [],
+        "setup": setup_json(&["*"], None),
+    }));
+
+    let c2 = rig2.client.borrow();
+    assert!(
+        c2.refused.is_empty(),
+        "reopen must succeed: {:?}",
+        c2.refused
+    );
+    let agent_frames = c2
+        .streams
+        .get(&Subject::agent(agent_id))
+        .expect("archived agent without stored cursor must replay from start");
+    assert!(
+        agent_frames.iter().any(|f| matches!(
+            f,
+            Frame::Item {
+                item: Item::Text { text },
+                ..
+            } if text == "Brief agent finished."
+        )),
+        "archived agent missing its final answer on replay: {agent_frames:?}"
+    );
+    assert!(
+        agent_frames.iter().any(|f| matches!(
+            f,
+            Frame::Item {
+                item: Item::End(_),
+                ..
+            }
+        )),
+        "archived agent missing End on replay: {agent_frames:?}"
+    );
+}
+
+/// R2: An answer stopped midway with partial usage commits a durable `Note::Usage` record
+/// (`end: "aborted"`) in the same transaction as `keep_partial`, so the sum of `UsageRecord`s
+/// matches `RunReport.usage` and `Totals`.
+#[test]
+fn stopped_partial_answer_commits_aborted_usage_record() {
+    struct PartialUsageProvider(Usage);
+
+    impl Provider for PartialUsageProvider {
+        fn name(&self) -> &str {
+            "scripted"
+        }
+
+        fn models(&self) -> Vec<Model> {
+            Scripted::default().models()
+        }
+
+        fn answer<'a>(
+            &'a self,
+            _request: Request,
+            answer: &'a Answer,
+        ) -> LocalBoxFuture<'a, Result<(), CallError>> {
+            let usage = self.0;
+            async move {
+                answer.message.change(|message| {
+                    message.content.push(Block::Text {
+                        text: "Half an answer...".into(),
+                        text_signature: None,
+                    });
+                    message.usage = usage;
+                });
+                futures::future::pending::<()>().await;
+                Ok(())
+            }
+            .boxed_local()
+        }
+    }
+
+    let partial_usage = Usage {
+        input: 77,
+        output: 19,
+        ..Usage::default()
+    };
+    let machine = Machine::new();
+    let client: Rc<RefCell<ProtoClient>> = Rc::default();
+    let send = {
+        let client = client.clone();
+        move |msg: Message| {
+            let line = serde_json::to_string(&msg).unwrap();
+            client
+                .borrow_mut()
+                .take(serde_json::from_str(&line).unwrap());
+        }
+    };
+    let host = Host::default().provider(PartialUsageProvider(partial_usage));
+    let agent = machine
+        .run(Agent::open(machine.storage(), machine.clock(), host))
+        .unwrap();
+    let (commands, lines) = unbounded();
+    let serve_agent = agent.clone();
+    machine.spawn(async move {
+        let _ = serve(&serve_agent, lines, send).await;
+    });
+    let send_cmd = |cmd: Value| {
+        commands.unbounded_send(cmd.to_string()).unwrap();
+        machine.work();
+    };
+    send_cmd(json!({
+        "type": "open",
+        "protocol": VERSION,
+        "setup": setup_json(&["*"], None),
+    }));
+    let root = client.borrow().root.unwrap();
+
+    send_cmd(json!({
+        "type": "work",
+        "root": root,
+        "subject": {"main": true},
+        "request": "req-partial",
+        "op": "submit",
+        "content": [{"type": "text", "text": "start answering"}],
+    }));
+    // Advance clock past partial-save cadence so `Live.attempt.message` holds the partial answer
+    // with its usage before the client stops it midway.
+    machine.pass(2_000);
+    send_cmd(json!({
+        "type": "work",
+        "root": root,
+        "subject": {"main": true},
+        "request": "stop-partial",
+        "op": "stop",
+    }));
+
+    let c = client.borrow();
+    let usage_records = c
+        .usage_records
+        .get(&Subject::Main)
+        .expect("stopped partial answer must emit UsageRecord");
+    assert_eq!(usage_records.len(), 1, "{usage_records:?}");
+    let (_, rec) = &usage_records[0];
+    assert_eq!(rec.kind, UsageKind::Generation);
+    assert_eq!(rec.end, attnx_telemetry::ModelCallEnd::Aborted);
+    assert_eq!(rec.usage, partial_usage);
+    assert_eq!(rec.billing, Billing::default());
+
+    let end_report = c
+        .streams
+        .get(&Subject::Main)
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|f| match f {
+            Frame::Item {
+                item: Item::End(report),
+                ..
+            } => Some(report.clone()),
+            _ => None,
+        })
+        .expect("run end report");
+    assert_eq!(end_report.end, attnx_telemetry::RunEnd::Aborted);
+    assert_eq!(end_report.usage, partial_usage);
 }

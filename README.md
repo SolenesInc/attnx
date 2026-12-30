@@ -166,10 +166,14 @@ every live or registered work item with its `phase`, `run`, active `holds` (`cal
 
 ### Reopen and recover from a loss
 
-Each subject emits `position` frames (`after`) as entries commit. Store `conversation` from `opened`
-and the latest `after` for `main` and for each subagent or program you track. After a crash or clean
-close, start attnx again and send `open` with `conversation`, `after` (for `main`), and `resumeWork`
-(an array of `{"subject": ..., "after": ...}` cursors for subagents and programs).
+Each subject emits `position` frames (`after`) as entries commit. Store `conversation` from `opened`,
+each program named in `family` until its stream ends and it is removed, and the latest `after` for
+`main` and for each subagent or program you track. After a crash or clean close, start attnx again
+and send `open` with `conversation`, `after` (for `main`), and `resumeWork` (an array of
+`{"subject": ..., "after": ...}` cursors for subagents and programs). Omit `after` in a `resumeWork`
+entry to replay that subject from its start — for example, when you heard about a program in
+`family` before storing its first `position`. Any registered subagent omitted from `resumeWork` is
+replayed from its start as well, archived or not (refused spawns have no stream).
 
 `open` checks `protocol`, `conversation`, `after`, and every cursor in `resumeWork` before changing
 the session, stopping other roots, or driving tasks. If the file does not contain that conversation
@@ -235,8 +239,7 @@ foreground program into the background. Its nested calls and approval holds stay
   before mutating), and `selected` (confirmed `{"conversation": ..., "operation": ...,
   "allowShared": ...}` items from the preview). `scope: "family"` stops background commands and
   background programs too. `stopGroup` never archives agents. Its `receipt.value` reports
-  `stoppedPrimary`, `stoppedAgents`, `skipped`, and any `withdrawn` queued user and compact
-  submissions per conversation.
+  `stoppedPrimary`, `stoppedAgents`, `skipped`, and any `withdrawn` request IDs per conversation.
 - Archiving: send `op: "archive"` on `{"agent": id}` to stop the subagent's active turn, withdraw
   its queued work, and free its name. Send `op: "restore"` (with optional `name`) to make it
   writable again.

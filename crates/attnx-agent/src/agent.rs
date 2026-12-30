@@ -541,19 +541,7 @@ impl Conversation {
     }
 
     async fn stop(&self, tx: &mut Tx<'_>, background: bool) -> Result<Vec<Queued>, SessionError> {
-        let stop_count = agents::record_stop(tx, self.id).await?;
-        if !background {
-            program::abort_foreground_in_tx(tx, self.id).await?;
-        }
-        tx.abort_conversation(self.id, background);
-        let withdrawn = runs::extract_non_notices(tx, self.id).await?;
-        for item in &withdrawn {
-            let settlement = runs::unanswered("aborted", None);
-            tx.settle_submission(item.id, settlement).await?;
-        }
-        let root = agents::root_of_tx(tx, self.id).await?;
-        agents::cancel_pending_carriers(tx, root, self.id, None, "aborted", stop_count).await?;
-        Ok(withdrawn)
+        stop_conversation_in_tx(tx, self.id, background).await
     }
 
     async fn withdraw_from(
@@ -581,4 +569,26 @@ impl Conversation {
             self.agent.host.telemetry.emit(event);
         }
     }
+}
+
+/// Shared transactional implementation of stopping one conversation's active turn, foreground
+/// programs (when `!background`), queued non-notice inbox items, and pending carriers.
+pub(crate) async fn stop_conversation_in_tx(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+    background: bool,
+) -> Result<Vec<Queued>, SessionError> {
+    let stop_count = agents::record_stop(tx, conversation).await?;
+    if !background {
+        program::abort_foreground_in_tx(tx, conversation).await?;
+    }
+    tx.abort_conversation(conversation, background);
+    let withdrawn = runs::extract_non_notices(tx, conversation).await?;
+    for item in &withdrawn {
+        let settlement = runs::unanswered("aborted", None);
+        tx.settle_submission(item.id, settlement).await?;
+    }
+    let root = agents::root_of_tx(tx, conversation).await?;
+    agents::cancel_pending_carriers(tx, root, conversation, None, "aborted", stop_count).await?;
+    Ok(withdrawn)
 }

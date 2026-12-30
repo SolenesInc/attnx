@@ -23,8 +23,6 @@ use crate::host::Host;
 use crate::program::{self, MoveOutcome, StopSelection};
 use crate::runs;
 
-const CHANGES: usize = 60;
-
 /// Durable receipt persisted atomically alongside a protocol-2 command's effect.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,52 +84,6 @@ pub enum ExpectedStopTarget {
         program: TaskId,
         run: Option<TaskId>,
     },
-}
-
-/// Wire-clean camelCase representation of a withdrawn user/compact submission in `StopGroup`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WireWithdrawn {
-    id: SubmissionId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    request_id: Option<String>,
-    #[serde(flatten)]
-    ask: WireWithdrawnAsk,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-enum WireWithdrawnAsk {
-    Answer {
-        mode: crate::documents::Mode,
-        content: Vec<attnx_models::Part>,
-    },
-    Compact {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        instructions: Option<String>,
-    },
-}
-
-fn wire_withdrawn(item: &Queued) -> Option<WireWithdrawn> {
-    let ask = match &item.ask {
-        Ask::Answer { mode, content } => WireWithdrawnAsk::Answer {
-            mode: *mode,
-            content: content.clone(),
-        },
-        Ask::Compact { instructions } => WireWithdrawnAsk::Compact {
-            instructions: instructions.clone(),
-        },
-        Ask::Agent { .. } | Ask::Hear { .. } => return None,
-    };
-    Some(WireWithdrawn {
-        id: item.id,
-        request_id: item.request_id.clone(),
-        ask,
-    })
 }
 
 /// Wire-clean numeric-ID summary returned by `Archive` and `Restore` receipts.
@@ -212,9 +164,9 @@ pub enum WorkAction {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ReceiptsDoc {
-    #[serde(default)]
-    entries: BTreeMap<String, StoredReceipt>,
+struct ReceiptDoc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stored: Option<StoredReceipt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -224,22 +176,23 @@ struct StoredReceipt {
     receipt: WorkReceipt,
 }
 
-impl Document for ReceiptsDoc {
-    const KIND: &'static str = "receipts";
+impl Document for ReceiptDoc {
+    const KIND: &'static str = "receipt";
     const VERSION: u32 = 1;
-    type Of = ConversationId;
+    type Of = (ConversationId, String);
 
-    fn place(of: ConversationId) -> Place {
-        Place::conversation(of, History::Latest(LatestFork::Initial))
+    fn place((root, key): (ConversationId, String)) -> Place {
+        Place::conversation(root, History::Latest(LatestFork::Initial)).member(key)
     }
 
-    fn checkpoint(&self, _: &[Op], changes_since_whole: usize) -> bool {
-        changes_since_whole >= CHANGES
+    fn checkpoint(&self, _: &[Op], _: usize) -> bool {
+        true
     }
 }
 
 /// Executes `action` atomically inside one commit alongside its durable receipt keyed by `key`
-/// under `root`.
+/// under `root`. Each receipt lives in its own `Place::member(key)` document so commands read and
+/// write only their own receipt.
 pub(crate) async fn execute(
     session: &Session,
     host: &Host,
@@ -251,8 +204,9 @@ pub(crate) async fn execute(
     let mut outcome = WorkOutcome::default();
     let receipt = session
         .commit(async |tx| {
-            if let Some(doc) = tx.existing_doc::<ReceiptsDoc>(root).await?
-                && let Some(existing) = doc.entries.get(&key)
+            let address = (root, key.clone());
+            if let Some(doc) = tx.existing_doc::<ReceiptDoc>(address.clone()).await?
+                && let Some(existing) = &doc.stored
             {
                 if existing.fingerprint == fingerprint {
                     outcome.replayed = true;
@@ -263,14 +217,11 @@ pub(crate) async fn execute(
                 ));
             }
             let receipt = run_action(tx, host, root, action, &mut outcome).await?;
-            let doc = tx.doc(root, ReceiptsDoc::default).await?;
-            doc.entries.insert(
-                key.clone(),
-                StoredReceipt {
-                    fingerprint: fingerprint.clone(),
-                    receipt: receipt.clone(),
-                },
-            );
+            let doc = tx.doc(address, ReceiptDoc::default).await?;
+            doc.stored = Some(StoredReceipt {
+                fingerprint: fingerprint.clone(),
+                receipt: receipt.clone(),
+            });
             Ok(receipt)
         })
         .await?;
@@ -542,14 +493,9 @@ async fn run_action(
                     )));
                 }
             }
-            let stop_count = agents::record_stop(tx, conversation).await?;
-            program::abort_foreground_in_tx(tx, conversation).await?;
-            tx.abort_conversation(conversation, false);
-            let withdrawn = runs::extract_non_notices(tx, conversation).await?;
+            let withdrawn = crate::agent::stop_conversation_in_tx(tx, conversation, false).await?;
             let mut withdrawn_ids = Vec::new();
             for item in &withdrawn {
-                tx.settle_submission(item.id, runs::unanswered("aborted", None))
-                    .await?;
                 if matches!(item.ask, Ask::Answer { .. } | Ask::Compact { .. })
                     && let Some(req) = &item.request_id
                 {
@@ -557,8 +503,6 @@ async fn run_action(
                     outcome.submission_updates.push((conversation, req.clone()));
                 }
             }
-            agents::cancel_pending_carriers(tx, root, conversation, None, "aborted", stop_count)
-                .await?;
             Ok(WorkReceipt::accepted(Some(json!({
                 "withdrawn": withdrawn_ids,
             }))))
@@ -674,19 +618,21 @@ async fn run_action(
                 }
             }
             let result = program::stop_with_agents_in_tx(tx, selection).await?;
-            let mut wire_map: BTreeMap<ConversationId, Vec<WireWithdrawn>> = BTreeMap::new();
+            let mut withdrawn_ids: BTreeMap<ConversationId, Vec<String>> = BTreeMap::new();
             for (&conv_id, items) in &result.withdrawn {
-                let mut conv_items = Vec::new();
-                for item in items {
-                    if let Some(projected) = wire_withdrawn(item) {
-                        if let Some(req) = &projected.request_id {
-                            outcome.submission_updates.push((conv_id, req.clone()));
-                        }
-                        conv_items.push(projected);
-                    }
+                let ids: Vec<String> = items
+                    .iter()
+                    .filter_map(|item| {
+                        matches!(item.ask, Ask::Answer { .. } | Ask::Compact { .. })
+                            .then(|| item.request_id.clone())
+                            .flatten()
+                    })
+                    .collect();
+                for req in &ids {
+                    outcome.submission_updates.push((conv_id, req.clone()));
                 }
-                if !conv_items.is_empty() {
-                    wire_map.insert(conv_id, conv_items);
+                if !ids.is_empty() {
+                    withdrawn_ids.insert(conv_id, ids);
                 }
             }
             let mut value = json!({
@@ -694,8 +640,8 @@ async fn run_action(
                 "stoppedAgents": result.stopped_agents,
                 "skipped": result.skipped,
             });
-            if !wire_map.is_empty() {
-                value["withdrawn"] = json!(wire_map);
+            if !withdrawn_ids.is_empty() {
+                value["withdrawn"] = json!(withdrawn_ids);
             }
             Ok(WorkReceipt::accepted(Some(value)))
         }

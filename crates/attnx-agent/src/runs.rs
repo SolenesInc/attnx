@@ -585,17 +585,42 @@ pub(crate) async fn keep_partial(
     conversation: ConversationId,
 ) -> Result<(), SessionError> {
     let live = tx.doc(conversation, Live::default).await?;
+    let attempt = live
+        .attempt
+        .as_ref()
+        .map(|attempt| attempt.number)
+        .unwrap_or(1);
     let partial = live
         .attempt
         .as_mut()
         .and_then(|attempt| attempt.message.take());
     if let Some(message) = partial {
+        let usage = message.usage;
+        let provider = message.provider.clone();
+        let model = message.model.clone();
         let stop_reason = StopReason::Aborted;
         let message = AssistantMessage {
             stop_reason,
             ..message
         };
         append_answer(tx, conversation, message).await?;
+        if usage != Usage::default() {
+            append_usage(
+                tx,
+                conversation,
+                AttemptUsage {
+                    provider,
+                    model,
+                    kind: crate::documents::UsageKind::Generation,
+                    attempt,
+                    end: attnx_telemetry::ModelCallEnd::Aborted,
+                    milliseconds: 0,
+                    usage,
+                    billing: attnx_models::Billing::default(),
+                },
+            )
+            .await?;
+        }
     }
     Ok(())
 }

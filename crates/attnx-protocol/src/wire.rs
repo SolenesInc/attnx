@@ -89,11 +89,13 @@ impl<'de> Deserialize<'de> for Subject {
 }
 
 /// Last committed entry position stored by the client for a non-main subject.
+/// Omit `after` (or pass `null`) to replay that subject from its start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Cursor {
     pub subject: Subject,
-    pub after: EntryId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<EntryId>,
 }
 
 /// Scope for `Operation::PreviewStop` and `Operation::StopGroup`.

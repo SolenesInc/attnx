@@ -84,6 +84,7 @@ pub enum RunEnd {
 pub enum ModelCallEnd {
     Answered,
     Failed,
+    Aborted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

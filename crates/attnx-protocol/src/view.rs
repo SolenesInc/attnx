@@ -44,6 +44,8 @@ pub(crate) struct View {
     status: Option<Frame>,
     background: Option<Frame>,
     caught_up_idle: bool,
+    /// Programs discovered via committed `Note::ProgramStart` entries since the last drain.
+    discovered_programs: Vec<TaskId>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -71,6 +73,7 @@ impl View {
             status: None,
             background: None,
             caught_up_idle: false,
+            discovered_programs: Vec::new(),
         };
         if let Some(after) = after {
             let entries = view.chat.entries(None).await?.into_iter();
@@ -98,6 +101,11 @@ impl View {
         self.caught_up_idle
     }
 
+    /// Drains any programs discovered via committed `Note::ProgramStart` entries since the last look.
+    pub fn take_discovered_programs(&mut self) -> Vec<TaskId> {
+        std::mem::take(&mut self.discovered_programs)
+    }
+
     /// Waits until there is something new. Dropping a call before it answers loses nothing.
     pub async fn next(&mut self) -> Result<Frames, SessionError> {
         loop {
@@ -121,13 +129,16 @@ impl View {
             };
             let live = live.unwrap_or_default();
             let entries = self.chat.entries(self.scan_after).await?;
-            let own_entries: Vec<EntryRecord> = entries
-                .into_iter()
-                .filter(|entry| {
-                    self.scan_after = Some(entry.id);
-                    !is_program_owned(entry)
-                })
-                .collect();
+            let mut own_entries = Vec::new();
+            for entry in entries {
+                self.scan_after = Some(entry.id);
+                if let Some(Note::ProgramStart { program, .. }) = Note::of(&entry) {
+                    self.discovered_programs.push(program);
+                }
+                if !is_program_owned(&entry) {
+                    own_entries.push(entry);
+                }
+            }
             let mut lines = Frames::new();
             if own_entries.is_empty() {
                 self.learn_nested(&live).await?;
@@ -164,7 +175,7 @@ impl View {
                     lines.extend(position);
                 }
             }
-            if !lines.is_empty() {
+            if !lines.is_empty() || !self.discovered_programs.is_empty() {
                 return Ok(lines);
             }
         }

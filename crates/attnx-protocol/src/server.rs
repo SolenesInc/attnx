@@ -189,8 +189,19 @@ pub async fn serve(
                         .await?;
                 }
                 Event::Chat(None) => {}
-                Event::Chat(Some((subject, view, res))) => {
+                Event::Chat(Some((subject, mut view, res))) => {
                     let frames = res?;
+                    let discovered = view.take_discovered_programs();
+                    if !discovered.is_empty() {
+                        state
+                            .attach_discovered_programs(
+                                agent,
+                                &discovered,
+                                &send,
+                                &mut program_futures,
+                            )
+                            .await?;
+                    }
                     let saw_end = frames.iter().any(|frame| {
                         matches!(
                             frame,
@@ -398,6 +409,55 @@ impl ServerState {
         }))
     }
 
+    /// Names each newly discovered program in `Family` before the owner's `Position` past
+    /// `ProgramStart` goes out, and opens a `ProgramView` from its committed entries (even if
+    /// the program already finished between `Watch<Live>` ticks).
+    async fn attach_discovered_programs(
+        &mut self,
+        agent: &Agent,
+        discovered: &[TaskId],
+        send: &impl Fn(Message),
+        program_futures: &mut ProgramFutures,
+    ) -> Result<(), SessionError> {
+        let mut changed = Vec::new();
+        for &pid in discovered {
+            if !self.watched_programs.insert(pid) {
+                continue;
+            }
+            let Some(info) = agent.program_task(pid).await? else {
+                self.watched_programs.remove(&pid);
+                continue;
+            };
+            let psub = Subject::Program { program: pid };
+            if let std::collections::btree_map::Entry::Vacant(slot) = self.works.entry(psub) {
+                let live = agent
+                    .session()
+                    .snapshot::<Live>(info.conversation)
+                    .await?
+                    .unwrap_or_default();
+                let work = match live.programs.iter().find(|p| p.task == pid) {
+                    Some(prog) => work_for_program(info.conversation, prog),
+                    None => work_for_program_info(&info),
+                };
+                changed.push(work.clone());
+                slot.insert(work);
+            }
+            let view = ProgramView::open(agent.conversation(info.conversation), info, None).await?;
+            program_futures.push(drive_program_view(pid, view));
+        }
+        if !changed.is_empty() {
+            self.revision += 1;
+            send(Message::Family {
+                root: self.root,
+                revision: self.revision,
+                full: false,
+                changed,
+                removed: Vec::new(),
+            });
+        }
+        Ok(())
+    }
+
     async fn sync_conversation_family(
         &mut self,
         agent: &Agent,
@@ -460,7 +520,9 @@ impl ServerState {
             .iter()
             .filter_map(|(&sub, work)| match sub {
                 Subject::Program { program }
-                    if work.owner == conv_id && !live_prog_ids.contains(&program) =>
+                    if work.owner == conv_id
+                        && !live_prog_ids.contains(&program)
+                        && !self.watched_programs.contains(&program) =>
                 {
                     Some(sub)
                 }
@@ -517,12 +579,22 @@ impl ServerState {
         }
         for subject in self.works.keys() {
             if !new_works.contains_key(subject) {
+                if let Subject::Program { program } = subject
+                    && self.watched_programs.contains(program)
+                {
+                    continue;
+                }
                 removed.push(*subject);
             }
         }
         if !changed.is_empty() || !removed.is_empty() {
             self.revision += 1;
-            self.works = new_works;
+            for work in &changed {
+                self.works.insert(work.subject, work.clone());
+            }
+            for sub in &removed {
+                self.works.remove(sub);
+            }
             send(Message::Family {
                 root: self.root,
                 revision: self.revision,
@@ -703,7 +775,6 @@ async fn open(
     let mut seen_subjects = HashSet::new();
     let mut preflight_agents: Vec<(ConversationId, Option<EntryId>, View)> = Vec::new();
     let mut preflight_programs: Vec<(TaskId, ProgramView)> = Vec::new();
-    let mut resume_agent_map: HashMap<ConversationId, EntryId> = HashMap::new();
     let mut resume_program_set: HashSet<TaskId> = HashSet::new();
 
     let reg = agent
@@ -743,28 +814,29 @@ async fn open(
                 if !exists {
                     return lost(
                         id,
-                        Some(cur),
+                        cur,
                         Some(subject),
                         format!("agent {id} under conversation {root_id}"),
                     );
                 }
-                let view = View::open(agent.conversation(id), Some(cur)).await?;
-                if !view.is_after(cur) {
+                let view = View::open(agent.conversation(id), cur).await?;
+                if let Some(at) = cur
+                    && !view.is_after(at)
+                {
                     return lost(
                         id,
-                        Some(cur),
+                        Some(at),
                         Some(subject),
-                        format!("position {cur} in agent {id}"),
+                        format!("position {at} in agent {id}"),
                     );
                 }
-                resume_agent_map.insert(id, cur);
-                preflight_agents.push((id, Some(cur), view));
+                preflight_agents.push((id, cur, view));
             }
             Subject::Program { program: pid } => {
                 let Some(info) = agent.program_task(pid).await? else {
                     return lost(
                         root_id,
-                        Some(cur),
+                        cur,
                         Some(subject),
                         format!("program {pid} under conversation {root_id}"),
                     );
@@ -772,23 +844,22 @@ async fn open(
                 if agent.root_of(info.conversation).await? != root_id {
                     return lost(
                         info.conversation,
-                        Some(cur),
+                        cur,
                         Some(subject),
                         format!("program {pid} under conversation {root_id}"),
                     );
                 }
-                let view = ProgramView::open(
-                    agent.conversation(info.conversation),
-                    info.clone(),
-                    Some(cur),
-                )
-                .await?;
-                if !view.is_after(cur) {
+                let view =
+                    ProgramView::open(agent.conversation(info.conversation), info.clone(), cur)
+                        .await?;
+                if let Some(at) = cur
+                    && !view.is_after(at)
+                {
                     return lost(
                         info.conversation,
-                        Some(cur),
+                        Some(at),
                         Some(subject),
-                        format!("position {cur} in program {pid}"),
+                        format!("position {at} in program {pid}"),
                     );
                 }
                 resume_program_set.insert(pid);
@@ -828,20 +899,16 @@ async fn open(
             if watched_agents.contains(&id) {
                 continue;
             }
-            let terminal = rec.archived || matches!(rec.binding, AgentBindingState::Refused { .. });
-            let live = agent
-                .session()
-                .snapshot::<Live>(id)
-                .await?
-                .unwrap_or_default();
-            let has_live =
-                live.run.is_some() || !live.background.is_empty() || !live.programs.is_empty();
-            if !terminal || has_live {
-                let view = View::open(agent.conversation(id), None).await?;
-                watched_agents.insert(id);
-                agent_cursors.insert(id, None);
-                initial_chat_views.push((Subject::Agent { agent: id }, view));
+            // Refused spawns never ran or committed entries; every other registered agent
+            // without a saved cursor (archived or active) replays from the start so a client
+            // that died before saving its first position loses nothing.
+            if matches!(rec.binding, AgentBindingState::Refused { .. }) {
+                continue;
             }
+            let view = View::open(agent.conversation(id), None).await?;
+            watched_agents.insert(id);
+            agent_cursors.insert(id, None);
+            initial_chat_views.push((Subject::Agent { agent: id }, view));
         }
         for (pid, view) in preflight_programs {
             watched_programs.insert(pid);
@@ -1618,6 +1685,37 @@ fn work_for_conversation(
     }
 }
 
+fn work_for_program_info(info: &attnx_agent::ProgramTaskInfo) -> Work {
+    let title = info
+        .description
+        .clone()
+        .unwrap_or_else(|| info.call.name.clone());
+    let phase = if info.background {
+        WorkPhase::Background
+    } else {
+        WorkPhase::Foreground
+    };
+    Work {
+        subject: Subject::Program { program: info.task },
+        session: None,
+        owner: info.conversation,
+        origin: Some(WorkOrigin {
+            generation: info.generation,
+            call: info.call.id.clone(),
+            program: None,
+        }),
+        title,
+        phase,
+        run: Some(info.task),
+        archived: false,
+        model: None,
+        effort: None,
+        holds: Vec::new(),
+        error: None,
+        bind_request: None,
+    }
+}
+
 fn work_for_program(owner: ConversationId, prog: &LiveProgram) -> Work {
     let mut holds = Vec::new();
     if prog.status == SlotStatus::Asking {
@@ -1705,11 +1803,11 @@ async fn configure(agent: &Agent, chat: &Conversation, setup: Setup) -> Result<(
     .await
 }
 
-/// Deterministic SHA-256 hex digest of a canonical JSON payload (zero extra dependencies, Wasm-safe),
-/// used to detect conflicting reuse of a command `request` ID without storing large payloads.
+/// Deterministic SHA-256 hex digest of a canonical JSON payload, used to detect conflicting reuse
+/// of a command `request` ID without storing large payloads.
 fn fingerprint(value: &Value) -> String {
-    let bytes = canonical_json(value).into_bytes();
-    let digest = sha256(&bytes);
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(canonical_json(value).as_bytes());
     let mut out = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write;
@@ -1748,73 +1846,4 @@ fn canonical_json(value: &Value) -> String {
         }
         other => serde_json::to_string(other).expect("primitive JSON"),
     }
-}
-
-fn sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[4 * i..4 * i + 4].try_into().unwrap());
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(delta);
-        }
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in h.into_iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
 }
