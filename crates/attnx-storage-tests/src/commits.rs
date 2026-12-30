@@ -415,15 +415,17 @@ pub async fn pruning_deletes_leaves_keeps_forked_ancestors_whole_and_cascades(p:
     .await;
 
     // Prune leaf, busy, ancestor (still needed by fork_a & fork_b), and standalone_doc.
+    // Busy and ancestor are both marked prunable and reported in deferred_conversations.
     let first =
         p.0.prune(&PruneRequest {
             conversations: vec![leaf, busy, ancestor],
+            busy_conversations: vec![],
             documents: vec![standalone_doc],
         })
         .await
         .unwrap();
     assert_eq!(first.deleted_conversations, vec![leaf]);
-    assert_eq!(first.deferred_conversations, vec![ancestor]);
+    assert_eq!(first.deferred_conversations, vec![busy, ancestor]);
     assert_eq!(first.deleted_documents, vec![standalone_doc]);
 
     // Leaf and its entries/tasks/submissions/documents are completely gone.
@@ -439,8 +441,32 @@ pub async fn pruning_deletes_leaves_keeps_forked_ancestors_whole_and_cascades(p:
     assert_eq!(p.stored(leaf_task_doc, Point::Current).await, None);
     assert_eq!(p.stored(standalone_doc, Point::Current).await, None);
 
-    // Busy conversation is untouched.
+    // Busy conversation is untouched while its task is still pending.
     assert!(p.0.conversation(busy).await.unwrap().is_some());
+
+    // Once busy's task ends, a later prune with an empty conversation list retries and deletes it
+    // (unless explicitly guarded in busy_conversations).
+    let done_busy_task = with(
+        &pending_task(busy_task, busy),
+        json!({"state": {"status": "terminal", "outcome": {"status": "completed", "result": null}}}),
+    );
+    p.commit(vec![task(&done_busy_task)]).await;
+    let guarded =
+        p.0.prune(&PruneRequest {
+            conversations: vec![],
+            busy_conversations: vec![busy],
+            documents: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(guarded.deleted_conversations.is_empty());
+    assert_eq!(guarded.deferred_conversations, vec![busy, ancestor]);
+    assert!(p.0.conversation(busy).await.unwrap().is_some());
+
+    let retry = p.0.prune(&PruneRequest::default()).await.unwrap();
+    assert_eq!(retry.deleted_conversations, vec![busy]);
+    assert_eq!(retry.deferred_conversations, vec![ancestor]);
+    assert_eq!(p.0.conversation(busy).await.unwrap(), None);
 
     // Ancestor stays whole (entries + AsOf rewindable docs readable) while fork_a and fork_b live.
     assert!(p.0.conversation(ancestor).await.unwrap().is_some());
@@ -459,12 +485,13 @@ pub async fn pruning_deletes_leaves_keeps_forked_ancestors_whole_and_cascades(p:
     let second =
         p.0.prune(&PruneRequest {
             conversations: vec![fork_a],
+            busy_conversations: vec![],
             documents: vec![],
         })
         .await
         .unwrap();
     assert_eq!(second.deleted_conversations, vec![fork_a]);
-    assert_eq!(second.deferred_conversations, Vec::<ConversationId>::new());
+    assert_eq!(second.deferred_conversations, vec![ancestor]);
     assert!(p.0.conversation(ancestor).await.unwrap().is_some());
     assert!(
         p.0.visible_entry(fork_b, anc_entry)
@@ -477,6 +504,7 @@ pub async fn pruning_deletes_leaves_keeps_forked_ancestors_whole_and_cascades(p:
     let third =
         p.0.prune(&PruneRequest {
             conversations: vec![fork_b],
+            busy_conversations: vec![],
             documents: vec![],
         })
         .await

@@ -339,23 +339,22 @@ impl State {
             }
         }
 
-        let mut marked = Vec::new();
-        let mut seen_convs = BTreeSet::new();
+        let busy: BTreeSet<ConversationId> = request.busy_conversations.iter().copied().collect();
+
+        // Always mark every requested, existing conversation so busy or parent chats are retried
+        // on later prunes instead of being forgotten.
         for &id in &request.conversations {
-            if !seen_convs.insert(id) {
-                continue;
+            if self.conversations.contains_key(&id) {
+                self.prunable.insert(id);
             }
-            if !self.conversations.contains_key(&id) || self.has_live_tasks(id) {
-                continue;
-            }
-            self.prunable.insert(id);
-            marked.push(id);
         }
 
-        let mut queue: VecDeque<ConversationId> = marked.iter().copied().collect();
+        // Retry every conversation currently marked prunable (newly requested or deferred earlier).
+        let mut queue: VecDeque<ConversationId> = self.prunable.iter().copied().collect();
         while let Some(id) = queue.pop_front() {
             if !self.prunable.contains(&id)
                 || !self.conversations.contains_key(&id)
+                || busy.contains(&id)
                 || self.has_live_tasks(id)
                 || self.has_child_conversation(id)
             {
@@ -380,11 +379,12 @@ impl State {
             }
         }
 
-        for id in marked {
-            if self.conversations.contains_key(&id) && self.prunable.contains(&id) {
-                outcome.deferred_conversations.push(id);
-            }
-        }
+        outcome.deferred_conversations = self
+            .prunable
+            .iter()
+            .copied()
+            .filter(|id| self.conversations.contains_key(id))
+            .collect();
 
         outcome
     }

@@ -2,16 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use attnx_kernel::{
-    Clock, ContinueProgress, ConversationId, Delivery, EntryId, EntryRecord, NewSubmission,
-    PruneRequest, ROOT_CONVERSATION, Runner, Session, SessionError, Storage, SubmissionId,
-    SubmissionProgress, SubmissionRecord, TaskId, Tasks, Tx, Watch,
+    Clock, ContinueProgress, ConversationId, ConversationQuery, Delivery, EntryId, EntryRecord,
+    NewSubmission, PruneRequest, ROOT_CONVERSATION, Runner, Session, SessionError, Storage,
+    SubmissionId, SubmissionProgress, SubmissionRecord, TaskId, Tasks, Tx, Watch,
 };
 use attnx_models::Part;
 use attnx_telemetry::{Event, ToolCallEnd};
 
 use crate::agents::{
-    self, AgentAnswer, AgentSummary, Anchor, BindDecision, BindOutcome, Carrier, CarriersDoc,
-    MainActor, PendingBinding, Registry,
+    self, AgentAnswer, AgentSummary, Anchor, BindDecision, BindOutcome, Carrier, MainActor,
+    PendingBinding, Registry,
 };
 use crate::ahead::Summary;
 use crate::beside::{self, Beside};
@@ -248,14 +248,15 @@ impl Agent {
         agents::main_actor(&self.session, conversation).await
     }
 
-    /// Deletes closed leaf conversations completely, marks closed ancestors that still have a
-    /// live forked or owned descendant as `prunable` (deleting them once their last descendant
-    /// goes), prunes aged command receipts, and reclaims disk space.
+    /// Marks requested closed conversations `prunable`, retries conversations marked earlier,
+    /// deletes every idle leafless one (cascading upward once the last descendant goes), prunes
+    /// aged command receipts, and reclaims disk space.
     pub async fn prune(
         &self,
         conversations: &[ConversationId],
     ) -> Result<PruneReport, SessionError> {
-        let mut eligible = Vec::with_capacity(conversations.len());
+        let mut requested = Vec::with_capacity(conversations.len());
+        let mut known_roots = BTreeSet::new();
         let mut owner_roots: BTreeMap<ConversationId, ConversationId> = BTreeMap::new();
         let mut seen = BTreeSet::new();
 
@@ -263,15 +264,7 @@ impl Agent {
             if !seen.insert(id) {
                 continue;
             }
-            let has_pending_carriers = self
-                .session
-                .snapshot::<CarriersDoc>(id)
-                .await?
-                .is_some_and(|doc| !doc.pending.is_empty());
-            if has_pending_carriers {
-                continue;
-            }
-            eligible.push(id);
+            requested.push(id);
 
             // Record pre-deletion root for `id` and any ancestors that could cascade-delete.
             let mut cursor = Some(id);
@@ -289,6 +282,8 @@ impl Agent {
                 if record.owner.is_some() {
                     let root = agents::root_of_session(&self.session, conv_id).await?;
                     owner_roots.insert(conv_id, root);
+                } else {
+                    known_roots.insert(conv_id);
                 }
                 cursor = record
                     .parent
@@ -297,23 +292,51 @@ impl Agent {
             }
         }
 
+        let busy_carriers = agents::busy_carrier_conversations(&self.session, &requested).await?;
         let aged_receipts = aged_receipt_documents(&self.session, RECEIPT_RETENTION_MS).await?;
         let outcome = self
             .session
             .prune(PruneRequest {
-                conversations: eligible,
+                conversations: requested,
+                busy_conversations: busy_carriers.into_iter().collect(),
                 documents: aged_receipts,
             })
             .await?;
 
         let deleted_set: BTreeSet<ConversationId> =
             outcome.deleted_conversations.iter().copied().collect();
-        let roots_to_clean: BTreeSet<ConversationId> = outcome
+        let mut roots_to_clean: BTreeSet<ConversationId> = outcome
             .deleted_conversations
             .iter()
             .filter_map(|id| owner_roots.get(id).copied())
             .filter(|root| !deleted_set.contains(root))
             .collect();
+        // If a previously-marked `prunable` child agent was deleted on retry (not in `conversations`
+        // of this call), scan surviving roots so its stale `Registry` entry is cleaned too.
+        let has_unknown_deleted = outcome
+            .deleted_conversations
+            .iter()
+            .any(|id| !known_roots.contains(id) && !owner_roots.contains_key(id));
+        if has_unknown_deleted {
+            let mut cursor = None;
+            loop {
+                let page = self
+                    .session
+                    .read(move |records| {
+                        records.scan_conversations(ConversationQuery::default(), 64, cursor)
+                    })
+                    .await?;
+                for conv in page.items {
+                    if conv.owner.is_none() {
+                        roots_to_clean.insert(conv.id);
+                    }
+                }
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
         if !roots_to_clean.is_empty() {
             self.session
                 .commit(async |tx| {

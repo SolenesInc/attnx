@@ -199,6 +199,22 @@ impl Document for ReceiptDoc {
     }
 }
 
+/// Yields once to the host executor so sibling chats and streaming turns are not starved during
+/// multi-page synchronous storage scans.
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
 /// Finds current `ReceiptDoc` document IDs across all root conversations whose `stored_at` is at
 /// least `max_age_ms` older than `session.now()`.
 pub(crate) async fn aged_receipt_documents(
@@ -253,6 +269,7 @@ pub(crate) async fn aged_receipt_documents(
                     }
                 }
                 doc_cursor = doc_page.next;
+                yield_once().await;
                 if doc_cursor.is_none() {
                     break;
                 }
@@ -262,6 +279,7 @@ pub(crate) async fn aged_receipt_documents(
         if conv_cursor.is_none() {
             break;
         }
+        yield_once().await;
     }
     Ok(aged)
 }

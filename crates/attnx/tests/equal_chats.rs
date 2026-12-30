@@ -1290,6 +1290,10 @@ fn c19_symmetric_root_archive_restore_and_durable_actor_across_reopen() {
             "worker tool call after reopen must carry durable CallActor: {seen:?}"
         );
 
+        // Clearing a child's durable actor removes it cleanly (no Registry fallback).
+        reopened.set_main_actor(worker_id, None).await.unwrap();
+        assert_eq!(reopened.main_actor(worker_id).await.unwrap(), None);
+
         reopened.session().close().await.unwrap();
         let _ = serve.await;
     });
@@ -1489,11 +1493,12 @@ fn c20_prune_150_closed_chats_forked_ancestor_aged_receipts_and_shrink() {
                 "DB must shrink significantly after deleting 150 chats: before={bytes_before}, after={db_after_150}"
             );
 
-            // 5. Delete fork_1 -> ancestor must STILL stay whole because fork_2 depends on it.
+            // 5. Delete fork_1 -> ancestor must STILL stay whole and remain reported in deferred
+            // because fork_2 depends on it.
             agent.archive_agent(fork_1.id(), fork_1.id()).await.unwrap();
             let second = agent.prune(&[fork_1.id()]).await.unwrap();
             assert_eq!(second.deleted, vec![fork_1.id()]);
-            assert!(second.deferred.is_empty());
+            assert_eq!(second.deferred, vec![anc.id()]);
             assert!(
                 agent
                     .session()
@@ -1664,6 +1669,223 @@ fn c20_prune_owned_child_cleans_registry_and_defers_parent_until_child_pruned() 
                 .session()
                 .read({
                     let id = r2.id();
+                    move |r| r.conversation(id)
+                })
+                .await
+                .unwrap(),
+            None
+        );
+
+        agent.session().close().await.unwrap();
+        let _ = serve.await;
+    });
+}
+
+/// Pruning a closed parent while its child is actively running defers the parent (leaving both
+/// intact), and pruning the child after it finishes deletes both; pruning a closed chat that has
+/// only its own live background program defers it, and a later empty-list `prune(&[])` after the
+/// program ends deletes it.
+#[test]
+fn c20_prune_defers_busy_chats_and_retries_on_later_prune() {
+    run_local(async {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("busy_prune.db");
+        let storage = attnx_sqlite::open(&db_path).unwrap();
+
+        let provider = RoutedProvider::new([
+            (
+                "parent_root",
+                vec![
+                    ScriptedTurn::call(
+                        "sp-child",
+                        "agent",
+                        json!({
+                            "name": "running_child",
+                            "task": "[actor:running_child] work on hold"
+                        }),
+                    ),
+                    ScriptedTurn::text("parent launched child"),
+                ],
+            ),
+            (
+                "running_child",
+                vec![
+                    ScriptedTurn::call("rc-gate", "gate", json!({ "tag": "child-running" })),
+                    ScriptedTurn::text("child done"),
+                ],
+            ),
+            (
+                "bg_root",
+                vec![
+                    ScriptedTurn::call(
+                        "bg-only",
+                        "codemode",
+                        json!({
+                            "code": "return await tools.gate({ tag: 'bg-only-hold' });",
+                            "background": true,
+                            "description": "background task"
+                        }),
+                    ),
+                    ScriptedTurn::text("bg root launched program"),
+                ],
+            ),
+        ]);
+        let gate = GateTool::default();
+        let host = Host::default()
+            .provider(provider)
+            .tool(CodeMode)
+            .tool(gate)
+            .with_agents(AgentBinding::Immediate)
+            .with_movable_programs();
+        let agent = Agent::open(storage, SystemClock, host).await.unwrap();
+        let runner = agent.runner().clone();
+        let serve = tokio::task::spawn_local(async move {
+            let _ = runner.serve().await;
+        });
+
+        // Case A: Closed parent whose child is actively running (so child's Anchor is live in parent).
+        let parent = agent.create_root().await.unwrap();
+        configure_root(
+            &agent,
+            parent.id(),
+            Some(vec!["agent".into(), "codemode".into()]),
+        )
+        .await;
+        let p_sub = parent
+            .submit(Input::text("[actor:parent_root] spawn running child"))
+            .await
+            .unwrap();
+        parent.wait_for(p_sub).await.unwrap();
+        let child_id = ConversationId(
+            agent.agents(parent.id(), true).await.unwrap()[0]
+                .id
+                .parse()
+                .unwrap(),
+        );
+        let (child_hold, _, _) = wait_for_asking_slot(&agent, child_id).await;
+
+        agent.archive_agent(parent.id(), parent.id()).await.unwrap();
+        let p_first = agent.prune(&[parent.id()]).await.unwrap();
+        assert!(p_first.deleted.is_empty());
+        assert_eq!(p_first.deferred, vec![parent.id()]);
+        assert!(
+            agent
+                .session()
+                .read({
+                    let id = parent.id();
+                    move |r| r.conversation(id)
+                })
+                .await
+                .unwrap()
+                .is_some(),
+            "busy parent must remain intact while child runs"
+        );
+
+        // Case B: Closed root that has only its own live background program.
+        let bg_root = agent.create_root().await.unwrap();
+        configure_root(
+            &agent,
+            bg_root.id(),
+            Some(vec!["agent".into(), "codemode".into()]),
+        )
+        .await;
+        let bg_sub = bg_root
+            .submit(Input::text("[actor:bg_root] start bg program"))
+            .await
+            .unwrap();
+        bg_root.wait_for(bg_sub).await.unwrap();
+        let (bg_hold, _, bg_prog_opt) = wait_for_asking_slot(&agent, bg_root.id()).await;
+        assert!(bg_prog_opt.is_some());
+
+        agent
+            .archive_agent(bg_root.id(), bg_root.id())
+            .await
+            .unwrap();
+        let bg_first = agent.prune(&[bg_root.id()]).await.unwrap();
+        assert!(bg_first.deleted.is_empty());
+        assert_eq!(bg_first.deferred, vec![parent.id(), bg_root.id()]);
+        assert!(
+            agent
+                .session()
+                .read({
+                    let id = bg_root.id();
+                    move |r| r.conversation(id)
+                })
+                .await
+                .unwrap()
+                .is_some(),
+            "chat with live background program must remain intact"
+        );
+
+        // Let the background program finish, then call `prune(&[])` -> bg_root is deleted on retry!
+        let mut bg_live_watch = bg_root.watch();
+        agent
+            .conversation(bg_root.id())
+            .decide(bg_hold, Decision::Allow)
+            .await
+            .unwrap();
+        loop {
+            let live = bg_live_watch.next().await.unwrap().unwrap_or_default();
+            if live.programs.is_empty() {
+                break;
+            }
+        }
+        let retry_empty = agent.prune(&[]).await.unwrap();
+        assert_eq!(retry_empty.deleted, vec![bg_root.id()]);
+        assert_eq!(retry_empty.deferred, vec![parent.id()]);
+        assert_eq!(
+            agent
+                .session()
+                .read({
+                    let id = bg_root.id();
+                    move |r| r.conversation(id)
+                })
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Now let parent's child finish, then prune child -> BOTH child and parent are deleted!
+        let child_anchor = agent
+            .session()
+            .snapshot::<Registry>(parent.id())
+            .await
+            .unwrap()
+            .unwrap()
+            .agents[&child_id]
+            .anchor;
+        agent
+            .conversation(child_id)
+            .decide(child_hold, Decision::Allow)
+            .await
+            .unwrap();
+        agent
+            .conversation(child_id)
+            .wait_until_idle()
+            .await
+            .unwrap();
+        agent.session().wait_for_task(child_anchor).await.unwrap();
+
+        agent.archive_agent(parent.id(), child_id).await.unwrap();
+        let finish_both = agent.prune(&[child_id]).await.unwrap();
+        assert_eq!(finish_both.deleted, vec![child_id, parent.id()]);
+        assert!(finish_both.deferred.is_empty());
+        assert_eq!(
+            agent
+                .session()
+                .read({
+                    let id = child_id;
+                    move |r| r.conversation(id)
+                })
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            agent
+                .session()
+                .read({
+                    let id = parent.id();
                     move |r| r.conversation(id)
                 })
                 .await

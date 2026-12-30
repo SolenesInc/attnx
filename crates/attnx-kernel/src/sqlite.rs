@@ -730,7 +730,11 @@ impl<D: Sql> Tables<D> {
                 outcome.deleted_documents.push(doc_id);
             }
 
-            let mut marked = Vec::new();
+            let busy: BTreeSet<ConversationId> =
+                request.busy_conversations.iter().copied().collect();
+
+            // Always mark every requested, existing conversation so busy or parent chats are
+            // retried on later prunes instead of being forgotten.
             let mut seen_convs = BTreeSet::new();
             for &id in &request.conversations {
                 if !seen_convs.insert(id) {
@@ -742,18 +746,26 @@ impl<D: Sql> Tables<D> {
                 {
                     continue;
                 }
-                if self.has_live_tasks(id)? {
-                    continue;
-                }
                 self.sql.query(
                     "UPDATE conversations SET prunable = 1 WHERE id = ?",
                     &[id.into()],
                 )?;
-                marked.push(id);
             }
 
-            let mut queue: VecDeque<ConversationId> = marked.iter().copied().collect();
+            // Retry every conversation currently marked prunable (newly requested or deferred earlier).
+            let mut queue: VecDeque<ConversationId> = VecDeque::new();
+            for row in self.rows(
+                "SELECT id FROM conversations WHERE prunable = 1 ORDER BY id ASC",
+                &[],
+            )? {
+                let id = ConversationId(integer(&row, 0).map_err(StorageError::Failed)?);
+                queue.push_back(id);
+            }
+
             while let Some(id) = queue.pop_front() {
+                if busy.contains(&id) {
+                    continue;
+                }
                 let rows = self.rows(
                     "SELECT parent_conversation, owner_conversation, prunable FROM conversations WHERE id = ?",
                     &[id.into()],
@@ -783,16 +795,12 @@ impl<D: Sql> Tables<D> {
                 }
             }
 
-            for id in marked {
-                let rows = self.rows(
-                    "SELECT prunable FROM conversations WHERE id = ?",
-                    &[id.into()],
-                )?;
-                if let Some(row) = rows.first()
-                    && integer(row, 0).map_err(StorageError::Failed)? != 0
-                {
-                    outcome.deferred_conversations.push(id);
-                }
+            for row in self.rows(
+                "SELECT id FROM conversations WHERE prunable = 1 ORDER BY id ASC",
+                &[],
+            )? {
+                let id = ConversationId(integer(&row, 0).map_err(StorageError::Failed)?);
+                outcome.deferred_conversations.push(id);
             }
 
             result = Some(outcome);

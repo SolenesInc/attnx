@@ -16,7 +16,9 @@ use crate::records::{
     ConversationRecord, DocumentAddress, History, LatestFork, Lifetime, NewDocument, Point, Scope,
     SubmissionRecord, SubmissionStatus, TaskOutcome, TaskRecord, TaskState,
 };
-use crate::storage::{Call, PruneOutcome, PruneRequest, Records, Storage, StorageError, Stored};
+use crate::storage::{
+    Call, ConversationQuery, PruneOutcome, PruneRequest, Records, Storage, StorageError, Stored,
+};
 use crate::transaction::{Staged, Tx};
 use crate::watch::Watch;
 use crate::work::{Live, Watcher, Watchers, Work};
@@ -344,43 +346,56 @@ impl Session {
         Ok(Some(record))
     }
 
-    /// Deletes idle closed conversations (keeping ancestors whole while forked or owned
-    /// descendants still exist, and cascading upward once the last descendant goes), deletes
-    /// requested standalone documents, evicts affected cached documents, and reclaims storage.
+    /// Marks requested closed conversations `prunable`, retries previously marked `prunable`
+    /// conversations, deletes every idle leafless one (cascading upward through `prunable`
+    /// ancestors), deletes requested standalone documents, evicts affected cached documents, and
+    /// reclaims storage.
     pub async fn prune(&self, request: PruneRequest) -> Result<PruneOutcome, SessionError> {
         let session = &*self.0;
         session.check_open()?;
         let _turn = session.line.turn().await;
         session.all_stored().await?;
 
-        let mut eligible = Vec::with_capacity(request.conversations.len());
-        for id in request.conversations {
-            let has_live_inside = session
-                .work()
-                .live()
-                .values()
-                .any(|live| live.record.conversation_id == id || live.place.is_inside(id));
-            if has_live_inside {
-                continue;
+        // Collect every conversation with live work (tasks directly on it, tasks inside it, or a
+        // live owner task) so requested, retried, and cascaded conversations all obey the same
+        // live-work guard while still being marked `prunable = 1` when requested.
+        let mut busy: BTreeSet<ConversationId> = request.busy_conversations.into_iter().collect();
+        let mut live_tasks = Vec::new();
+        for (&task_id, live) in session.work().live() {
+            busy.insert(live.record.conversation_id);
+            for inside in &live.place.inside {
+                busy.insert(inside.conversation);
             }
-            let owner_live = session
-                .read(|records| records.conversation(id))
-                .await?
-                .and_then(|conv| conv.owner)
-                .is_some_and(|owner| session.work().live().contains_key(&owner.task_id));
-            if owner_live {
-                continue;
+            live_tasks.push(task_id);
+        }
+        for owner_task in live_tasks {
+            let mut cursor = None;
+            loop {
+                let query = ConversationQuery {
+                    owner_task: Some(owner_task),
+                    ..ConversationQuery::default()
+                };
+                let page = session
+                    .read(move |records| records.scan_conversations(query, 64, cursor))
+                    .await?;
+                for conv in page.items {
+                    busy.insert(conv.id);
+                }
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
             }
-            eligible.push(id);
         }
 
-        let filtered = PruneRequest {
-            conversations: eligible,
+        let guarded = PruneRequest {
+            conversations: request.conversations,
+            busy_conversations: busy.into_iter().collect(),
             documents: request.documents,
         };
         let outcome = session
             .storage
-            .prune(&filtered)
+            .prune(&guarded)
             .await
             .map_err(|error| session.failed(error))?;
 

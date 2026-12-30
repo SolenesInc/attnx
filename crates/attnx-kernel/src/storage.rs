@@ -112,16 +112,22 @@ pub trait Records {
 /// Conversations and standalone documents to prune from storage.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PruneRequest {
+    /// Conversations to mark `prunable` and delete when idle and leafless.
     pub conversations: Vec<ConversationId>,
+    /// Conversations that currently have live work and must stay intact during this pass (they
+    /// are still marked `prunable` when requested so a later prune retries them).
+    pub busy_conversations: Vec<ConversationId>,
+    /// Standalone documents to delete.
     pub documents: Vec<DocumentId>,
 }
 
 /// Result of pruning conversations and standalone documents from storage.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PruneOutcome {
-    /// Conversations permanently deleted (including newly leafless `prunable` ancestors).
+    /// Conversations permanently deleted (including newly leafless or newly idle `prunable`
+    /// conversations and cascaded ancestors).
     pub deleted_conversations: Vec<ConversationId>,
-    /// Requested conversations kept whole with `prunable = 1` because a forked or owned
+    /// Conversations that remain marked `prunable = 1` because live work or a forked/owned
     /// descendant still depends on them.
     pub deferred_conversations: Vec<ConversationId>,
     /// Standalone documents permanently deleted.

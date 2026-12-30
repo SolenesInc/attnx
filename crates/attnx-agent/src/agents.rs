@@ -1515,35 +1515,61 @@ pub(crate) async fn set_main_actor(
         .await
 }
 
-/// Reads the durable host actor identity for `conversation`, falling back to `Registry` binding
-/// metadata for bound agents created before durable `MainActor` documents existed.
+/// Reads the durable host actor identity for `conversation`.
 pub(crate) async fn main_actor(
     session: &Session,
     conversation: ConversationId,
 ) -> Result<Option<MainActor>, SessionError> {
-    if let Some(actor) = session.snapshot::<MainActor>(conversation).await? {
-        return Ok(Some(actor));
+    session.snapshot::<MainActor>(conversation).await
+}
+
+/// Lists conversations currently referenced by any live `Carrier` task (`from` or `to`) or
+/// pending in `CarriersDoc` for the requested conversations.
+pub(crate) async fn busy_carrier_conversations(
+    session: &Session,
+    requested: &[ConversationId],
+) -> Result<BTreeSet<ConversationId>, SessionError> {
+    let mut busy = BTreeSet::new();
+    for status in [
+        TaskStatus::Pending,
+        TaskStatus::Running,
+        TaskStatus::Waiting,
+        TaskStatus::Sleeping,
+        TaskStatus::Completing,
+    ] {
+        let mut cursor = None;
+        loop {
+            let query = TaskQuery {
+                kind: Some(Carrier::KIND.into()),
+                status: Some(status),
+                ..TaskQuery::default()
+            };
+            let page = session
+                .read(move |records| records.scan_tasks(query, SCAN_PAGE, cursor))
+                .await?;
+            for task in page.items {
+                busy.insert(task.conversation_id);
+                if let Ok(input) = serde_json::from_value::<CarrierInput>(task.input) {
+                    busy.insert(input.to);
+                    busy.insert(input.from);
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
     }
-    let root = root_of_session(session, conversation).await?;
-    if conversation == root {
-        return Ok(None);
+    for &id in requested {
+        if session
+            .snapshot::<CarriersDoc>(id)
+            .await?
+            .is_some_and(|doc| !doc.pending.is_empty())
+        {
+            busy.insert(id);
+        }
     }
-    let Some(registry) = session.snapshot::<Registry>(root).await? else {
-        return Ok(None);
-    };
-    let Some(rec) = registry.agents.get(&conversation) else {
-        return Ok(None);
-    };
-    match &rec.binding {
-        AgentBindingState::Bound {
-            session: Some(bound_session),
-            anchor,
-        } => Ok(Some(MainActor {
-            session: bound_session.clone(),
-            anchor: anchor.clone(),
-        })),
-        _ => Ok(None),
-    }
+    Ok(busy)
 }
 
 /// Resolves the bound host actor identity for a tool call on `conversation` from durable storage.
