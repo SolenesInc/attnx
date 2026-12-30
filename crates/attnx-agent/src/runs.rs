@@ -12,7 +12,7 @@ use serde_json::json;
 use crate::compaction::{self, Compaction, CompactionInput};
 use crate::documents::{
     Ask, Attempt, BackgroundCall, CompactionReason, Inbox, Live, LiveCompaction, LiveRun, Mode,
-    ModelFailure, ModelRef, Note, Queued, RunFailure, RunReport, Totals,
+    ModelFailure, ModelRef, Note, Queued, RunFailure, RunReport, Settings, Totals, TurnModel,
 };
 use crate::generation::{Generation, GenerationInput};
 
@@ -232,10 +232,29 @@ async fn begin(
     inputs: Vec<SubmissionId>,
     first: Option<EntryId>,
 ) -> Result<(), SessionError> {
+    let is_subagent = tx
+        .conversation(conversation)
+        .await?
+        .and_then(|c| c.owner)
+        .is_some();
+    let frozen = if is_subagent {
+        let settings = tx
+            .existing_doc::<Settings>(conversation)
+            .await?
+            .cloned()
+            .unwrap_or_default();
+        Some(TurnModel {
+            model: settings.model,
+            effort: settings.effort,
+        })
+    } else {
+        None
+    };
     let run = LiveRun {
         task,
         inputs,
         first,
+        frozen,
         rounds: 0,
         started_at: tx.now(),
         usage: Usage::default(),
@@ -330,9 +349,7 @@ pub(crate) async fn end(
     for &input in &run.inputs {
         tx.settle_submission(input, settlement.clone()).await?;
     }
-    if let Settlement::Answered(answer) = settlement {
-        crate::agents::mark_waited_deliveries(tx, conversation, &run.inputs, answer).await?;
-    }
+    crate::agents::on_run_end(tx, conversation, &run.inputs, &settlement).await?;
     let report = RunReport {
         end,
         failure,

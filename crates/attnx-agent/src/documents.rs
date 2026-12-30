@@ -280,6 +280,17 @@ pub struct BackgroundCall {
     pub(crate) task: TaskId,
 }
 
+/// Model and effort frozen when a subagent turn begins, so `agent(action: "update")`
+/// applies at the next turn boundary rather than mid-turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
 /// From a message to the model's answer, with every tool call in between.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -291,6 +302,9 @@ pub struct LiveRun {
     /// The first entry ID placed by this run, used as the `first - 1` cut point for context forks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<EntryId>,
+    /// Frozen model and effort for a subagent turn (`None` on root conversations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<TurnModel>,
     /// How many times the model called tools.
     pub rounds: u32,
     pub started_at: u64,

@@ -168,6 +168,13 @@ struct RoutedLab {
 
 impl RoutedLab {
     fn new(queues: impl IntoIterator<Item = (&'static str, Vec<Turn>)>) -> Self {
+        Self::new_with(AgentBinding::Immediate, queues)
+    }
+
+    fn new_with(
+        binding: AgentBinding,
+        queues: impl IntoIterator<Item = (&'static str, Vec<Turn>)>,
+    ) -> Self {
         let machine = Machine::new();
         let record = Record::default();
         let provider = Rc::new(RoutedProvider::new(queues));
@@ -175,7 +182,7 @@ impl RoutedLab {
             .provider(provider.clone())
             .section(Section::new("style", |_| "Be brief.".into()))
             .tool(CodeMode)
-            .with_agents(AgentBinding::Immediate);
+            .with_agents(binding);
         let host = ["echo", "nap", "look"]
             .into_iter()
             .fold(host, |host, name| {
@@ -203,6 +210,18 @@ impl RoutedLab {
             agent,
             provider,
         }
+    }
+
+    fn configure(&self, change: impl FnOnce(&mut Settings)) {
+        self.machine
+            .run(self.agent.root().configure(change))
+            .unwrap();
+    }
+
+    fn entries(&self, conv: ConversationId) -> Vec<attnx_kernel::EntryRecord> {
+        self.machine
+            .run(self.agent.conversation(conv).entries(None))
+            .unwrap()
     }
 
     fn say(&self, text: &str) {
@@ -2151,4 +2170,1007 @@ fn deferred_binding_supports_idempotent_retry_conflict_rejection_refusal_and_cra
     let active = agents_of(&lab, lab.chat().id(), false);
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].name, "BoundChild");
+}
+
+#[test]
+fn r1_stop_quiets_only_stopper_and_archive_agent_quiets_nobody() {
+    // Part A: Alpha sends Worker a detached message, Worker pauses mid-turn, main calls
+    // `stop("Worker")`. Main (the stopper) is quieted, while Alpha MUST receive one stop report.
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "sw",
+                    "agent",
+                    json!({"name": "Worker", "task": "[actor:Worker] boot", "wait": true}),
+                ),
+                Turn::call(
+                    "sa",
+                    "agent",
+                    json!({"name": "Alpha", "task": "[actor:Alpha] delegate to worker"}),
+                ),
+                Turn::say("Alpha spawned."),
+                Turn::say("Main heard Alpha finished."),
+            ],
+        ),
+        (
+            "Worker",
+            vec![Turn::say("Worker booted."), call("w1", "alpha-work")],
+        ),
+        (
+            "Alpha",
+            vec![
+                Turn::call(
+                    "a2w",
+                    "agent",
+                    json!({"action": "send", "to": "Worker", "message": "[actor:Worker] do alpha job"}),
+                ),
+                Turn::say("Alpha sent job to Worker."),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["agent".into(), "codemode".into()]));
+    lab.say("setup");
+
+    let all = lab.agents(false);
+    let alpha = id_of(all.iter().find(|a| a.name == "Alpha").unwrap());
+    let worker = id_of(all.iter().find(|a| a.name == "Worker").unwrap());
+    // Worker is paused awaiting approval on Alpha's request.
+    let _hold = lab.asking(worker);
+
+    // Main calls `stop("Worker")`. Alpha must wake and hear the stop report; main gets no stop report.
+    lab.provider.add(
+        "main",
+        [
+            Turn::call("st", "agent", json!({"action": "stop", "name": "Worker"})),
+            Turn::say("Main stopped Worker."),
+        ],
+    );
+    lab.provider
+        .add("Alpha", [Turn::say("Alpha heard Worker stopped.")]);
+    lab.say("stop worker");
+
+    let alpha_entries = lab.entries(alpha);
+    let alpha_reports: Vec<_> = alpha_entries
+        .iter()
+        .filter(|e| e.kind == "agent-report")
+        .collect();
+    assert_eq!(
+        alpha_reports.len(),
+        1,
+        "Alpha must receive one stop report when main stops Worker: {alpha_entries:?}"
+    );
+    assert!(
+        lab.history(alpha)
+            .iter()
+            .any(|l| l == "model Alpha heard Worker stopped."),
+        "Alpha should have woken for Worker's stop report: {:?}",
+        lab.history(alpha)
+    );
+    let main_worker_reports = lab
+        .entries(lab.agent.root().id())
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                Note::of(e),
+                Some(Note::AgentMessage { from_name, report: true, .. }) if from_name == "Worker"
+            )
+        })
+        .count();
+    assert_eq!(
+        main_worker_reports, 0,
+        "Main called stop on Worker and should not receive a stop report for Worker"
+    );
+
+    // Part B: Person calls `archive_agent` while Worker is running main's detached request.
+    // A person's archive quiets NOBODY, so main MUST receive a report.
+    lab.provider.add(
+        "main",
+        [
+            Turn::call(
+                "m2w",
+                "agent",
+                json!({"action": "send", "to": "Worker", "message": "[actor:Worker] main job"}),
+            ),
+            Turn::say("Sent main job."),
+            Turn::say("Main heard person archived Worker."),
+        ],
+    );
+    lab.provider.add("Worker", [call("w2", "main-work")]);
+    lab.say("send main job");
+    let _hold2 = lab.asking(worker);
+
+    lab.machine
+        .run(lab.agent.archive_agent(lab.agent.root().id(), worker))
+        .unwrap();
+    lab.machine.work();
+
+    let main_worker_reports = lab
+        .entries(lab.agent.root().id())
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                Note::of(e),
+                Some(Note::AgentMessage { from_name, report: true, .. }) if from_name == "Worker"
+            )
+        })
+        .count();
+    assert_eq!(
+        main_worker_reports,
+        1,
+        "archive_agent by person must quiet nobody and report to main: {:?}",
+        lab.transcript()
+    );
+    assert!(
+        lab.transcript()
+            .iter()
+            .any(|l| l == "model Main heard person archived Worker.")
+    );
+}
+
+#[test]
+fn r2_withdrawn_queued_request_reports_once_to_non_stopper_sender() {
+    // Worker is paused on main's initial task. Sibling Alpha queues a detached request in Worker's
+    // inbox (entry = None). When main stops Worker (and in a second case archives Worker), Alpha
+    // must receive one report saying its queued request did not run, while main stays quieted.
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "sw",
+                    "agent",
+                    json!({"name": "Worker", "task": "[actor:Worker] hold"}),
+                )
+                .and_call(
+                    "sa",
+                    "agent",
+                    json!({"name": "Alpha", "task": "[actor:Alpha] queue on worker"}),
+                ),
+                Turn::say("Spawned Worker and Alpha."),
+                Turn::say("Main heard Alpha."),
+            ],
+        ),
+        ("Worker", vec![call("w1", "hold")]),
+        (
+            "Alpha",
+            vec![
+                Turn::call(
+                    "a1",
+                    "agent",
+                    json!({"action": "send", "to": "Worker", "message": "[actor:Worker] queued 1"}),
+                )
+                .and_call(
+                    "a2",
+                    "agent",
+                    json!({"action": "send", "to": "Worker", "message": "[actor:Worker] queued 2"}),
+                ),
+                Turn::say("Alpha queued two requests."),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["agent".into(), "codemode".into()]));
+    lab.say("start");
+
+    let all = lab.agents(false);
+    let alpha = id_of(all.iter().find(|a| a.name == "Alpha").unwrap());
+    let worker = id_of(all.iter().find(|a| a.name == "Worker").unwrap());
+    let _hold = lab.asking(worker);
+
+    // Case 2a: Main calls `stop("Worker")` (non-archive). Alpha's queued requests are withdrawn
+    // with entry=None; Alpha must get exactly ONE report; main gets none for Worker.
+    lab.provider.add(
+        "main",
+        [
+            Turn::call("st", "agent", json!({"action": "stop", "name": "Worker"})),
+            Turn::say("Stopped Worker."),
+        ],
+    );
+    lab.provider
+        .add("Alpha", [Turn::say("Alpha heard queued stop.")]);
+    lab.say("stop worker");
+
+    let alpha_reports: Vec<_> = lab
+        .entries(alpha)
+        .into_iter()
+        .filter(|e| e.kind == "agent-report")
+        .collect();
+    assert_eq!(
+        alpha_reports.len(),
+        1,
+        "Alpha must get exactly one report for withdrawn queued requests on stop: {alpha_reports:?}"
+    );
+    assert!(
+        lab.history(alpha)
+            .iter()
+            .any(|l| l == "model Alpha heard queued stop.")
+    );
+    let main_worker_reports = lab
+        .entries(lab.agent.root().id())
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                Note::of(e),
+                Some(Note::AgentMessage { from_name, report: true, .. }) if from_name == "Worker"
+            )
+        })
+        .count();
+    assert_eq!(main_worker_reports, 0);
+
+    // Case 2b: Main stops with `archive: true` while Alpha has a queued request on Worker.
+    lab.provider.add(
+        "main",
+        [
+            Turn::call(
+                "m2w",
+                "agent",
+                json!({"action": "send", "to": "Worker", "message": "[actor:Worker] hold 2"}),
+            ),
+            Turn::say("Worker busy again."),
+        ],
+    );
+    lab.provider.add("Worker", [call("w2", "hold-2")]);
+    lab.say("busy again");
+    let _hold2 = lab.asking(worker);
+
+    lab.provider.add(
+        "main",
+        [
+            Turn::call(
+                "m2a",
+                "agent",
+                json!({"action": "send", "to": "Alpha", "message": "[actor:Alpha] queue again", "wait": true}),
+            ),
+            Turn::call(
+                "st2",
+                "agent",
+                json!({"action": "stop", "name": "Worker", "archive": true}),
+            ),
+            Turn::say("Archived Worker."),
+        ],
+    );
+    lab.provider.add(
+        "Alpha",
+        [
+            Turn::call(
+                "a3",
+                "agent",
+                json!({"action": "send", "to": "Worker", "message": "[actor:Worker] queued before archive"}),
+            ),
+            Turn::say("Alpha queued before archive."),
+            Turn::say("Alpha heard queued archive."),
+        ],
+    );
+    lab.say("queue and archive");
+
+    let alpha_reports: Vec<_> = lab
+        .entries(alpha)
+        .into_iter()
+        .filter(|e| e.kind == "agent-report")
+        .collect();
+    assert_eq!(
+        alpha_reports.len(),
+        2,
+        "Alpha must also get one report when main archives Worker with Alpha's queued request: {alpha_reports:?}"
+    );
+    assert!(
+        lab.history(alpha)
+            .iter()
+            .any(|l| l == "model Alpha heard queued archive.")
+    );
+    let main_worker_reports = lab
+        .entries(lab.agent.root().id())
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                Note::of(e),
+                Some(Note::AgentMessage { from_name, report: true, .. }) if from_name == "Worker"
+            )
+        })
+        .count();
+    assert_eq!(main_worker_reports, 0);
+
+    // Case 2c: Person calls `archive_agent` on Worker2 while main has a queued request in inbox.
+    lab.provider.add(
+        "main",
+        [
+            Turn::call(
+                "sw2",
+                "agent",
+                json!({"name": "Worker2", "task": "[actor:Worker2] boot", "wait": true}),
+            ),
+            Turn::call(
+                "m2a2",
+                "agent",
+                json!({"action": "send", "to": "Alpha", "message": "[actor:Alpha] hold worker2", "wait": true}),
+            ),
+            Turn::call(
+                "m2w2",
+                "agent",
+                json!({"action": "send", "to": "Worker2", "message": "[actor:Worker2] queued from main"}),
+            ),
+            Turn::say("Main queued on Worker2."),
+            Turn::say("Main heard Worker2 archived."),
+        ],
+    );
+    lab.provider.add(
+        "Worker2",
+        [Turn::say("Worker2 ready."), call("w3", "hold-3")],
+    );
+    lab.provider.add(
+        "Alpha",
+        [
+            Turn::call(
+                "a4",
+                "agent",
+                json!({"action": "send", "to": "Worker2", "message": "[actor:Worker2] alpha holds w2"}),
+            ),
+            Turn::say("Alpha started Worker2."),
+            Turn::say("Alpha heard Worker2 archived."),
+        ],
+    );
+    lab.say("setup worker2");
+
+    let worker2 = id_of(
+        lab.agents(false)
+            .iter()
+            .find(|a| a.name == "Worker2")
+            .unwrap(),
+    );
+    let _hold3 = lab.asking(worker2);
+
+    lab.machine
+        .run(lab.agent.archive_agent(lab.agent.root().id(), worker2))
+        .unwrap();
+    lab.machine.work();
+
+    let main_w2_reports = lab
+        .entries(lab.agent.root().id())
+        .into_iter()
+        .filter(|e| e.kind == "agent-report" && format!("{e:?}").contains("Worker2"))
+        .count();
+    assert_eq!(
+        main_w2_reports,
+        1,
+        "Main's queued request on Worker2 must report once when person calls archive_agent: {:?}",
+        lab.transcript()
+    );
+    let alpha_w2_reports = lab
+        .entries(alpha)
+        .into_iter()
+        .filter(|e| e.kind == "agent-report" && format!("{e:?}").contains("Worker2"))
+        .count();
+    assert_eq!(
+        alpha_w2_reports, 1,
+        "Alpha's active request on Worker2 must also report once when person calls archive_agent"
+    );
+}
+
+#[test]
+fn r3_pre_queue_carriers_settle_on_stop_and_archive_across_restarts() {
+    // Sub-case 3a: Archive during `Bind` (Deferred binding), crash/restart, then bind ->
+    // the archived agent MUST NEVER run, and main's launcher settles cleanly.
+    let lab = Lab::with(
+        with_deferred_agents,
+        [Turn::call(
+            "s1",
+            "agent",
+            json!({"name": "ArchivedInBind", "task": "must never run"}),
+        )],
+    );
+    free_all(&lab);
+    lab.say("spawn deferred");
+
+    let pending = lab
+        .machine
+        .run(lab.agent.pending_bindings(lab.chat().id()))
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let target = pending[0].agent;
+    let req_id = pending[0].request.clone();
+
+    // Archive while Carrier is still in Bind!
+    lab.machine
+        .run(lab.agent.archive_agent(lab.chat().id(), target))
+        .unwrap();
+    // Crash and reopen BEFORE binding arrives.
+    let lab = lab.crash([Turn::say("Main handled archived spawn.")]);
+    lab.machine.run(lab.chat().stop_others()).unwrap();
+    lab.machine.work();
+
+    // Host delivers BindDecision::Bound after archive + restart.
+    let bound = lab
+        .machine
+        .run(lab.agent.bind_agent(
+            lab.chat().id(),
+            target,
+            &req_id,
+            BindDecision::Bound {
+                session: Some("late-session".into()),
+                anchor: Some("late-anchor".into()),
+            },
+        ))
+        .unwrap();
+    assert_eq!(bound, BindOutcome::Applied);
+    lab.machine.work();
+
+    assert!(
+        history(&lab, target).is_empty(),
+        "agent archived during Bind must never run after bind_agent: {:?}",
+        history(&lab, target)
+    );
+    assert!(
+        lab.transcript()
+            .iter()
+            .any(|l| l.starts_with("tool#s1 error")),
+        "main's spawn call must settle as error when archived during Bind: {:?}",
+        lab.transcript()
+    );
+
+    // Sub-case 3b: Stop right after a detached spawn in the same round (Carrier still in Setup,
+    // before Deliver queues anything). Target must never run and stopper gets no report.
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "sp",
+                "agent",
+                json!({"name": "QuickStop", "task": "must never run"}),
+            )
+            .and_call(
+                "st",
+                "agent",
+                json!({"action": "stop", "name": "QuickStop"}),
+            ),
+            Turn::say("Spawned and immediately stopped."),
+        ],
+    );
+    free_all(&lab);
+    lab.say("spawn then stop");
+
+    let quick = id_of(&agents_of(&lab, lab.chat().id(), true)[0]);
+    assert!(
+        history(&lab, quick).is_empty(),
+        "agent stopped before Carrier queued its initial task must never run: {:?}",
+        history(&lab, quick)
+    );
+    assert_eq!(
+        lab.transcript().last().unwrap(),
+        "model Spawned and immediately stopped."
+    );
+
+    // Sub-case 3c: Archive before `Ask` (after attempt 1 ends without `reply`, before attempt 2
+    // `ASK_REPLY` is queued), with a restart in between. Target must never receive ASK_REPLY.
+    let schema = json!({
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"]
+    });
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "sa",
+                "agent",
+                json!({"name": "NoAsk", "task": "forget reply", "wait": true, "schema": schema}),
+            ),
+            // Round 1 pauses on an echo approval so we can attach a Live watcher before attempt 1 ends.
+            call("hold", "pause-before-forget"),
+        ],
+    );
+    free_agent_and_codemode(&lab);
+    lab.say("start schema agent");
+
+    let root = lab.chat().id();
+    let target = id_of(&agents_of(&lab, root, true)[0]);
+    let hold = asking_task(&lab, target);
+
+    // Attach a watcher that closes the session the instant attempt 1 ends (`live.run` -> None),
+    // right before Carrier's `Ask` phase queues `ASK_REPLY`.
+    let session = lab.agent.session().clone();
+    let mut live_watch = lab.agent.conversation(target).watch();
+    let initial_live = lab.machine.run(live_watch.next()).unwrap().unwrap();
+    assert!(initial_live.run.is_some());
+    lab.machine.spawn(async move {
+        while let Some(live) = live_watch.next().await.unwrap() {
+            if live.run.is_none() {
+                let _ = session.close().await;
+                break;
+            }
+        }
+    });
+
+    // Attempt 1 round 2 forgets to call `reply`, ending the run and triggering our close before Ask.
+    lab.model.add([Turn::say("forgot reply")]);
+    allow_on(&lab, target, hold);
+
+    // Crash and reopen via Agent::open, call `archive_agent` while Carrier is parked before/in Ask,
+    // THEN start runner!
+    let Lab { machine, .. } = lab;
+    machine.crash();
+    let model = Rc::new(attnx_models::Scripted::new([Turn::say(
+        "Main saw NoAsk stopped.",
+    )]));
+    let host = with_agents(Host::default().provider(model));
+    let reopened = machine
+        .run(Agent::open(machine.storage(), machine.clock(), host))
+        .unwrap();
+    machine.run(reopened.archive_agent(root, target)).unwrap();
+    machine.spawn({
+        let runner = reopened.runner().clone();
+        async move { drop(runner.serve().await) }
+    });
+    machine
+        .run(reopened.conversation(root).stop_others())
+        .unwrap();
+    machine.work();
+
+    let target_history: Vec<String> = machine
+        .run(reopened.conversation(target).entries(None))
+        .unwrap()
+        .into_iter()
+        .flat_map(|e| e.model.unwrap_or_default())
+        .map(|m| line(&serde_json::from_value(m).unwrap()))
+        .collect();
+    assert!(
+        !target_history.iter().any(|l| l.contains("reply tool")),
+        "archived agent must never receive corrective ASK_REPLY after archive before Ask: {target_history:?}"
+    );
+    let root_history: Vec<String> = machine
+        .run(reopened.conversation(root).entries(None))
+        .unwrap()
+        .into_iter()
+        .flat_map(|e| e.model.unwrap_or_default())
+        .map(|m| line(&serde_json::from_value(m).unwrap()))
+        .collect();
+    assert!(
+        root_history
+            .iter()
+            .any(|l| l.starts_with("tool#sa ") && l.contains("\"error\"")),
+        "waiting caller must settle cleanly with an error when child archived before Ask: {root_history:?}"
+    );
+}
+
+#[test]
+fn r4_send_while_binding_pending_waits_for_binding_and_fails_on_refusal() {
+    // Part A: Second call in the same round sends to a Deferred agent while its binding is still
+    // Pending. The target MUST NOT run until binding succeeds.
+    let lab = RoutedLab::new_with(
+        AgentBinding::Deferred,
+        [
+            (
+                "main",
+                vec![
+                    Turn::call(
+                        "sp",
+                        "agent",
+                        json!({"name": "Target", "task": "[actor:Target] initial task"}),
+                    )
+                    .and_call(
+                        "sd",
+                        "agent",
+                        json!({"action": "send", "to": "Target", "message": "[actor:Target] early send"}),
+                    ),
+                    Turn::say("Main finished round."),
+                    Turn::say("Main got Target report."),
+                ],
+            ),
+            ("Target", vec![Turn::say("Target ran after bind.")]),
+        ],
+    );
+    lab.say("spawn and early send");
+
+    let pending = lab
+        .machine
+        .run(lab.agent.pending_bindings(lab.agent.root().id()))
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let target = pending[0].agent;
+    let req_id = pending[0].request.clone();
+
+    // Target MUST NOT have run yet while binding is Pending!
+    assert!(
+        lab.history(target).is_empty(),
+        "unbound agent must not run an early send before binding settles: {:?}",
+        lab.history(target)
+    );
+    assert!(
+        lab.provider
+            .requests
+            .borrow()
+            .iter()
+            .all(|r| RoutedProvider::route(r) != "Target"),
+        "no provider call may occur for an unbound Target"
+    );
+
+    // Bind Target -> now BOTH initial task and early send run on the bound Target!
+    lab.machine
+        .run(lab.agent.bind_agent(
+            lab.agent.root().id(),
+            target,
+            &req_id,
+            BindDecision::Bound {
+                session: Some("bound-target".into()),
+                anchor: None,
+            },
+        ))
+        .unwrap();
+    lab.machine.work();
+
+    let target_hist = lab.history(target);
+    assert!(
+        target_hist.iter().any(|l| l.contains("initial task"))
+            && target_hist.iter().any(|l| l.contains("early send")),
+        "both initial task and early send must run once Target is bound: {target_hist:?}"
+    );
+
+    // Part B: Early waited AND detached sends to a Pending agent whose binding is then Refused
+    // MUST never run the target and MUST settle as failed with the refusal reason.
+    let lab = RoutedLab::new_with(
+        AgentBinding::Deferred,
+        [
+            (
+                "main",
+                vec![
+                    Turn::call(
+                        "sp",
+                        "agent",
+                        json!({"name": "Denied", "task": "[actor:Denied] never"}),
+                    )
+                    .and_call(
+                        "sdw",
+                        "agent",
+                        json!({"action": "send", "to": "Denied", "message": "[actor:Denied] early waited", "wait": true}),
+                    )
+                    .and_call(
+                        "sdd",
+                        "agent",
+                        json!({"action": "send", "to": "Denied", "message": "[actor:Denied] early detached"}),
+                    ),
+                    Turn::say("Main saw refusal."),
+                    Turn::say("Main saw detached refusal report."),
+                ],
+            ),
+        ],
+    );
+    lab.say("spawn and send to refused");
+
+    let pending = lab
+        .machine
+        .run(lab.agent.pending_bindings(lab.agent.root().id()))
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let denied = pending[0].agent;
+    let req_id = pending[0].request.clone();
+    assert!(lab.history(denied).is_empty());
+
+    lab.machine
+        .run(lab.agent.bind_agent(
+            lab.agent.root().id(),
+            denied,
+            &req_id,
+            BindDecision::Refused {
+                reason: "quota denied".into(),
+            },
+        ))
+        .unwrap();
+    lab.machine.work();
+
+    assert!(
+        lab.history(denied).is_empty(),
+        "refused agent must never run any held send: {:?}",
+        lab.history(denied)
+    );
+    let tx = lab.transcript();
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#sdw ") && l.contains("quota denied")),
+        "waited early send must settle as failed on refusal: {tx:?}"
+    );
+    assert!(
+        lab.entries(lab.agent.root().id())
+            .iter()
+            .any(|e| e.kind == "agent-report" && format!("{e:?}").contains("quota denied")),
+        "detached early send must report failure on refusal: {tx:?}"
+    );
+}
+
+#[test]
+fn r5_reply_schema_cleared_after_request_and_answer_keeps_stored_result() {
+    let schema = json!({
+        "type": "object",
+        "properties": {"count": {"type": "integer"}},
+        "required": ["count"]
+    });
+    let lab = Lab::with(
+        with_agents,
+        [
+            // 1. Spawn Typed with wait + schema.
+            Turn::call(
+                "s1",
+                "agent",
+                json!({"name": "Typed", "task": "count things", "wait": true, "schema": schema}),
+            ),
+            Turn::call("r1", "reply", json!({"count": 42})),
+            // 2. Ask `answer` and `list` after settlement, then send a plain waited follow-up!
+            Turn::call("ans", "agent", json!({"action": "answer", "name": "Typed"})).and_call(
+                "ls",
+                "agent",
+                json!({"action": "list"}),
+            ),
+            Turn::call(
+                "s2",
+                "agent",
+                json!({"action": "send", "to": "Typed", "message": "now answer in prose", "wait": true}),
+            ),
+            Turn::say("Plain prose after schema."),
+            // 3. Also send a plain detached follow-up.
+            Turn::call(
+                "s3",
+                "agent",
+                json!({"action": "send", "to": "Typed", "message": "detached prose"}),
+            ),
+            Turn::say("Sent detached."),
+            Turn::say("Detached prose works too."),
+            Turn::say("Got detached prose."),
+        ],
+    );
+    free_all(&lab);
+    lab.say("run typed then plain");
+
+    let tx = lab.transcript();
+    // Initial spawn returned structured result, and `answer` still reads the stored result even
+    // after ReplyDoc was cleared!
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#ans ") && l.contains("\"count\":42")),
+        "`answer` must still read stored structured result after ReplyDoc is removed: {tx:?}"
+    );
+    // `list` after schema request settles must NOT advertise `reply` in `tools`.
+    let ls_line = tx.iter().find(|l| l.starts_with("tool#ls ")).unwrap();
+    assert!(
+        !ls_line.contains("\"reply\""),
+        "`list` must not include `reply` after schema request settles: {ls_line}"
+    );
+    // Plain waited follow-up returns normal prose (and NOT "It left no closing message.").
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#s2 ") && l.contains("Plain prose after schema.")),
+        "plain waited send must return prose: {tx:?}"
+    );
+    // Plain detached follow-up returns normal prose.
+    assert!(
+        tx.iter().any(|l| l.contains("Detached prose works too.")),
+        "plain detached send must return prose: {tx:?}"
+    );
+    // Inspect actual model requests sent for Typed's follow-ups: `reply` tool must NOT be offered!
+    let requests = lab.model.requests();
+    let followup_req = requests
+        .iter()
+        .find(|r| {
+            r.messages.iter().any(|m| {
+                matches!(m, Message::User(u) if format!("{u:?}").contains("now answer in prose"))
+            })
+        })
+        .expect("expected provider request for plain waited follow-up");
+    assert!(
+        !attnx_models::Setup::of(&followup_req.messages)
+            .tools
+            .contains_key("reply"),
+        "`reply` tool must not be offered on follow-up turns after schema request settled"
+    );
+
+    // Part B: Schema must ALSO be removed after a corrective ASK_REPLY turn (attempt 2),
+    // both when attempt 2 succeeds and when attempt 2 fails to call `reply`.
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "s1",
+                "agent",
+                json!({"name": "TypedRetry", "task": "count things", "wait": true, "schema": schema}),
+            ),
+            Turn::say("forgot to call reply"),
+            Turn::call("r2", "reply", json!({"count": 7})),
+            Turn::call(
+                "ans2",
+                "agent",
+                json!({"action": "answer", "name": "TypedRetry"}),
+            ),
+            Turn::call(
+                "s2",
+                "agent",
+                json!({"action": "send", "to": "TypedRetry", "message": "after retry prose", "wait": true}),
+            ),
+            Turn::say("After retry plain prose."),
+            Turn::say("All done."),
+        ],
+    );
+    free_all(&lab);
+    lab.say("run retry then plain");
+
+    let tx = lab.transcript();
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#ans2 ") && l.contains("\"count\":7")),
+        "`answer` must read stored result from corrective turn: {tx:?}"
+    );
+    let requests = lab.model.requests();
+    let after_retry_req = requests
+        .iter()
+        .find(|r| {
+            r.messages.iter().any(
+                |m| matches!(m, Message::User(u) if format!("{u:?}").contains("after retry prose")),
+            )
+        })
+        .expect("expected request for after-retry follow-up");
+    assert!(
+        !attnx_models::Setup::of(&after_retry_req.messages)
+            .tools
+            .contains_key("reply"),
+        "`reply` tool must be removed after corrective turn too"
+    );
+}
+
+#[test]
+fn update_freezes_model_and_effort_for_current_turn_and_applies_next_turn() {
+    let model_one = Model {
+        id: "one".into(),
+        name: "One".into(),
+        context_window: 100_000,
+        compact_at: 50_000,
+        efforts: vec!["low".into(), "high".into()],
+        price: None,
+        more: false,
+    };
+    let model_two = Model {
+        id: "two".into(),
+        name: "Two".into(),
+        context_window: 100_000,
+        compact_at: 50_000,
+        efforts: vec!["low".into(), "high".into()],
+        price: None,
+        more: false,
+    };
+    let provider = Rc::new(FakeProvider::new(
+        "fake",
+        vec![model_one, model_two],
+        Rc::new(Cell::new(true)),
+        [
+            // Main spawns Worker with fake/one + effort low.
+            Turn::call(
+                "sp",
+                "agent",
+                json!({"name": "Worker", "task": "two-round turn", "model": "fake/one", "effort": "low"}),
+            ),
+            Turn::say("Spawned Worker."),
+            // Worker round 1 calls echo (pauses for approval).
+            call("w1", "mid-turn"),
+        ],
+    ));
+    let machine = Machine::new();
+    let record = Record::default();
+    let host = Host::default()
+        .provider(provider.clone())
+        .tool(CodeMode)
+        .tool(Bench {
+            name: "echo",
+            clock: Rc::new(machine.clock()),
+            log: record.tools.clone(),
+        })
+        .with_agents(AgentBinding::Immediate);
+    let agent = machine
+        .run(Agent::open(machine.storage(), machine.clock(), host))
+        .unwrap();
+    machine.spawn({
+        let runner = agent.runner().clone();
+        async move { drop(runner.serve().await) }
+    });
+    let root = agent.root();
+    machine
+        .run(root.configure(|s| {
+            s.model = Some("fake/one".parse().unwrap());
+            s.effort = Some("low".into());
+            s.free_tools = Some(vec!["agent".into(), "codemode".into()]);
+        }))
+        .unwrap();
+
+    machine.run(root.submit(Input::text("start"))).unwrap();
+    machine.work();
+
+    let worker = id_of(&machine.run(agent.agents(root.id(), false)).unwrap()[0]);
+    let hold = {
+        let live = machine
+            .run(agent.conversation(worker).watch().next())
+            .unwrap()
+            .unwrap_or_default();
+        live.tools
+            .iter()
+            .find(|s| s.status == SlotStatus::Asking)
+            .expect("worker should be asking on echo")
+            .task
+    };
+
+    // While Worker is mid-turn, main calls `update` to switch Worker to fake/two + high!
+    provider.turns.borrow_mut().extend([
+        Turn::call(
+            "up",
+            "agent",
+            json!({"action": "update", "name": "Worker", "model": "fake/two", "effort": "high"}),
+        ),
+        Turn::say("Updated Worker."),
+    ]);
+    machine
+        .run(root.submit(Input::text("update mid-turn")))
+        .unwrap();
+    machine.work();
+
+    // Now allow Worker's tool so Worker executes round 2 of its CURRENT turn!
+    provider.turns.borrow_mut().extend([
+        Turn::say("Worker finished turn 1."),
+        Turn::say("Main got turn 1 report."),
+    ]);
+    assert_eq!(
+        machine
+            .run(agent.conversation(worker).decide(hold, Decision::Allow))
+            .unwrap(),
+        Delivery::Delivered
+    );
+    machine.work();
+
+    // Now start a NEW turn on Worker!
+    provider.turns.borrow_mut().extend([
+        Turn::call(
+            "sd",
+            "agent",
+            json!({"action": "send", "to": "Worker", "message": "second turn", "wait": true}),
+        ),
+        Turn::say("Worker finished turn 2."),
+        Turn::say("Main got turn 2."),
+    ]);
+    machine.run(root.submit(Input::text("turn two"))).unwrap();
+    machine.work();
+
+    // Collect Worker's provider requests:
+    // - Request 0 (turn 1, round 1): fake/one, effort = low
+    // - Request 1 (turn 1, round 2, AFTER mid-turn update!): MUST STILL BE fake/one, effort = low!
+    // - Request 2 (turn 2, round 1): MUST NOW BE fake/two, effort = high!
+    let worker_requests: Vec<Request> = provider
+        .requests
+        .borrow()
+        .iter()
+        .filter(|r| {
+            r.messages.iter().any(
+                |m| matches!(m, Message::User(u) if format!("{u:?}").contains("two-round turn")),
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        worker_requests.len(),
+        3,
+        "expected 3 requests from Worker (turn1 r1, turn1 r2, turn2 r1), got {}",
+        worker_requests.len()
+    );
+    assert_eq!(worker_requests[0].model, "one");
+    assert_eq!(worker_requests[0].effort.as_deref(), Some("low"));
+    assert_eq!(
+        worker_requests[1].model, "one",
+        "model must stay frozen during turn 1 after mid-turn update"
+    );
+    assert_eq!(
+        worker_requests[1].effort.as_deref(),
+        Some("low"),
+        "effort must stay frozen during turn 1 after mid-turn update"
+    );
+    assert_eq!(
+        worker_requests[2].model, "two",
+        "updated model must apply at the next turn boundary"
+    );
+    assert_eq!(
+        worker_requests[2].effort.as_deref(),
+        Some("high"),
+        "updated effort must apply at the next turn boundary"
+    );
 }

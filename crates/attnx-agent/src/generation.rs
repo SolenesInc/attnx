@@ -131,8 +131,19 @@ impl Generation {
     async fn ask(&self, run: &Run<Self>, this: Try) -> Ran {
         let Try { attempt, compacted } = this;
         let (session, conversation) = (run.session(), run.conversation());
-        let settings = session.snapshot::<Settings>(conversation).await?;
-        let settings = settings.unwrap_or_default();
+        let mut settings = session
+            .snapshot::<Settings>(conversation)
+            .await?
+            .unwrap_or_default();
+        if let Some(frozen) = session
+            .snapshot::<Live>(conversation)
+            .await?
+            .and_then(|live| live.run)
+            .and_then(|run| run.frozen)
+        {
+            settings.model = frozen.model;
+            settings.effort = frozen.effort;
+        }
         let (service, ModelRef { provider, model }) = match self.0.model(&settings) {
             Ok(found) => found,
             Err(why) => return self.fail(run, Cause::Run(RunEnd::NoModel), why, None).await,

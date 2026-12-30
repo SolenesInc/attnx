@@ -8,9 +8,9 @@ use std::rc::Rc;
 use attnx_kernel::delta::Op;
 use attnx_kernel::{
     ConversationId, ConversationQuery, Document, EntryId, EntryQuery, History, InputProgress,
-    JoinPolicy, LatestFork, Place, Run, ScanOrder, Session, SessionError, Signal, Signalled, Step,
-    SubmissionId, SubmissionNotify, SubmissionProgress, SubmissionSettled, Task, TaskError, TaskId,
-    TaskOutcome, TaskOwner, TaskQuery, TaskStatus, Tx,
+    JoinPolicy, LatestFork, Place, Run, ScanOrder, Session, SessionError, Settlement, Signal,
+    Signalled, Step, SubmissionId, SubmissionNotify, SubmissionProgress, SubmissionSettled, Task,
+    TaskError, TaskId, TaskOutcome, TaskOwner, TaskQuery, TaskStatus, Tx,
 };
 use attnx_models::{Message, Part, ToolCall, ToolSpec, UserMessage};
 use attnx_telemetry::ToolCallEnd;
@@ -239,11 +239,12 @@ impl Document for StopsDoc {
     }
 }
 
-/// Records an explicit stop on `conversation` before calling `abort_conversation`.
+/// Records an explicit stop on `conversation` before calling `abort_conversation` and returns the
+/// incremented stop counter.
 pub(crate) async fn record_stop(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
-) -> Result<(), SessionError> {
+) -> Result<u64, SessionError> {
     let run = {
         let live = tx.existing_doc::<Live>(conversation).await?;
         live.and_then(|live| live.run.as_ref()).map(|run| {
@@ -257,10 +258,68 @@ pub(crate) async fn record_stop(
     let stops = tx.doc(conversation, StopsDoc::default).await?;
     stops.count += 1;
     stops.run = run;
+    Ok(stops.count)
+}
+
+/// Live carriers targeting this conversation that have not yet queued their current attempt
+/// (in `Bind`, `Setup`, `Deliver`, or `Ask`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CarriersDoc {
+    #[serde(default)]
+    pub pending: Vec<PendingCarrier>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingCarrier {
+    pub task: TaskId,
+    pub from: ConversationId,
+    /// Launcher `ToolTask` sleeping in `ToolAt::AwaitBind` (for deferred detached spawns).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<TaskId>,
+}
+
+impl Document for CarriersDoc {
+    const KIND: &'static str = "agent-carriers";
+    const VERSION: u32 = 1;
+    type Of = ConversationId;
+
+    fn place(of: ConversationId) -> Place {
+        Place::conversation(of, History::Latest(LatestFork::Initial))
+    }
+
+    fn checkpoint(&self, _: &[Op], _: usize) -> bool {
+        true
+    }
+}
+
+async fn add_pending_carrier(
+    tx: &mut Tx<'_>,
+    target: ConversationId,
+    carrier: PendingCarrier,
+) -> Result<(), SessionError> {
+    let doc = tx.doc(target, CarriersDoc::default).await?;
+    if !doc.pending.iter().any(|p| p.task == carrier.task) {
+        doc.pending.push(carrier);
+    }
     Ok(())
 }
 
-/// Sent to active run carriers by intentional `stop(name)` so the stopping caller is not echoed back.
+async fn take_pending_carrier(
+    tx: &mut Tx<'_>,
+    target: ConversationId,
+    task: TaskId,
+) -> Result<bool, SessionError> {
+    let Some(doc) = tx.existing_doc::<CarriersDoc>(target).await? else {
+        return Ok(false);
+    };
+    let before = doc.pending.len();
+    doc.pending.retain(|p| p.task != task);
+    Ok(doc.pending.len() != before)
+}
+
+/// Sent to active/queued carriers belonging to the caller of `stop` so the stopping caller is not
+/// echoed back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Quiet {}
 
@@ -270,6 +329,28 @@ impl Quiet {
 
 impl Signal for Quiet {
     const NAME: &'static str = "agent-quiet";
+    const VERSION: u32 = 1;
+}
+
+/// Sent to pre-queue carriers (and deferred spawn launchers) when their target is stopped or
+/// archived before the carrier queues its submission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StopSignal {
+    /// `"aborted"` or `"archived"`.
+    pub reason: String,
+    /// True when the stopper is the carrier's own sender (or a launcher already reported the stop).
+    pub quiet: bool,
+    /// The `StopsDoc.count` recorded for this stop/archive event.
+    pub stop_count: u64,
+}
+
+impl StopSignal {
+    pub(crate) const KEY: &'static str = "stop";
+}
+
+impl Signal for StopSignal {
+    const NAME: &'static str = "agent-stop";
     const VERSION: u32 = 1;
 }
 
@@ -336,10 +417,14 @@ pub(crate) struct CarrierInput {
     pub needs_binding: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct WaitSpec {
     pub reply: bool,
     pub archive: bool,
+    /// Frozen reply schema kept on the carrier so `phase_ask` can re-arm `ReplyDoc` for the one
+    /// corrective turn after `runs::end` clears `ReplyDoc` at the end of attempt 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -348,9 +433,15 @@ pub(crate) enum CarrierState {
     Bind,
     Setup,
     Deliver,
-    Settled { attempt: u8 },
+    Settled {
+        attempt: u8,
+        #[serde(default)]
+        stop_count: u64,
+    },
     Ask,
-    Archive { outcome: AgentOutcome },
+    Archive {
+        outcome: AgentOutcome,
+    },
 }
 
 /// Result of a settled message to a subagent.
@@ -372,6 +463,17 @@ pub(crate) enum AgentOutcome {
 
 const NO_CLOSING: &str = "It left no closing message.";
 const STOPPED_TEXT: &str = "The agent was stopped.";
+const STOPPED_BEFORE_RUN_TEXT: &str = "The agent was stopped before this request ran.";
+const ARCHIVED_BEFORE_RUN_TEXT: &str = "The agent was archived before this request ran.";
+
+fn stopped_outcome(reason: &str, ran: bool) -> AgentOutcome {
+    let text = match (reason, ran) {
+        ("archived", false) => ARCHIVED_BEFORE_RUN_TEXT,
+        (_, false) => STOPPED_BEFORE_RUN_TEXT,
+        (_, true) => STOPPED_TEXT,
+    };
+    AgentOutcome::Stopped { text: text.into() }
+}
 
 impl AgentOutcome {
     fn to_waited_value(&self, has_schema: bool) -> Value {
@@ -421,14 +523,22 @@ impl Task for Carrier {
             CarrierState::Bind => self.phase_bind(run).await,
             CarrierState::Setup => self.phase_setup(run).await,
             CarrierState::Deliver => self.phase_deliver(run).await,
-            CarrierState::Settled { attempt } => self.phase_settled(run, attempt).await,
+            CarrierState::Settled {
+                attempt,
+                stop_count,
+            } => self.phase_settled(run, attempt, stop_count).await,
             CarrierState::Ask => self.phase_ask(run).await,
             CarrierState::Archive { outcome } => self.phase_archive(run, outcome).await,
         }
     }
 
     async fn abort(&self, run: &Run<Self>, _: CarrierState) -> Result<(), TaskError> {
-        run.commit(async |_| {
+        let input = run.input();
+        run.commit(async |tx| {
+            let _ = take_pending_carrier(tx, input.to, run.id()).await?;
+            if input.waits.as_ref().is_some_and(|w| w.reply) {
+                clear_reply_schema(tx, input.root, input.to).await?;
+            }
             Ok::<_, SessionError>(Step::Aborted {
                 reason: None,
                 result: None,
@@ -441,6 +551,10 @@ impl Task for Carrier {
 
 impl Carrier {
     async fn phase_bind(&self, run: &Run<Self>) -> Result<(), TaskError> {
+        let input = run.input();
+        if let Some(Signalled::Value(stop)) = run.signal::<StopSignal>(StopSignal::KEY).await? {
+            return self.end_stopped(run, stop, false).await;
+        }
         match run.signal::<BindSignal>(BindSignal::KEY).await? {
             Some(Signalled::Value(BindSignal(BindDecision::Bound { .. }))) => {
                 run.commit(async |_| Ok::<_, SessionError>(Step::Go(CarrierState::Setup)))
@@ -460,11 +574,42 @@ impl Carrier {
                 self.end_unsent(run, outcome).await
             }
             None => {
+                // Belt-and-suspenders check in case binding already settled before sleep.
+                let registry = run.session().snapshot::<Registry>(input.root).await?;
+                if registry.as_ref().is_some_and(|reg| reg.retired) {
+                    run.commit(async |tx| {
+                        let _ = take_pending_carrier(tx, input.to, run.id()).await?;
+                        Ok::<_, SessionError>(Step::Done(None))
+                    })
+                    .await?;
+                    return Ok(());
+                }
+                if let Some(rec) = registry.as_ref().and_then(|reg| reg.agents.get(&input.to)) {
+                    match &rec.binding {
+                        AgentBindingState::Bound { .. } => {
+                            run.commit(async |_| {
+                                Ok::<_, SessionError>(Step::Go(CarrierState::Setup))
+                            })
+                            .await?;
+                            return Ok(());
+                        }
+                        AgentBindingState::Refused { reason } => {
+                            let outcome = AgentOutcome::Failed {
+                                text: format!("Agent binding refused: {reason}"),
+                            };
+                            return self.end_unsent(run, outcome).await;
+                        }
+                        AgentBindingState::Pending { .. } => {}
+                    }
+                }
                 run.commit(async |_| {
                     Ok::<_, SessionError>(Step::Sleep {
                         then: CarrierState::Bind,
                         until: None,
-                        signals: vec![BindSignal::key(BindSignal::KEY)],
+                        signals: vec![
+                            BindSignal::key(BindSignal::KEY),
+                            StopSignal::key(StopSignal::KEY),
+                        ],
                     })
                 })
                 .await?;
@@ -475,19 +620,33 @@ impl Carrier {
 
     async fn phase_setup(&self, run: &Run<Self>) -> Result<(), TaskError> {
         let input = run.input();
+        if let Some(Signalled::Value(stop)) = run.signal::<StopSignal>(StopSignal::KEY).await? {
+            return self.end_stopped(run, stop, false).await;
+        }
         let registry = run.session().snapshot::<Registry>(input.root).await?;
         if registry.as_ref().is_some_and(|reg| reg.retired) {
-            run.commit(async |_| Ok::<_, SessionError>(Step::Done(None)))
-                .await?;
+            run.commit(async |tx| {
+                let _ = take_pending_carrier(tx, input.to, run.id()).await?;
+                Ok::<_, SessionError>(Step::Done(None))
+            })
+            .await?;
             return Ok(());
         }
-        if let Some(record) = registry.as_ref().and_then(|reg| reg.agents.get(&input.to))
-            && let AgentBindingState::Refused { reason } = &record.binding
-        {
-            let outcome = AgentOutcome::Failed {
-                text: format!("Agent binding refused: {reason}"),
-            };
-            return self.end_unsent(run, outcome).await;
+        if let Some(record) = registry.as_ref().and_then(|reg| reg.agents.get(&input.to)) {
+            match &record.binding {
+                AgentBindingState::Refused { reason } => {
+                    let outcome = AgentOutcome::Failed {
+                        text: format!("Agent binding refused: {reason}"),
+                    };
+                    return self.end_unsent(run, outcome).await;
+                }
+                AgentBindingState::Pending { .. } => {
+                    run.commit(async |_| Ok::<_, SessionError>(Step::Go(CarrierState::Bind)))
+                        .await?;
+                    return Ok(());
+                }
+                AgentBindingState::Bound { .. } => {}
+            }
         }
         // Validate model, provider credentials (`available()`), and effort before dispatch
         // (catches provider or credential loss across restarts).
@@ -509,6 +668,9 @@ impl Carrier {
 
     async fn phase_deliver(&self, run: &Run<Self>) -> Result<(), TaskError> {
         let input = run.input();
+        if let Some(Signalled::Value(stop)) = run.signal::<StopSignal>(StopSignal::KEY).await? {
+            return self.end_stopped(run, stop, false).await;
+        }
         let request_id = carrier_request_id(run.id(), 1);
         let key = settled_key(1);
         let notify = SubmissionNotify {
@@ -516,8 +678,19 @@ impl Carrier {
             key: key.clone(),
         };
         let mut started = false;
+        let mut cancelled_in_commit = false;
         run.commit(async |tx| {
             let existing = tx.submission_by_request(input.to, &request_id).await?;
+            let was_pending = take_pending_carrier(tx, input.to, run.id()).await?;
+            if existing.is_none() && !was_pending {
+                cancelled_in_commit = true;
+                return Ok::<_, SessionError>(Step::Stay);
+            }
+            let stop_count = tx
+                .existing_doc::<StopsDoc>(input.to)
+                .await?
+                .map(|s| s.count)
+                .unwrap_or(0);
             if existing.is_none() {
                 let ask = Ask::Agent {
                     from: input.from,
@@ -531,18 +704,46 @@ impl Carrier {
                 started = has_started;
             }
             Ok::<_, SessionError>(Step::Sleep {
-                then: CarrierState::Settled { attempt: 1 },
+                then: CarrierState::Settled {
+                    attempt: 1,
+                    stop_count,
+                },
                 until: None,
                 signals: vec![SubmissionSettled::key(key)],
             })
         })
         .await?;
+        if cancelled_in_commit {
+            if let Some(Signalled::Value(stop)) = run.signal::<StopSignal>(StopSignal::KEY).await? {
+                return self.end_stopped(run, stop, false).await;
+            }
+            let stop_count = run
+                .session()
+                .snapshot::<StopsDoc>(input.to)
+                .await?
+                .map(|s| s.count)
+                .unwrap_or(0);
+            return self
+                .end_stopped(
+                    run,
+                    StopSignal {
+                        reason: "aborted".into(),
+                        quiet: false,
+                        stop_count,
+                    },
+                    false,
+                )
+                .await;
+        }
         self.0.report_run(input.to, None, started);
         Ok(())
     }
 
     async fn phase_ask(&self, run: &Run<Self>) -> Result<(), TaskError> {
         let input = run.input();
+        if let Some(Signalled::Value(stop)) = run.signal::<StopSignal>(StopSignal::KEY).await? {
+            return self.end_stopped(run, stop, false).await;
+        }
         let request_id = carrier_request_id(run.id(), 2);
         let key = settled_key(2);
         let notify = SubmissionNotify {
@@ -550,8 +751,41 @@ impl Carrier {
             key: key.clone(),
         };
         let mut started = false;
+        let mut cancelled_in_commit = false;
+        let mut archived_in_commit = false;
         run.commit(async |tx| {
             let existing = tx.submission_by_request(input.to, &request_id).await?;
+            let was_pending = take_pending_carrier(tx, input.to, run.id()).await?;
+            let target_archived = tx
+                .existing_doc::<Registry>(input.root)
+                .await?
+                .and_then(|reg| reg.agents.get(&input.to))
+                .is_some_and(|rec| rec.archived);
+            if existing.is_none() && (!was_pending || target_archived) {
+                clear_reply_schema(tx, input.root, input.to).await?;
+                cancelled_in_commit = true;
+                archived_in_commit = target_archived;
+                return Ok::<_, SessionError>(Step::Stay);
+            }
+            // Re-arm ReplyDoc for the corrective attempt (cleared at the end of attempt 1).
+            if let Some(schema) = input.waits.as_ref().and_then(|w| w.schema.as_ref()) {
+                *tx.doc(input.to, || ReplyDoc {
+                    schema: schema.clone(),
+                })
+                .await? = ReplyDoc {
+                    schema: schema.clone(),
+                };
+                if let Some(reg) = tx.existing_doc::<Registry>(input.root).await?
+                    && let Some(rec) = reg.agents.get_mut(&input.to)
+                {
+                    rec.has_reply_schema = true;
+                }
+            }
+            let stop_count = tx
+                .existing_doc::<StopsDoc>(input.to)
+                .await?
+                .map(|s| s.count)
+                .unwrap_or(0);
             if existing.is_none() {
                 let ask = Ask::Agent {
                     from: input.from,
@@ -565,17 +799,51 @@ impl Carrier {
                 started = has_started;
             }
             Ok::<_, SessionError>(Step::Sleep {
-                then: CarrierState::Settled { attempt: 2 },
+                then: CarrierState::Settled {
+                    attempt: 2,
+                    stop_count,
+                },
                 until: None,
                 signals: vec![SubmissionSettled::key(key)],
             })
         })
         .await?;
+        if cancelled_in_commit {
+            if let Some(Signalled::Value(stop)) = run.signal::<StopSignal>(StopSignal::KEY).await? {
+                return self.end_stopped(run, stop, false).await;
+            }
+            let stop_count = run
+                .session()
+                .snapshot::<StopsDoc>(input.to)
+                .await?
+                .map(|s| s.count)
+                .unwrap_or(0);
+            return self
+                .end_stopped(
+                    run,
+                    StopSignal {
+                        reason: if archived_in_commit {
+                            "archived".into()
+                        } else {
+                            "aborted".into()
+                        },
+                        quiet: false,
+                        stop_count,
+                    },
+                    false,
+                )
+                .await;
+        }
         self.0.report_run(input.to, None, started);
         Ok(())
     }
 
-    async fn phase_settled(&self, run: &Run<Self>, attempt: u8) -> Result<(), TaskError> {
+    async fn phase_settled(
+        &self,
+        run: &Run<Self>,
+        attempt: u8,
+        stop_count: u64,
+    ) -> Result<(), TaskError> {
         let input = run.input();
         let key = settled_key(attempt);
         let Some(Signalled::Value(SubmissionSettled(record))) = run.signal(&key).await? else {
@@ -584,7 +852,7 @@ impl Carrier {
         let outcome = outcome_from_submission(run.session(), input.to, &record).await?;
         let sender_key = sender_key_of(input.from);
 
-        if let Some(waits) = input.waits {
+        if let Some(waits) = &input.waits {
             run.commit(async |tx| {
                 if let SubmissionProgress::Input(InputProgress::Done { answer, .. }) =
                     &record.progress
@@ -595,7 +863,47 @@ impl Carrier {
                     && attempt == 1
                     && matches!(&outcome, AgentOutcome::Answered { reply: None, .. })
                 {
+                    let target_archived = tx
+                        .existing_doc::<Registry>(input.root)
+                        .await?
+                        .and_then(|reg| reg.agents.get(&input.to))
+                        .is_some_and(|rec| rec.archived);
+                    let cur_stops = tx
+                        .existing_doc::<StopsDoc>(input.to)
+                        .await?
+                        .map(|s| s.count)
+                        .unwrap_or(0);
+                    if target_archived || cur_stops > stop_count {
+                        clear_reply_schema(tx, input.root, input.to).await?;
+                        let stopped = stopped_outcome(
+                            if target_archived {
+                                "archived"
+                            } else {
+                                "aborted"
+                            },
+                            false,
+                        );
+                        if waits.archive && !target_archived {
+                            return Ok::<_, SessionError>(Step::Go(CarrierState::Archive {
+                                outcome: stopped,
+                            }));
+                        }
+                        return Ok(Step::Done(Some(stopped)));
+                    }
+                    add_pending_carrier(
+                        tx,
+                        input.to,
+                        PendingCarrier {
+                            task: run.id(),
+                            from: input.from,
+                            launcher: None,
+                        },
+                    )
+                    .await?;
                     return Ok::<_, SessionError>(Step::Go(CarrierState::Ask));
+                }
+                if waits.reply {
+                    clear_reply_schema(tx, input.root, input.to).await?;
                 }
                 if waits.archive {
                     Ok(Step::Go(CarrierState::Archive { outcome }))
@@ -634,10 +942,10 @@ impl Carrier {
                         true
                     }
                 }
-                SubmissionProgress::Input(InputProgress::Unanswered { entry, why })
-                    if why.reason == "aborted" =>
+                SubmissionProgress::Input(InputProgress::Unanswered { why, .. })
+                    if why.reason == "aborted" || why.reason == "archived" =>
                 {
-                    if quiet || entry.is_none() {
+                    if quiet {
                         false
                     } else {
                         let stops = tx
@@ -654,12 +962,6 @@ impl Carrier {
                             true
                         }
                     }
-                }
-                SubmissionProgress::Input(InputProgress::Unanswered { entry, why })
-                    if why.reason == "archived" && entry.is_none() =>
-                {
-                    // Withdrawn while queued because the target was archived before it ran.
-                    false
                 }
                 _ => true,
             };
@@ -687,21 +989,107 @@ impl Carrier {
     async fn phase_archive(&self, run: &Run<Self>, outcome: AgentOutcome) -> Result<(), TaskError> {
         let input = run.input();
         run.commit(async |tx| {
+            let stop_count = record_stop(tx, input.to).await?;
+            clear_reply_schema(tx, input.root, input.to).await?;
             let registry = tx.doc(input.root, Registry::default).await?;
             if let Some(record) = registry.agents.get_mut(&input.to) {
                 record.archived = true;
             }
-            withdraw_all_queued(tx, input.to, "archived").await?;
+            withdraw_all_queued(tx, input.to, "archived", None).await?;
+            cancel_pending_carriers(tx, input.root, input.to, None, "archived", stop_count).await?;
             Ok::<_, SessionError>(Step::Done(Some(outcome)))
         })
         .await?;
         Ok(())
     }
 
+    async fn end_stopped(
+        &self,
+        run: &Run<Self>,
+        stop: StopSignal,
+        ran: bool,
+    ) -> Result<(), TaskError> {
+        let input = run.input();
+        let outcome = stopped_outcome(&stop.reason, ran);
+        let sender_key = sender_key_of(input.from);
+        if let Some(waits) = &input.waits {
+            run.commit(async |tx| {
+                let _ = take_pending_carrier(tx, input.to, run.id()).await?;
+                if waits.reply {
+                    clear_reply_schema(tx, input.root, input.to).await?;
+                }
+                let already_archived = tx
+                    .existing_doc::<Registry>(input.root)
+                    .await?
+                    .and_then(|reg| reg.agents.get(&input.to))
+                    .is_some_and(|rec| rec.archived);
+                if waits.archive && !already_archived {
+                    Ok::<_, SessionError>(Step::Go(CarrierState::Archive { outcome }))
+                } else {
+                    Ok(Step::Done(Some(outcome)))
+                }
+            })
+            .await?;
+            return Ok(());
+        }
+        let mut started = false;
+        let report_req_id = format!("agent-report:{}", run.id());
+        run.commit(async |tx| {
+            let _ = take_pending_carrier(tx, input.to, run.id()).await?;
+            let registry = tx.existing_doc::<Registry>(input.root).await?;
+            if registry.as_ref().is_some_and(|reg| reg.retired) {
+                return Ok::<_, SessionError>(Step::Done(None));
+            }
+            if stop.quiet {
+                return Ok(Step::Done(None));
+            }
+            let sender_archived = input.from != input.root
+                && registry
+                    .as_ref()
+                    .and_then(|reg| reg.agents.get(&input.from))
+                    .is_some_and(|agent| agent.archived);
+            let stops = if stop.stop_count > 0 {
+                stop.stop_count
+            } else {
+                tx.existing_doc::<StopsDoc>(input.to)
+                    .await?
+                    .map(|s| s.count)
+                    .unwrap_or(0)
+            };
+            let delivered = tx.doc(input.to, DeliveredDoc::default).await?;
+            let mark = delivered.senders.entry(sender_key.clone()).or_default();
+            let should_send = stops == 0 || stops > mark.stops;
+            if should_send {
+                if stops > mark.stops {
+                    mark.stops = stops;
+                }
+                started = deliver_to_sender(
+                    tx,
+                    input.from,
+                    sender_archived,
+                    input.to,
+                    &input.name,
+                    true,
+                    outcome.report_text(&input.name),
+                    Some(report_req_id),
+                )
+                .await?;
+            }
+            Ok::<_, SessionError>(Step::Done(None))
+        })
+        .await?;
+        self.0.report_run(input.from, None, started);
+        Ok(())
+    }
+
     async fn end_unsent(&self, run: &Run<Self>, outcome: AgentOutcome) -> Result<(), TaskError> {
         let input = run.input();
-        if let Some(waits) = input.waits {
-            run.commit(async |_| {
+        if let Some(waits) = &input.waits {
+            run.commit(async |tx| {
+                let _ = take_pending_carrier(tx, input.to, run.id()).await?;
+                if waits.reply {
+                    clear_reply_schema(tx, input.root, input.to).await?;
+                }
                 if waits.archive {
                     Ok::<_, SessionError>(Step::Go(CarrierState::Archive { outcome }))
                 } else {
@@ -714,6 +1102,7 @@ impl Carrier {
         let mut started = false;
         let report_req_id = format!("agent-report:{}", run.id());
         run.commit(async |tx| {
+            let _ = take_pending_carrier(tx, input.to, run.id()).await?;
             let registry = tx.existing_doc::<Registry>(input.root).await?;
             if registry.as_ref().is_some_and(|reg| reg.retired) {
                 return Ok::<_, SessionError>(Step::Done(None));
@@ -786,15 +1175,34 @@ async fn deliver_to_sender(
     Ok(started)
 }
 
-/// Pre-marks `DeliveredDoc` when a run settles with an answer and at least one settled input in
-/// that run belongs to a waited `Carrier`. This prevents an earlier-polled detached `Carrier` from
-/// the same sender from emitting a duplicate detached report alongside the waited answer.
-pub(crate) async fn mark_waited_deliveries(
+/// Clears `ReplyDoc` on `conversation` and clears `has_reply_schema` in `root`'s `Registry`.
+async fn clear_reply_schema(
+    tx: &mut Tx<'_>,
+    root: ConversationId,
+    conversation: ConversationId,
+) -> Result<(), SessionError> {
+    tx.retire_doc::<ReplyDoc>(conversation).await?;
+    if let Some(reg) = tx.existing_doc::<Registry>(root).await?
+        && let Some(rec) = reg.agents.get_mut(&conversation)
+    {
+        rec.has_reply_schema = false;
+    }
+    Ok(())
+}
+
+/// Runs inside `runs::end` right after `run.inputs` settle and BEFORE `runs::start_next`:
+/// 1. Pre-marks `DeliveredDoc` when a waited `Carrier` settles with an answer so an earlier-polled
+///    detached `Carrier` from the same sender on the same run cannot emit a duplicate report.
+/// 2. Retires `ReplyDoc` and clears `has_reply_schema` whenever a schema-constrained run finishes
+///    so follow-up plain turns never inherit the expired `reply` tool (if attempt 1 needs a
+///    corrective `ASK_REPLY`, `Carrier::phase_ask` re-arms `ReplyDoc` from `WaitSpec.schema`).
+pub(crate) async fn on_run_end(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
     inputs: &[SubmissionId],
-    answer: EntryId,
+    settlement: &Settlement,
 ) -> Result<(), SessionError> {
+    let mut clear_schema_root: Option<ConversationId> = None;
     for &input_id in inputs {
         let Some(notify) = tx.submission(input_id).await?.and_then(|sub| sub.notify) else {
             continue;
@@ -806,11 +1214,19 @@ pub(crate) async fn mark_waited_deliveries(
             continue;
         }
         if let Ok(carrier_input) = serde_json::from_value::<CarrierInput>(task.input.clone())
-            && carrier_input.waits.is_some()
+            && let Some(waits) = &carrier_input.waits
         {
-            let sender_key = sender_key_of(carrier_input.from);
-            mark_delivered(tx, conversation, &sender_key, answer).await?;
+            if let Settlement::Answered(answer) = settlement {
+                let sender_key = sender_key_of(carrier_input.from);
+                mark_delivered(tx, conversation, &sender_key, *answer).await?;
+            }
+            if waits.reply {
+                clear_schema_root = Some(carrier_input.root);
+            }
         }
+    }
+    if let Some(root) = clear_schema_root {
+        clear_reply_schema(tx, root, conversation).await?;
     }
     Ok(())
 }
@@ -854,12 +1270,16 @@ async fn outcome_from_submission(
         SubmissionProgress::Input(InputProgress::Done { answer, .. }) => {
             answered_at(session, conversation, *answer).await
         }
-        SubmissionProgress::Input(InputProgress::Unanswered { why, .. }) => {
+        SubmissionProgress::Input(InputProgress::Unanswered { entry, why }) => {
             let detail = why.detail.as_ref().map(|d| match d {
                 Value::String(s) => s.clone(),
                 other => other.to_string(),
             });
-            Ok(outcome_ended(&why.reason, detail.as_deref()))
+            Ok(outcome_ended(
+                &why.reason,
+                detail.as_deref(),
+                entry.is_some(),
+            ))
         }
         _ => Ok(AgentOutcome::Failed {
             text: "Submission settled in an unexpected state.".into(),
@@ -893,11 +1313,9 @@ async fn answered_at(
     Ok(AgentOutcome::Answered { text, reply })
 }
 
-fn outcome_ended(reason: &str, detail: Option<&str>) -> AgentOutcome {
-    if reason == "aborted" {
-        return AgentOutcome::Stopped {
-            text: STOPPED_TEXT.into(),
-        };
+fn outcome_ended(reason: &str, detail: Option<&str>, ran: bool) -> AgentOutcome {
+    if reason == "aborted" || reason == "archived" {
+        return stopped_outcome(reason, ran);
     }
     let text = match detail {
         Some(detail) if !detail.is_empty() => format!("Failed ({reason}): {detail}"),
@@ -1118,6 +1536,9 @@ pub(crate) async fn pending_bindings(
     };
     let mut pending = Vec::new();
     for rec in registry.agents.values() {
+        if rec.archived {
+            continue;
+        }
         if let AgentBindingState::Pending { request, .. } = &rec.binding {
             pending.push(PendingBinding {
                 root: rec.root,
@@ -1171,27 +1592,35 @@ pub(crate) async fn bind_agent(
                 },
                 AgentBindingState::Pending {
                     request: expected,
-                    carrier,
                     launcher,
+                    ..
                 } => {
                     if expected != &request {
                         return Err(SessionError::Rejected(format!(
                             "binding request {request:?} does not match pending request {expected:?}"
                         )));
                     }
-                    let carrier = *carrier;
                     let launcher = *launcher;
                     let anchor_task = rec.anchor;
+                    let signal = BindSignal(decision.clone());
                     match &decision {
                         BindDecision::Bound { session, anchor } => {
                             rec.binding = AgentBindingState::Bound {
                                 session: session.clone(),
                                 anchor: anchor.clone(),
                             };
-                            let signal = BindSignal(decision.clone());
-                            tx.signal(carrier, BindSignal::KEY, &signal).await?;
-                            if let Some(launcher) = launcher {
-                                tx.signal(launcher, BindSignal::KEY, &signal).await?;
+                            // Signal only carriers still in `CarriersDoc.pending` (an agent archived
+                            // during `Bind` already drained `CarriersDoc.pending` and must not run).
+                            let pending: Vec<PendingCarrier> = tx
+                                .existing_doc::<CarriersDoc>(agent)
+                                .await?
+                                .map(|doc| doc.pending.clone())
+                                .unwrap_or_default();
+                            for item in pending {
+                                let _ = tx.signal(item.task, BindSignal::KEY, &signal).await?;
+                                if let Some(l) = item.launcher {
+                                    let _ = tx.signal(l, BindSignal::KEY, &signal).await?;
+                                }
                             }
                         }
                         BindDecision::Refused { reason } => {
@@ -1199,12 +1628,25 @@ pub(crate) async fn bind_agent(
                                 reason: reason.clone(),
                             };
                             rec.archived = true;
-                            let signal = BindSignal(decision.clone());
-                            tx.signal(carrier, BindSignal::KEY, &signal).await?;
-                            if let Some(launcher) = launcher {
-                                tx.signal(launcher, BindSignal::KEY, &signal).await?;
+                            clear_reply_schema(tx, root, agent).await?;
+                            let pending: Vec<PendingCarrier> = tx
+                                .existing_doc::<CarriersDoc>(agent)
+                                .await?
+                                .map(|doc| std::mem::take(&mut doc.pending))
+                                .unwrap_or_default();
+                            for item in pending {
+                                if let Some(l) = item.launcher {
+                                    let _ = tx.signal(l, BindSignal::KEY, &signal).await?;
+                                } else {
+                                    let _ = tx.signal(item.task, BindSignal::KEY, &signal).await?;
+                                }
                             }
-                            tx.abort_task(anchor_task).await?;
+                            if let Some(l) = launcher {
+                                let _ = tx.signal(l, BindSignal::KEY, &signal).await?;
+                                // Detached deferred spawn: launcher already returned the refusal,
+                                // so abort Anchor (and its initial Carrier) to avoid duplicate reports.
+                                tx.abort_task(anchor_task).await?;
+                            }
                         }
                     }
                     Ok(BindOutcome::Applied)
@@ -1398,7 +1840,9 @@ pub(crate) async fn list_all(
     Ok(out)
 }
 
-/// Archives `target` under `root`: stops its active turn, withdraws all queued items, releases name.
+/// Archives `target` under `root`: stops its active turn, withdraws all queued items, settles any
+/// pre-queue carriers (reporting to all senders since a person called `archive_agent`), and releases
+/// its active name.
 pub(crate) async fn archive_agent(
     session: &Session,
     host: &Host,
@@ -1413,16 +1857,10 @@ pub(crate) async fn archive_agent(
                     "agent {target} does not exist under root {root}"
                 )));
             }
-            quiet_run_carriers(tx, target).await?;
-            record_stop(tx, target).await?;
-            tx.abort_conversation(target, false);
-            withdraw_all_queued(tx, target, "archived").await?;
-            let reg = tx.doc(root, Registry::default).await?;
-            let rec = reg.agents.get_mut(&target).expect("checked above");
-            rec.archived = true;
-            let rec_clone = rec.clone();
-            let reg_clone = reg.clone();
-            summarize_record_tx(tx, host, &reg_clone, &rec_clone).await
+            stop_target(tx, root, target, None, true).await?;
+            let reg = tx.doc(root, Registry::default).await?.clone();
+            let rec = reg.agents[&target].clone();
+            summarize_record_tx(tx, host, &reg, &rec).await
         })
         .await
 }
@@ -1470,10 +1908,39 @@ pub(crate) async fn restore_agent(
         .await
 }
 
-async fn quiet_run_carriers(
+/// Signals `Quiet` to a submission's `Carrier` ONLY if `stopper` is `Some(from)` matching that
+/// carrier's sender (R1).
+async fn quiet_submission_carrier_for(
+    tx: &mut Tx<'_>,
+    submission_id: SubmissionId,
+    stopper: ConversationId,
+) -> Result<(), SessionError> {
+    let Some(notify) = tx.submission(submission_id).await?.and_then(|s| s.notify) else {
+        return Ok(());
+    };
+    let Some(task) = tx.task(notify.task_id).await? else {
+        return Ok(());
+    };
+    if task.kind != Carrier::KIND {
+        return Ok(());
+    }
+    if let Ok(input) = serde_json::from_value::<CarrierInput>(task.input.clone())
+        && input.from == stopper
+    {
+        let _ = tx.signal(notify.task_id, Quiet::KEY, &Quiet {}).await?;
+    }
+    Ok(())
+}
+
+/// Signals `Quiet` to active run carriers belonging to `stopper` (if any).
+async fn quiet_run_carriers_for(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
+    stopper: Option<ConversationId>,
 ) -> Result<(), SessionError> {
+    let Some(stopper) = stopper else {
+        return Ok(());
+    };
     let inputs: Vec<SubmissionId> = tx
         .existing_doc::<Live>(conversation)
         .await?
@@ -1481,26 +1948,112 @@ async fn quiet_run_carriers(
         .map(|run| run.inputs.clone())
         .unwrap_or_default();
     for input in inputs {
-        if let Some(notify) = tx.submission(input).await?.and_then(|sub| sub.notify) {
-            let _ = tx.signal(notify.task_id, Quiet::KEY, &Quiet {}).await?;
-        }
+        quiet_submission_carrier_for(tx, input, stopper).await?;
     }
     Ok(())
 }
 
+/// Withdraws every queued item in `conversation`'s `Inbox`, quieting only carriers whose sender is
+/// `stopper` (R1 + R2).
 async fn withdraw_all_queued(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
     reason: &str,
+    stopper: Option<ConversationId>,
 ) -> Result<(), SessionError> {
     let Some(inbox) = tx.existing_doc::<Inbox>(conversation).await? else {
         return Ok(());
     };
     let items: Vec<_> = std::mem::take(&mut inbox.items);
     for item in items {
+        if let Some(stopper) = stopper {
+            quiet_submission_carrier_for(tx, item.id, stopper).await?;
+        }
         tx.settle_submission(item.id, runs::unanswered(reason, None))
             .await?;
     }
+    Ok(())
+}
+
+/// Drains pre-queue carriers (`Bind`/`Setup`/`Deliver`/`Ask`) targeting `target` in the same commit
+/// as a stop or archive, signalling `StopSignal` under the R1/R2 reporting rules (R3).
+pub(crate) async fn cancel_pending_carriers(
+    tx: &mut Tx<'_>,
+    root: ConversationId,
+    target: ConversationId,
+    stopper: Option<ConversationId>,
+    reason: &str,
+    stop_count: u64,
+) -> Result<(), SessionError> {
+    clear_reply_schema(tx, root, target).await?;
+    let pending: Vec<PendingCarrier> = tx
+        .existing_doc::<CarriersDoc>(target)
+        .await?
+        .map(|doc| std::mem::take(&mut doc.pending))
+        .unwrap_or_default();
+    for item in pending {
+        if let Some(launcher) = item.launcher {
+            // Detached deferred spawn whose ToolTask is still in `AwaitBind`: wake launcher with
+            // the failure and quiet the paired Carrier so the caller does not get a duplicate report.
+            let launcher_stop = StopSignal {
+                reason: reason.to_owned(),
+                quiet: false,
+                stop_count,
+            };
+            let _ = tx.signal(launcher, StopSignal::KEY, &launcher_stop).await?;
+            let carrier_stop = StopSignal {
+                reason: reason.to_owned(),
+                quiet: true,
+                stop_count,
+            };
+            let _ = tx.signal(item.task, StopSignal::KEY, &carrier_stop).await?;
+        } else {
+            let carrier_stop = StopSignal {
+                reason: reason.to_owned(),
+                quiet: stopper == Some(item.from),
+                stop_count,
+            };
+            let _ = tx.signal(item.task, StopSignal::KEY, &carrier_stop).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Atomically stops (and optionally archives) `target`: records stop, quiets only `stopper`'s
+/// carriers, aborts the active turn, withdraws queued items, and cancels all pre-queue carriers.
+async fn stop_target(
+    tx: &mut Tx<'_>,
+    root: ConversationId,
+    target: ConversationId,
+    stopper: Option<ConversationId>,
+    archive: bool,
+) -> Result<(), SessionError> {
+    let reason = if archive { "archived" } else { "aborted" };
+    quiet_run_carriers_for(tx, target, stopper).await?;
+    let stop_count = record_stop(tx, target).await?;
+    tx.abort_conversation(target, false);
+    if archive {
+        withdraw_all_queued(tx, target, "archived", stopper).await?;
+        let reg = tx.doc(root, Registry::default).await?;
+        if let Some(rec) = reg.agents.get_mut(&target) {
+            rec.archived = true;
+        }
+    } else if let Some(inbox) = tx.existing_doc::<Inbox>(target).await? {
+        let withdrawn: Vec<_> = inbox
+            .items
+            .extract_if(.., |item| {
+                !matches!(item.ask, Ask::Hear { .. } | Ask::Agent { report: true, .. })
+            })
+            .collect();
+        for item in withdrawn {
+            if let Some(stopper) = stopper {
+                quiet_submission_carrier_for(tx, item.id, stopper).await?;
+            }
+            tx.settle_submission(item.id, runs::unanswered("aborted", None))
+                .await?;
+        }
+    }
+    cancel_pending_carriers(tx, root, target, stopper, reason, stop_count).await?;
     Ok(())
 }
 
@@ -1966,11 +2519,17 @@ pub(crate) async fn finish_await_agent(
     Ok(structured_output(value))
 }
 
-/// Resumes a `ToolTask` parked in `At::AwaitBind` once `BindSignal` arrives.
+/// Resumes a `ToolTask` parked in `At::AwaitBind` once `StopSignal` or `BindSignal` arrives.
 pub(crate) async fn finish_await_bind(
     run: &Run<ToolTask>,
     started: Value,
 ) -> Result<Result<ToolOutput, ToolError>, TaskError> {
+    if let Some(Signalled::Value(stop)) = run.signal::<StopSignal>(StopSignal::KEY).await? {
+        let AgentOutcome::Stopped { text } = stopped_outcome(&stop.reason, false) else {
+            unreachable!();
+        };
+        return Ok(Err(ToolError::Failed(text)));
+    }
     match run.signal::<BindSignal>(BindSignal::KEY).await? {
         Some(Signalled::Value(BindSignal(BindDecision::Bound { .. }))) => {
             Ok(Ok(structured_output(started)))
@@ -2195,10 +2754,11 @@ async fn handle_spawn(
             };
         }
 
-        // 5. Create initial Carrier owned by Anchor.
-        let wait_spec = waits.then_some(WaitSpec {
+        // 5. Create initial Carrier owned by Anchor and record it as pending pre-queue work.
+        let wait_spec = waits.then(|| WaitSpec {
             reply: args.schema.is_some(),
             archive: once,
+            schema: args.schema.clone(),
         });
         let carrier = tx
             .create_task::<Carrier>(
@@ -2217,13 +2777,24 @@ async fn handle_spawn(
             )
             .await?;
         let request = carrier_request_id(carrier, 1);
+        let launcher = (needs_binding && !waits).then_some(caller_task);
+        add_pending_carrier(
+            tx,
+            child,
+            PendingCarrier {
+                task: carrier,
+                from: sender,
+                launcher,
+            },
+        )
+        .await?;
 
         // 6. Register child in root's Registry atomically.
         let binding = if needs_binding {
             AgentBindingState::Pending {
                 request: request.clone(),
                 carrier,
-                launcher: (!waits).then_some(caller_task),
+                launcher,
             }
         } else {
             AgentBindingState::Bound {
@@ -2295,7 +2866,10 @@ async fn handle_spawn(
                     started,
                 },
                 until: None,
-                signals: vec![BindSignal::key(BindSignal::KEY)],
+                signals: vec![
+                    BindSignal::key(BindSignal::KEY),
+                    StopSignal::key(StopSignal::KEY),
+                ],
             });
         }
 
@@ -2603,7 +3177,9 @@ async fn handle_send(
                 let wait_spec = wait.then_some(WaitSpec {
                     reply: false,
                     archive: false,
+                    schema: None,
                 });
+                let needs_binding = matches!(record.binding, AgentBindingState::Pending { .. });
                 // Follow-up send uses an independent background Carrier owned by the sender conversation.
                 let carrier = tx
                     .create_task::<Carrier>(
@@ -2617,10 +3193,20 @@ async fn handle_send(
                             text: args.message.clone(),
                             first: false,
                             waits: wait_spec,
-                            needs_binding: false,
+                            needs_binding,
                         },
                     )
                     .await?;
+                add_pending_carrier(
+                    tx,
+                    record.id,
+                    PendingCarrier {
+                        task: carrier,
+                        from: sender,
+                        launcher: None,
+                    },
+                )
+                .await?;
                 let req_id = carrier_request_id(carrier, 1);
                 if wait {
                     let live = tx.doc(sender, Live::default).await?;
@@ -2900,32 +3486,7 @@ async fn handle_stop(
                 return Ok::<_, SessionError>(Step::Stay);
             }
         };
-        // Signal Quiet to active run carriers BEFORE aborting so the stopping caller is not
-        // echoed back (while an answer that already won the race still reports).
-        quiet_run_carriers(tx, target_id).await?;
-        record_stop(tx, target_id).await?;
-        tx.abort_conversation(target_id, false);
-        if args.archive {
-            withdraw_all_queued(tx, target_id, "archived").await?;
-            let reg = tx.doc(root, Registry::default).await?;
-            if let Some(rec) = reg.agents.get_mut(&target_id) {
-                rec.archived = true;
-            }
-        } else {
-            // Withdraw queued non-report messages on stop.
-            if let Some(inbox) = tx.existing_doc::<Inbox>(target_id).await? {
-                let withdrawn: Vec<_> = inbox
-                    .items
-                    .extract_if(.., |item| {
-                        !matches!(item.ask, Ask::Hear { .. } | Ask::Agent { report: true, .. })
-                    })
-                    .collect();
-                for item in withdrawn {
-                    tx.settle_submission(item.id, runs::unanswered("aborted", None))
-                        .await?;
-                }
-            }
-        }
+        stop_target(tx, root, target_id, Some(sender), args.archive).await?;
         let reg = tx.doc(root, Registry::default).await?.clone();
         let rec = reg.agents[&target_id].clone();
         let summary = summarize_record_tx(tx, host, &reg, &rec).await?;

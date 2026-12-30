@@ -453,11 +453,14 @@ impl Conversation {
     }
 
     async fn stop(&self, tx: &mut Tx<'_>, background: bool) -> Result<Vec<Queued>, SessionError> {
-        agents::record_stop(tx, self.id).await?;
+        let stop_count = agents::record_stop(tx, self.id).await?;
         tx.abort_conversation(self.id, background);
         let is_asked =
             |item: &Queued| !matches!(item.ask, Ask::Hear { .. } | Ask::Agent { report: true, .. });
-        self.withdraw_from(tx, "aborted", is_asked).await
+        let withdrawn = self.withdraw_from(tx, "aborted", is_asked).await?;
+        let root = agents::root_of_tx(tx, self.id).await?;
+        agents::cancel_pending_carriers(tx, root, self.id, None, "aborted", stop_count).await?;
+        Ok(withdrawn)
     }
 
     async fn withdraw_from(
