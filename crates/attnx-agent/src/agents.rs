@@ -1255,16 +1255,25 @@ fn sender_key_of(sender: ConversationId) -> String {
 
 fn format_carrier_message(input: &CarrierInput, has_agent_tool: bool) -> String {
     if input.first {
+        let has_schema = input.waits.as_ref().is_some_and(|w| w.reply);
+        let return_note = if has_schema {
+            format!(
+                "Return your final answer to {} by calling the `reply` tool with the requested JSON shape.",
+                input.from_name
+            )
+        } else {
+            format!("Your final message goes back to {}.", input.from_name)
+        };
         let intro = if has_agent_tool {
             format!(
-                "You are subagent {:?}, started by {}. Your final message goes back to {}. \
+                "You are subagent {:?}, started by {}. {return_note} \
                  You can also send updates or questions to \"parent\" with the `agent` tool.",
-                input.name, input.from_name, input.from_name
+                input.name, input.from_name
             )
         } else {
             format!(
-                "You are subagent {:?}, started by {}. Your final message goes back to {}.",
-                input.name, input.from_name, input.from_name
+                "You are subagent {:?}, started by {}. {return_note}",
+                input.name, input.from_name
             )
         };
         format!(
@@ -2073,13 +2082,8 @@ async fn stop_target(
         if let Some(rec) = reg.agents.get_mut(&target) {
             rec.archived = true;
         }
-    } else if let Some(inbox) = tx.existing_doc::<Inbox>(target).await? {
-        let withdrawn: Vec<_> = inbox
-            .items
-            .extract_if(.., |item| {
-                !matches!(item.ask, Ask::Hear { .. } | Ask::Agent { report: true, .. })
-            })
-            .collect();
+    } else {
+        let withdrawn = runs::extract_non_notices(tx, target).await?;
         for item in withdrawn {
             if let Some(stopper) = stopper {
                 quiet_submission_carrier_for(tx, item.id, stopper).await?;

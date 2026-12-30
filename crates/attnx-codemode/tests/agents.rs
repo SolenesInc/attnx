@@ -3489,4 +3489,186 @@ fn r6_new_agent_intro_and_sender_labels_on_carrier_messages() {
         !leaf_first.contains("\"parent\""),
         "Leaf without `agent` tool must not be told it can send to \"parent\": {leaf_first}"
     );
+
+    // 4. R8: Spawned child WITH a reply `schema` is told to return its answer via the `reply` tool,
+    // not "Your final message goes back...".
+    let schema = json!({
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"]
+    });
+    lab.provider.add(
+        "main",
+        [
+            Turn::call(
+                "sTyped",
+                "agent",
+                json!({"name": "Typed", "task": "[actor:Typed] check", "wait": true, "schema": schema}),
+            ),
+            Turn::say("Typed done."),
+        ],
+    );
+    lab.provider
+        .add("Typed", [Turn::call("r1", "reply", json!({"ok": true}))]);
+    lab.say("run r8");
+    let typed = id_of(
+        lab.agents(false)
+            .iter()
+            .find(|a| a.name == "Typed")
+            .unwrap(),
+    );
+    let typed_first = lab
+        .history(typed)
+        .into_iter()
+        .find(|l| l.starts_with("user "))
+        .expect("Typed should have first user message");
+    assert!(
+        typed_first.contains("reply") && !typed_first.contains("Your final message goes back"),
+        "schema-constrained child intro must point to `reply` instead of final message: {typed_first}"
+    );
+}
+
+#[test]
+fn r7_one_way_messages_survive_failed_and_person_stopped_turns() {
+    // Case A: Child sends a one-way message to "main" while main's turn is sleeping on a model
+    // retry (so the message sits in main's Inbox when main's turn FAILS with a lasting error).
+    // Main's next model request must contain the child's one-way message exactly once.
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "s1",
+                    "agent",
+                    json!({"name": "Helper", "task": "[actor:Helper] wait then ask main"}),
+                ),
+                Turn::say("Spawned Helper."),
+                // Main's second turn hits a transient failure (sleeps 2000ms), then fails lasting.
+                Turn::default().and_fail(CallError::passing("busy")),
+                Turn::default().and_fail(CallError::lasting("main boom")),
+            ],
+        ),
+        (
+            "Helper",
+            vec![
+                call("hHold", "helper-hold"),
+                Turn::call(
+                    "askMain",
+                    "agent",
+                    json!({"action": "send", "to": "main", "message": "question during failed turn"}),
+                ),
+                Turn::say("Helper finished."),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["agent".into(), "codemode".into()]));
+    lab.say("boot helper");
+    let helper = id_of(&lab.agents(false)[0]);
+    let helper_hold = lab.asking(helper);
+
+    // Start main's turn -> hits transient failure and sleeps 2000ms in retry.
+    lab.say("start failing main turn");
+
+    // While main is sleeping in retry (active run, no `go_on` steer placement), allow Helper so
+    // Helper queues one-way "question during failed turn" into main's Inbox!
+    lab.allow(helper, helper_hold);
+
+    // Advance clock 2000ms -> main retries and FAILS with lasting "main boom" while the one-way
+    // message is still queued in main's Inbox!
+    lab.machine.pass(2000);
+
+    // Send a new user message to main and inspect what main's next model request sees.
+    lab.provider
+        .add("main", [Turn::say("Main saw helper question.")]);
+    lab.say("next turn after failure");
+
+    let last_main_req = lab
+        .provider
+        .requests
+        .borrow()
+        .iter()
+        .rev()
+        .find(|r| RoutedProvider::route(r) == "main")
+        .cloned()
+        .expect("expected next main request");
+    let seen_count = last_main_req
+        .messages
+        .iter()
+        .filter(|m| format!("{m:?}").contains("question during failed turn"))
+        .count();
+    assert_eq!(
+        seen_count, 1,
+        "main's next model request after a failed turn must contain the child's one-way message exactly once: {:?}",
+        last_main_req.messages
+    );
+
+    // Case B: Child sends a one-way message to "main" while main's turn is running; a person
+    // STOPS main (`abort()`). Main's next model request must contain the child's one-way message
+    // exactly once.
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "s2",
+                    "agent",
+                    json!({"name": "Helper2", "task": "[actor:Helper2] wait then ask main"}),
+                ),
+                Turn::say("Spawned Helper2."),
+                call("mHold2", "main-hold-2"),
+            ],
+        ),
+        (
+            "Helper2",
+            vec![
+                call("hHold2", "helper-hold-2"),
+                Turn::call(
+                    "askMain2",
+                    "agent",
+                    json!({"action": "send", "to": "main", "message": "question during stopped turn"}),
+                ),
+                Turn::say("Helper2 finished."),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["agent".into(), "codemode".into()]));
+    lab.say("boot helper2");
+    let helper2 = id_of(&lab.agents(false)[0]);
+    let helper2_hold = lab.asking(helper2);
+
+    // Start main's turn so main pauses on `mHold2`.
+    lab.say("start stopped main turn");
+    let _main_hold2 = lab.asking(lab.agent.root().id());
+
+    // While main is paused, allow Helper2 so it sends one-way "question during stopped turn" to "main".
+    lab.allow(helper2, helper2_hold);
+
+    // Person stops main's turn via `Conversation::abort()`.
+    lab.machine.run(lab.agent.root().abort()).unwrap();
+    lab.machine.work();
+
+    // Send a new user message to main and inspect main's next model request.
+    lab.provider
+        .add("main", [Turn::say("Main saw helper2 question.")]);
+    lab.say("next turn after stop");
+
+    let last_main_req = lab
+        .provider
+        .requests
+        .borrow()
+        .iter()
+        .rev()
+        .find(|r| RoutedProvider::route(r) == "main")
+        .cloned()
+        .expect("expected next main request after stop");
+    let seen_count = last_main_req
+        .messages
+        .iter()
+        .filter(|m| format!("{m:?}").contains("question during stopped turn"))
+        .count();
+    assert_eq!(
+        seen_count, 1,
+        "main's next model request after a person stop must contain the child's one-way message exactly once: {:?}",
+        last_main_req.messages
+    );
 }

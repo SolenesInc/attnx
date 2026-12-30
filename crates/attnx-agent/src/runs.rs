@@ -67,6 +67,47 @@ pub(crate) async fn settings_for_turn(
     Ok(settings)
 }
 
+/// Whether a queued inbox item is a passive notice (background completion, agent report, or
+/// one-way steering message with no waiting `Carrier`) rather than a request that a person or
+/// `Carrier` waits on.
+pub(crate) async fn is_notice(tx: &Tx<'_>, item: &Queued) -> Result<bool, SessionError> {
+    match &item.ask {
+        Ask::Hear { .. } => Ok(true),
+        Ask::Agent { report: true, .. } => Ok(true),
+        Ask::Agent { report: false, .. } => Ok(tx
+            .submission(item.id)
+            .await?
+            .is_none_or(|sub| sub.notify.is_none())),
+        Ask::Answer { .. } | Ask::Compact { .. } => Ok(false),
+    }
+}
+
+/// Removes and returns all non-notice items from `conversation`'s `Inbox`, keeping notices
+/// (background completions, agent reports, and one-way steering messages) queued so `runs::end`
+/// can place them into the log without starting a run.
+pub(crate) async fn extract_non_notices(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+) -> Result<Vec<Queued>, SessionError> {
+    let items = match tx.existing_doc::<Inbox>(conversation).await? {
+        Some(inbox) => std::mem::take(&mut inbox.items),
+        None => return Ok(Vec::new()),
+    };
+    let mut kept = Vec::new();
+    let mut extracted = Vec::new();
+    for item in items {
+        if is_notice(tx, &item).await? {
+            kept.push(item);
+        } else {
+            extracted.push(item);
+        }
+    }
+    if !kept.is_empty() {
+        tx.doc(conversation, Inbox::default).await?.items = kept;
+    }
+    Ok(extracted)
+}
+
 pub(crate) async fn is_busy(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
@@ -397,29 +438,38 @@ pub(crate) async fn end(
         RunEnd::Answered | RunEnd::Compacted | RunEnd::NothingToCompact
     );
     if !can_go_on {
-        // Someone wants quiet, or the model does not answer. Background/report notices join the
-        // log without starting a run so the model hears of them with the next message.
-        for (input, _) in place_all(tx, conversation, |ask| {
-            matches!(ask, Ask::Hear { .. } | Ask::Agent { report: true, .. })
-        })
-        .await?
-        {
+        // Someone wants quiet, or the model does not answer. Notices (background completions,
+        // agent reports, and one-way steering messages with no waiting Carrier) join the log
+        // without starting a run so the model hears of them on its next turn. Queued Carrier
+        // requests (`Ask::Agent` with a waiting `notify`) settle unanswered so their Carriers
+        // and callers do not hang indefinitely. User messages and manual compactions stay queued.
+        let items = match tx.existing_doc::<Inbox>(conversation).await? {
+            Some(inbox) => std::mem::take(&mut inbox.items),
+            None => Vec::new(),
+        };
+        let mut kept = Vec::new();
+        let mut notices = Vec::new();
+        let mut carrier_requests = Vec::new();
+        for item in items {
+            if is_notice(tx, &item).await? {
+                notices.push(item);
+            } else if matches!(item.ask, Ask::Agent { .. }) {
+                carrier_requests.push(item);
+            } else {
+                kept.push(item);
+            }
+        }
+        if !kept.is_empty() {
+            tx.doc(conversation, Inbox::default).await?.items = kept;
+        }
+        for item in notices {
+            let (input, _) = place(tx, conversation, item).await?;
             tx.settle_submission(input, unanswered(&name(end), None))
                 .await?;
         }
-        // Any queued subagent requests (`Ask::Agent { report: false }`) must also settle so their
-        // `Carrier` tasks and waiting callers do not hang indefinitely when this run fails.
-        if let Some(inbox) = tx.existing_doc::<Inbox>(conversation).await? {
-            let stranded: Vec<_> = inbox
-                .items
-                .extract_if(.., |item| {
-                    matches!(item.ask, Ask::Agent { report: false, .. })
-                })
-                .collect();
-            for item in stranded {
-                tx.settle_submission(item.id, unanswered(&name(end), report.detail.as_deref()))
-                    .await?;
-            }
+        for item in carrier_requests {
+            tx.settle_submission(item.id, unanswered(&name(end), report.detail.as_deref()))
+                .await?;
         }
     }
     Ok(Some(report))
