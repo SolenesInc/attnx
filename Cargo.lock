@@ -235,6 +235,7 @@ name = "attnx-protocol"
 version = "0.1.13"
 dependencies = [
  "attnx-agent",
+ "attnx-codemode",
  "attnx-kernel",
  "attnx-models",
  "attnx-sqlite",

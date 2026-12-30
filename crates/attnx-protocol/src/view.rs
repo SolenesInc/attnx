@@ -11,13 +11,13 @@ use attnx_models::{AssistantMessage, Block, Message as Said, Part, StopReason, T
 use futures::future::{Either, select};
 use indexmap::IndexMap;
 
-use crate::wire::{Item, Message, Retry};
+use crate::wire::{Frame, Item, Retry};
 
 /// How much of a running tool's output a client sees. It gets the whole result at the end.
-const LIVE_OUTPUT: usize = 4096;
+pub(crate) const LIVE_OUTPUT: usize = 4096;
 /// How often a client hears of more output. Its end is sent whole each time, and a client can keep
 /// what it gets: a program that never stops talking then costs it 4 KB a second and not 40.
-const OUTPUT_EVERY: u64 = 1000;
+pub(crate) const OUTPUT_EVERY: u64 = 1000;
 
 /// A conversation as a client sees it: what is new since the last look.
 pub(crate) struct View {
@@ -38,8 +38,9 @@ pub(crate) struct View {
     calls: HashMap<String, ToolCall>,
     /// When the client got the output of a running tool.
     output_at: HashMap<String, u64>,
-    status: Option<Message>,
-    background: Option<Message>,
+    status: Option<Frame>,
+    background: Option<Frame>,
+    caught_up_idle: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -48,7 +49,7 @@ struct Attempt {
     began_at: u64,
 }
 
-type Lines = Vec<Message>;
+pub(crate) type Frames = Vec<Frame>;
 
 impl View {
     /// Shows what came after `after`, and then what happens.
@@ -65,11 +66,12 @@ impl View {
             output_at: HashMap::new(),
             status: None,
             background: None,
+            caught_up_idle: false,
         };
         if let Some(after) = after {
             let entries = view.chat.entries(None).await?.into_iter();
             for entry in entries.take_while(|entry| entry.id <= after) {
-                view.entry(entry, None, &mut Lines::new())?;
+                view.entry(entry, None, &mut Frames::new())?;
             }
         }
         Ok(view)
@@ -80,8 +82,19 @@ impl View {
         self.after == Some(entry)
     }
 
+    /// Latest committed entry ID emitted by this view.
+    pub fn cursor(&self) -> Option<EntryId> {
+        self.after
+    }
+
+    /// True once this view has emitted every committed entry up to now and observed idle live state
+    /// (no active run, no background calls, no active programs).
+    pub fn is_caught_up_idle(&self) -> bool {
+        self.caught_up_idle
+    }
+
     /// Waits until there is something new. Dropping a call before it answers loses nothing.
-    pub async fn next(&mut self) -> Result<Lines, SessionError> {
+    pub async fn next(&mut self) -> Result<Frames, SessionError> {
         loop {
             let (session, look_at) = (self.chat.session().clone(), self.look_at);
             let due = async {
@@ -103,28 +116,41 @@ impl View {
             };
             let live = live.unwrap_or_default();
             let entries = self.chat.entries(self.after).await?;
-            let mut lines = Lines::new();
+            let mut lines = Frames::new();
             if entries.is_empty() {
                 self.learn_nested(&live).await?;
                 self.look(&live, &mut lines);
+                self.caught_up_idle = live.run.is_none()
+                    && live.background.is_empty()
+                    && live.programs.is_empty()
+                    && self.look_at.is_none();
             } else {
+                self.caught_up_idle = false;
                 let mut nested = HashMap::new();
                 for entry in &entries {
-                    if let Some(Note::Nested { task, .. }) = Note::of(entry) {
+                    if let Some(Note::Nested {
+                        task,
+                        program: None,
+                        ..
+                    }) = Note::of(entry)
+                    {
                         nested.insert(entry.id, self.chat.nested(task).await?);
                     }
                 }
+                let before_after = self.after;
                 // They can be newer than the live state, which waits for the next look.
                 for entry in entries {
                     let is_message = matches!(Note::of(&entry), Some(Note::Input { .. }));
                     if let (true, Some(after)) = (is_message && !lines.is_empty(), self.after) {
-                        lines.push(Message::Position { after });
+                        lines.push(Frame::Position { after });
                     }
                     let nested = nested.remove(&entry.id);
                     self.entry(entry, nested, &mut lines)?;
                 }
-                let position = self.after.map(|after| Message::Position { after });
-                lines.extend(position);
+                if !lines.is_empty() || self.after != before_after {
+                    let position = self.after.map(|after| Frame::Position { after });
+                    lines.extend(position);
+                }
             }
             if !lines.is_empty() {
                 return Ok(lines);
@@ -132,7 +158,7 @@ impl View {
         }
     }
 
-    /// Finds out what the calls are that others made.
+    /// Finds out what the calls are that others made (legacy non-program nested slots only).
     async fn learn_nested(&mut self, live: &Live) -> Result<(), SessionError> {
         let Some(run) = &live.run else {
             return Ok(());
@@ -148,7 +174,7 @@ impl View {
     }
 
     /// Shows the live state, when the client has every entry that came before it.
-    fn look(&mut self, live: &Live, lines: &mut Lines) {
+    fn look(&mut self, live: &Live, lines: &mut Frames) {
         self.look_at = None;
         if let Some(run) = &live.run {
             if self.is_first_look {
@@ -167,14 +193,14 @@ impl View {
         let retry = live.attempt.as_ref().and_then(|now| now.retry.clone());
         let retry = retry.map(|Retrying { at, error, .. }| Retry { at, error });
         let working = live.run.is_some();
-        let status = Message::Status { working, retry };
+        let status = Frame::Status { working, retry };
         if self.status.as_ref() != Some(&status) {
             self.status = Some(status.clone());
             lines.push(status);
         }
         let background = live.background.iter();
         let calls = background.map(|call| call_id(call.generation, &call.call));
-        let background = Message::Background {
+        let background = Frame::Background {
             calls: calls.collect(),
         };
         if self.background.as_ref() != Some(&background) {
@@ -184,28 +210,56 @@ impl View {
     }
 
     /// Takes a client back to the last attempt that is shown of the answer, or to none.
-    fn go_back(&self, generation: TaskId, lines: &mut Lines) {
+    fn go_back(&self, generation: TaskId, lines: &mut Frames) {
         let mut texts = 0;
         for (id, item) in &self.shown {
             if is_text_of(generation, id) {
                 texts += 1;
                 let (id, item) = (id.clone(), item.clone());
-                lines.push(Message::Item { id, item });
+                lines.push(Frame::Item { id, item });
             }
         }
         let answer = generation;
-        lines.push(Message::Answer { answer, texts });
+        lines.push(Frame::Answer { answer, texts });
     }
 
     fn entry(
         &mut self,
         entry: EntryRecord,
         nested: Option<NestedCall>,
-        lines: &mut Lines,
+        lines: &mut Frames,
     ) -> Result<(), SessionError> {
         self.after = Some(entry.id);
         let note = Note::of(&entry);
-        if let (Some(Note::Nested { generation, .. }), Some(nested)) = (&note, nested) {
+        match &note {
+            // Program-owned entries live on each program's independent ProgramView stream,
+            // never on the outer conversation stream (F6 / views.txt).
+            Some(
+                Note::ProgramStart { .. }
+                | Note::ProgramMoved { .. }
+                | Note::ProgramEnd { .. }
+                | Note::Nested {
+                    program: Some(_), ..
+                },
+            ) => return Ok(()),
+            Some(Note::Usage(usage)) => {
+                lines.push(Frame::UsageRecord {
+                    id: entry.id,
+                    usage: usage.clone(),
+                });
+                return Ok(());
+            }
+            _ => {}
+        }
+        if let (
+            Some(Note::Nested {
+                generation,
+                program: None,
+                ..
+            }),
+            Some(nested),
+        ) = (&note, nested)
+        {
             self.nested(*generation, nested, lines);
         }
         if let Some(Note::Compaction { task, report }) = note {
@@ -246,7 +300,7 @@ impl View {
                         },
                     };
                     let id = entry.id.to_string();
-                    lines.push(Message::Item { id, item });
+                    lines.push(Frame::Item { id, item });
                 }
                 (Said::Assistant(answer), Some(Note::Answer { generation })) => {
                     self.blocks(*generation, &answer, lines);
@@ -278,7 +332,7 @@ impl View {
     }
 
     /// Shows how a call ended that another call made. The item does not change any more.
-    fn nested(&mut self, generation: TaskId, nested: NestedCall, lines: &mut Lines) {
+    fn nested(&mut self, generation: TaskId, nested: NestedCall, lines: &mut Frames) {
         let NestedCall { by, call, found } = nested;
         let id = call_id(generation, &call.id);
         self.shown.shift_remove(&id);
@@ -299,19 +353,19 @@ impl View {
             images,
             details,
         };
-        lines.push(Message::Item { id, item });
+        lines.push(Frame::Item { id, item });
     }
 
-    fn end(&mut self, id: EntryId, report: RunReport, lines: &mut Lines) {
+    fn end(&mut self, id: EntryId, report: RunReport, lines: &mut Frames) {
         let item = Item::End(report);
         let id = id.to_string();
-        lines.push(Message::Item { id, item });
+        lines.push(Frame::Item { id, item });
         self.shown.clear();
         self.calls.clear();
         self.output_at.clear();
     }
 
-    fn calls(&mut self, generation: TaskId, answer: &AssistantMessage, lines: &mut Lines) {
+    fn calls(&mut self, generation: TaskId, answer: &AssistantMessage, lines: &mut Frames) {
         self.calls.clear();
         for call in answer.tool_calls() {
             let id = call_id(generation, &call.id);
@@ -321,7 +375,7 @@ impl View {
     }
 
     /// The answer that streams in.
-    fn attempt(&mut self, generation: TaskId, live: &Live, lines: &mut Lines) {
+    fn attempt(&mut self, generation: TaskId, live: &Live, lines: &mut Frames) {
         let message = live.attempt.as_ref().and_then(|now| now.message.as_ref());
         if let Some(message) = message {
             self.blocks(generation, message, lines);
@@ -329,7 +383,7 @@ impl View {
     }
 
     /// Shows what the model says and thinks.
-    fn blocks(&mut self, generation: TaskId, answer: &AssistantMessage, lines: &mut Lines) {
+    fn blocks(&mut self, generation: TaskId, answer: &AssistantMessage, lines: &mut Frames) {
         let attempt = Some(Attempt {
             generation,
             began_at: answer.timestamp,
@@ -353,11 +407,11 @@ impl View {
         }
         if is_new {
             let answer = generation;
-            lines.push(Message::Answer { answer, texts });
+            lines.push(Frame::Answer { answer, texts });
         }
     }
 
-    fn slot(&mut self, generation: TaskId, slot: &Slot, lines: &mut Lines) {
+    fn slot(&mut self, generation: TaskId, slot: &Slot, lines: &mut Frames) {
         let id = call_id(generation, &slot.call);
         let Some(call) = self.calls.get(&id) else {
             return;
@@ -390,33 +444,25 @@ impl View {
         self.show(id, item, lines);
     }
 
-    fn show(&mut self, id: String, item: Item, lines: &mut Lines) {
+    fn show(&mut self, id: String, item: Item, lines: &mut Frames) {
         let shown = self.shown.insert(id.clone(), item.clone());
         if shown.as_ref() == Some(&item) {
             return;
         }
         lines.push(match shown.and_then(|shown| change(shown, item.clone())) {
-            Some((at, text)) => Message::Text { id, at, text },
-            None => Message::Item { id, item },
+            Some((at, text)) => Frame::Text { id, at, text },
+            None => Frame::Item { id, item },
         });
     }
 }
 
 /// Where the text differs from the one before, and how it goes on there. None when anything else has
 /// changed.
-fn change(mut before: Item, mut now: Item) -> Option<(usize, String)> {
+pub(crate) fn change(mut before: Item, mut now: Item) -> Option<(usize, String)> {
     let old = std::mem::take(before.text()?);
     let new = std::mem::take(now.text()?);
     let at = if new.starts_with(&old) { old.len() } else { 0 };
     (before == now).then(|| (at, new[at..].into()))
-}
-
-/// The task of a call that waits for a decision, by the ID of its item.
-pub(crate) fn asking(live: &Live, id: &str) -> Option<TaskId> {
-    let generation = live.run.as_ref()?.task;
-    let mut slots = live.tools.iter();
-    let slot = slots.find(|slot| call_id(generation, &slot.call) == id)?;
-    (slot.status == SlotStatus::Asking).then_some(slot.task)
 }
 
 fn is_text_of(generation: TaskId, id: &str) -> bool {
@@ -424,11 +470,11 @@ fn is_text_of(generation: TaskId, id: &str) -> bool {
         .is_some_and(|(answer, _)| answer == generation.to_string())
 }
 
-fn call_id(generation: TaskId, call: &str) -> String {
+pub(crate) fn call_id(generation: TaskId, call: &str) -> String {
     format!("{generation}/{call}")
 }
 
-fn item_of(call: &ToolCall, by: Option<String>, status: SlotStatus) -> Item {
+pub(crate) fn item_of(call: &ToolCall, by: Option<String>, status: SlotStatus) -> Item {
     Item::Call {
         by,
         tool: call.name.clone(),
@@ -442,7 +488,7 @@ fn item_of(call: &ToolCall, by: Option<String>, status: SlotStatus) -> Item {
 }
 
 /// The texts, and how many images there are.
-fn parts(parts: &[Part]) -> (String, usize) {
+pub(crate) fn parts(parts: &[Part]) -> (String, usize) {
     let texts = parts.iter().filter_map(|part| match part {
         Part::Text { text } => Some(text.as_str()),
         Part::Image { .. } => None,
@@ -451,7 +497,7 @@ fn parts(parts: &[Part]) -> (String, usize) {
     (texts.join("\n"), parts.len() - texts.len())
 }
 
-fn end_of(text: &str) -> &str {
+pub(crate) fn end_of(text: &str) -> &str {
     let mut start = text.len().saturating_sub(LIVE_OUTPUT);
     while !text.is_char_boundary(start) {
         start += 1;

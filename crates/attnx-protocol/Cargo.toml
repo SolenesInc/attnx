@@ -18,6 +18,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+attnx-codemode.workspace = true
 attnx-sqlite.workspace = true
 futures = { workspace = true, features = ["executor"] }
 tempfile.workspace = true

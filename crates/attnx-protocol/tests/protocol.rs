@@ -5,13 +5,13 @@
 mod machine;
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use attnx_agent::*;
-use attnx_kernel::{Clock, EntryId};
+use attnx_kernel::{Clock, EntryId, TaskId};
 use attnx_models::*;
-use attnx_protocol::{Item, Message, VERSION, serve};
+use attnx_protocol::{Frame, Item, Message, Subject, VERSION, serve};
 use attnx_telemetry::Telemetry;
 use futures::FutureExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -32,6 +32,8 @@ type SkillFinder = Box<dyn Fn(&Settings) -> SkillList>;
 /// What a client keeps.
 #[derive(Default)]
 struct Client {
+    root: u64,
+    next_req: u64,
     items: Vec<(String, Item)>,
     after: Option<EntryId>,
     positions: Vec<EntryId>,
@@ -41,9 +43,11 @@ struct Client {
     ended: HashSet<String>,
     /// The calls that go on in the background.
     background: Vec<String>,
-    /// All else that is no item.
+    /// Current approval holds on main, keyed by item call ID -> task ID.
+    holds: HashMap<String, TaskId>,
+    /// All else that is no item (stream frames unwrapped for main, plus non-stream messages).
     heard: Vec<Value>,
-    /// The type of each message that is no event.
+    /// The type of each message/frame that is no event.
     types: Vec<String>,
     /// After so many messages the client gets no more, until it opens the conversation again.
     cut_off_after: Option<usize>,
@@ -51,59 +55,122 @@ struct Client {
 
 impl Client {
     fn take(&mut self, message: Message) {
-        let kind = json!(message)["type"].as_str().unwrap().to_owned();
-        self.types.extend((kind != "event").then_some(kind));
         match message {
-            Message::Item { id, item } => match self.place(&id) {
-                Some(at) => {
-                    let before = std::mem::replace(&mut self.items[at].1, item);
-                    if self.ended.contains(&id) {
-                        assert_eq!(self.items[at].1, before, "{id} had ended");
-                    }
-                    if let Item::Call { end: Some(_), .. } | Item::Compaction { end: Some(_), .. } =
-                        self.items[at].1
-                    {
-                        self.ended.insert(id);
-                    }
-                }
-                None => {
-                    let end = |(id, item): &(String, Item)| {
-                        matches!(item, Item::End(_)).then(|| number(id))
-                    };
-                    let last_end = self.items.iter().filter_map(end).max();
-                    // A client that did not get the position after an item gets the item again.
-                    let is_new = self.known.insert(id.clone());
-                    assert!(
-                        !is_new || Some(number(&id)) > last_end,
-                        "{id} is new after {last_end:?}"
-                    );
-                    self.items.push((id, item));
-                }
-            },
-            Message::Text { id, at, text } => {
-                let place = self.place(&id).expect("the client knows the item");
-                let old = text_of(&mut self.items[place].1);
-                assert!(
-                    at <= old.len(),
-                    "{id} has {old:?}, and gets {text:?} at {at}"
-                );
-                old.truncate(at);
-                old.push_str(&text);
-            }
-            Message::Answer { answer, texts } => {
-                let is_gone = |id: &str| {
-                    let (of, number) = id.split_once('.')?;
-                    Some(of == answer.to_string() && number.parse::<usize>().unwrap() >= texts)
-                };
-                self.items.retain(|(id, _)| is_gone(id) != Some(true));
-            }
-            Message::Position { after } => {
-                self.after = Some(after);
-                self.positions.push(after);
-            }
             Message::Event { .. } => {}
-            Message::Background { calls } => self.background = calls,
+            Message::Opened { conversation, .. } => {
+                self.root = conversation.0;
+                self.types.push("opened".into());
+                let v = json!(message);
+                if self.heard.last() != Some(&v) {
+                    self.heard.push(v);
+                }
+            }
+            Message::Family {
+                full,
+                changed,
+                removed,
+                ..
+            } => {
+                if full {
+                    self.holds.clear();
+                }
+                for work in changed {
+                    if work.subject == Subject::Main {
+                        self.holds.clear();
+                        for hold in work.holds {
+                            self.holds.insert(hold.call, hold.task);
+                        }
+                    }
+                }
+                for sub in removed {
+                    if sub == Subject::Main {
+                        self.holds.clear();
+                    }
+                }
+            }
+            Message::Receipt { accepted, .. } => {
+                if !accepted {
+                    self.types.push("receipt_rejected".into());
+                    let v = json!(message);
+                    if self.heard.last() != Some(&v) {
+                        self.heard.push(v);
+                    }
+                }
+            }
+            Message::Stream {
+                subject: Subject::Main,
+                frame,
+                ..
+            } => {
+                let kind = json!(&frame)["type"].as_str().unwrap().to_owned();
+                if kind != "usageRecord" {
+                    self.types.push(kind);
+                }
+                match frame {
+                    Frame::Item { id, item } => match self.place(&id) {
+                        Some(at) => {
+                            let before = std::mem::replace(&mut self.items[at].1, item);
+                            if self.ended.contains(&id) {
+                                assert_eq!(self.items[at].1, before, "{id} had ended");
+                            }
+                            if let Item::Call { end: Some(_), .. }
+                            | Item::Compaction { end: Some(_), .. } = self.items[at].1
+                            {
+                                self.ended.insert(id);
+                            }
+                        }
+                        None => {
+                            let end = |(id, item): &(String, Item)| {
+                                matches!(item, Item::End(_)).then(|| number(id))
+                            };
+                            let last_end = self.items.iter().filter_map(end).max();
+                            // A client that did not get the position after an item gets the item again.
+                            let is_new = self.known.insert(id.clone());
+                            assert!(
+                                !is_new || Some(number(&id)) > last_end,
+                                "{id} is new after {last_end:?}"
+                            );
+                            self.items.push((id, item));
+                        }
+                    },
+                    Frame::Text { id, at, text } => {
+                        let place = self.place(&id).expect("the client knows the item");
+                        let old = text_of(&mut self.items[place].1);
+                        assert!(
+                            at <= old.len(),
+                            "{id} has {old:?}, and gets {text:?} at {at}"
+                        );
+                        old.truncate(at);
+                        old.push_str(&text);
+                    }
+                    Frame::Answer { answer, texts } => {
+                        let is_gone = |id: &str| {
+                            let (of, number) = id.split_once('.')?;
+                            Some(
+                                of == answer.to_string()
+                                    && number.parse::<usize>().unwrap() >= texts,
+                            )
+                        };
+                        self.items.retain(|(id, _)| is_gone(id) != Some(true));
+                    }
+                    Frame::Position { after } => {
+                        self.after = Some(after);
+                        self.positions.push(after);
+                    }
+                    Frame::Background { calls } => self.background = calls,
+                    Frame::UsageRecord { .. } => {}
+                    other => {
+                        let other = json!(other);
+                        if self.heard.last() != Some(&other) {
+                            self.heard.push(other);
+                        }
+                    }
+                }
+            }
+            Message::Stream { .. } => {}
             other => {
+                let kind = json!(&other)["type"].as_str().unwrap().to_owned();
+                self.types.push(kind);
                 let other = json!(other);
                 if self.heard.last() != Some(&other) {
                     self.heard.push(other);
@@ -279,6 +346,38 @@ impl Lab {
         }
     }
 
+    fn root(&self) -> u64 {
+        let r = self.client.borrow().root;
+        if r == 0 { 1 } else { r }
+    }
+
+    fn req(&self) -> String {
+        let mut client = self.client.borrow_mut();
+        client.next_req += 1;
+        format!("auto-{}", client.next_req)
+    }
+
+    fn work(&self, request: impl Into<String>, op: Value) {
+        let mut cmd = json!({
+            "type": "work",
+            "root": self.root(),
+            "subject": {"main": true},
+            "request": request.into(),
+        });
+        cmd.as_object_mut()
+            .unwrap()
+            .extend(op.as_object().unwrap().clone());
+        self.send(cmd);
+    }
+
+    fn stop(&self) {
+        self.work(self.req(), json!({"op": "stop"}));
+    }
+
+    fn configure(&self, setup: Value) {
+        self.work(self.req(), json!({"op": "configure", "setup": setup}));
+    }
+
     /// The process is killed, and a new client opens `conversation` as `more` says.
     fn open_other(
         self,
@@ -328,29 +427,33 @@ impl Lab {
 
     fn ask(&self, request: &str, text: &str) {
         let content = json!([{"type": "text", "text": text}]);
-        self.send(json!({"type": "submit", "request": request, "content": content}));
+        self.work(request, json!({"op": "submit", "content": content}));
     }
 
     /// Decides on every call that waits for it.
     fn decide(&self, is_allowed: bool) {
         let asking =
             |(id, item): &(String, Item)| line(item).contains(" asking ").then(|| id.clone());
-        let calls: Vec<String> = {
+        let calls: Vec<(String, TaskId)> = {
             let client = self.client.borrow();
-            client.items.iter().filter_map(asking).collect()
+            client
+                .items
+                .iter()
+                .filter_map(asking)
+                .filter_map(|id| client.holds.get(&id).copied().map(|task| (id, task)))
+                .collect()
         };
         let decision = if is_allowed {
             json!({"decision": "allow"})
         } else {
             json!({"decision": "refuse", "words": "No."})
         };
-        for call in calls {
-            let mut command = json!({"type": "decide", "call": call});
-            command
-                .as_object_mut()
+        for (call, task) in calls {
+            let mut op = json!({"op": "decide", "call": call, "task": task});
+            op.as_object_mut()
                 .unwrap()
                 .extend(decision.as_object().unwrap().clone());
-            self.send(command);
+            self.work(self.req(), op);
         }
     }
 
@@ -612,7 +715,7 @@ fn a_client_goes_back_to_what_is_stored_of_an_answer() {
     let lab = Lab::new([Turn::say("One").and_hang()]);
     lab.ask("r1", "hi");
     let lab = lab.go_on_alone([]);
-    lab.send(json!({"type": "stop"}));
+    lab.stop();
     let lab = lab.crash([]);
     assert_eq!(lab.shown(), ["r1 asks hi", "aborted after 0"]);
 }
@@ -671,8 +774,8 @@ fn a_stop_ends_the_run_and_gives_back_what_waits() {
     lab.ask("r2", "and then?");
     lab.ask("r3", "and then?");
     lab.heard();
-    lab.send(json!({"type": "withdraw", "request": "r3"}));
-    lab.send(json!({"type": "stop"}));
+    lab.work("w1", json!({"op": "withdraw", "originalRequest": "r3"}));
+    lab.stop();
     let gone = |request: &str, reason: &str| {
         json!({
             "type": "submission", "request": request, "status": "unanswered", "reason": reason,
@@ -695,18 +798,24 @@ fn a_stop_ends_the_run_and_gives_back_what_waits() {
 fn a_client_decides_whether_a_call_runs() {
     let turn = nap("a", &[]).and_call("b", "nap", json!({"steps": []}));
     let lab = Lab::new([turn]);
-    lab.send(json!({"type": "configure", "setup": setup(&[])}));
+    lab.configure(setup(&[]));
     lab.ask("r1", "go");
     assert_eq!(lab.shown()[1..], ["nap asking ", "nap asking "]);
     let lab = lab.crash([Turn::say("I see.")]);
-    let calls: Vec<String> = {
+    let calls: Vec<(String, TaskId)> = {
         let client = lab.client.borrow();
-        client.items[1..].iter().map(|(id, _)| id.clone()).collect()
+        client.items[1..]
+            .iter()
+            .map(|(id, _)| (id.clone(), client.holds[id]))
+            .collect()
     };
-    lab.send(json!({"type": "decide", "call": calls[0], "decision": "allow"}));
+    lab.work(
+        "d1",
+        json!({"op": "decide", "call": calls[0].0, "task": calls[0].1, "decision": "allow"}),
+    );
     let words = "Not on a Friday.";
-    let refuse = json!({"type": "decide", "call": calls[1], "decision": "refuse", "words": words});
-    lab.send(refuse.clone());
+    let refuse = json!({"op": "decide", "call": calls[1].0, "task": calls[1].1, "decision": "refuse", "words": words});
+    lab.work("d2", refuse.clone());
     let end = [
         "nap done slept",
         "nap refused Not on a Friday.",
@@ -715,9 +824,19 @@ fn a_client_decides_whether_a_call_runs() {
     ];
     assert_eq!(lab.shown()[1..], end);
     lab.heard();
-    lab.send(refuse);
-    let why = format!("the call {} does not wait for a decision", calls[1]);
-    assert_eq!(lab.heard()[0], json!({"type": "refused", "why": why}));
+    lab.work("d3", refuse);
+    let why = format!("the call {} does not wait for a decision on this target", calls[1].0);
+    assert_eq!(
+        lab.heard()[0],
+        json!({
+            "type": "receipt",
+            "root": lab.root(),
+            "subject": {"main": true},
+            "request": "d3",
+            "accepted": false,
+            "reason": why,
+        })
+    );
     lab.done();
 }
 
@@ -733,7 +852,7 @@ fn a_run_goes_on_after_a_failure() {
         lab.shown(),
         ["r1 asks hi", "model says Hel", "modelError after 0"]
     );
-    lab.send(json!({"type": "continue"}));
+    lab.work("cont-1", json!({"op": "continue"}));
     assert_eq!(
         lab.shown()[3..],
         ["r2 asks and then?", "model says Both.", "answered after 0"]
@@ -745,7 +864,7 @@ fn a_run_goes_on_after_a_failure() {
 fn a_client_that_names_no_free_tools_decides_on_each_call() {
     let lab = Lab::new([nap("a", &[]), Turn::say("I see.")]);
     let setup = json!({"model": {"provider": "scripted", "model": "one"}});
-    lab.send(json!({"type": "configure", "setup": setup}));
+    lab.configure(setup);
     lab.ask("r1", "go");
     assert_eq!(lab.shown()[1], "nap asking ");
     lab.heard();
@@ -754,14 +873,14 @@ fn a_client_that_names_no_free_tools_decides_on_each_call() {
     lab.decide(true);
     lab.machine.release_disk();
     let kinds = lab.heard().into_iter().map(|heard| heard["type"].clone());
-    assert_eq!(kinds.collect::<Vec<_>>(), ["refused", "status"]);
+    assert_eq!(kinds.collect::<Vec<_>>(), ["receipt", "status"]);
     assert_eq!(lab.shown()[1], "nap refused No.");
 }
 
 #[test]
 fn a_client_sees_the_calls_that_a_call_makes() {
     let lab = Lab::new([each("a", &[&[5000], &[100, 100]]), Turn::say("Done.")]);
-    lab.send(json!({"type": "configure", "setup": setup(&["each", "nap"])}));
+    lab.configure(setup(&["each", "nap"]));
     lab.ask("r1", "go");
     let calls = ["each running ", "nap running 5000\n", "nap running 100\n"];
     assert_eq!(lab.shown()[1..], calls);
@@ -801,7 +920,7 @@ fn a_client_sees_the_calls_that_a_call_makes() {
 #[test]
 fn a_client_decides_on_a_call_that_a_call_made() {
     let lab = Lab::new([each("a", &[&[]])]);
-    lab.send(json!({"type": "configure", "setup": setup(&["each"])}));
+    lab.configure(setup(&["each"]));
     lab.ask("r1", "go");
     assert_eq!(lab.shown()[1..], ["each running ", "nap asking "]);
     let lab = lab.crash([Turn::say("I see.")]);
@@ -820,7 +939,7 @@ fn a_call_that_ended_stays_ended_for_a_client() {
     let naps: Vec<Vec<u64>> = (1..=12).map(|nap| vec![nap % 4]).collect();
     let naps: Vec<&[u64]> = naps.iter().map(Vec::as_slice).collect();
     let lab = Lab::new([each("a", &naps), Turn::say("They slept.")]);
-    lab.send(json!({"type": "configure", "setup": setup(&["nap", "each"])}));
+    lab.configure(setup(&["nap", "each"]));
     lab.machine.hold_disk();
     lab.ask("r1", "go");
     for _ in 0..200 {
@@ -835,7 +954,7 @@ fn a_call_that_ended_stays_ended_for_a_client() {
 #[test]
 fn a_client_can_let_every_tool_run() {
     let lab = Lab::new([nap("a", &[]), Turn::say("I slept.")]);
-    lab.send(json!({"type": "configure", "setup": {"freeTools": ["*"]}}));
+    lab.configure(json!({"freeTools": ["*"]}));
     lab.ask("r1", "go");
     assert_eq!(lab.shown()[1..3], ["nap done slept", "model says I slept."]);
     lab.done();
@@ -847,17 +966,19 @@ fn a_client_hears_why_a_command_has_no_effect() {
     lab.heard();
     for command in [
         json!({"type": "dance"}),
-        json!({"type": "withdraw", "request": "r9"}),
         json!({"type": "open", "protocol": VERSION, "setup": {}}),
     ] {
         lab.send(command);
         assert_eq!(lab.heard()[0]["type"], "refused");
     }
+    lab.work("w9", json!({"op": "withdraw", "originalRequest": "r9"}));
+    assert_eq!(lab.heard()[0]["type"], "receipt");
     lab.ask("r1", "hi");
     assert_eq!(lab.shown()[1], "model says Hello.");
 
     for command in [
-        json!({"type": "stop"}),
+        json!({"type": "work", "root": 1, "subject": {"main": true}, "request": "s1", "op": "stop"}),
+        json!({"type": "open", "protocol": 1, "setup": setup(&["nap"])}),
         json!({"type": "open", "protocol": VERSION + 1, "setup": setup(&["nap"])}),
     ] {
         let lab = Lab::start(Machine::new(), Rc::default(), []);
@@ -877,7 +998,7 @@ fn a_session_that_was_lost_is_not_taken_for_the_old_one() {
     let refused = json!({"type": "refused", "why": why});
     let mut heard = lab.heard();
     heard.dedup();
-    let lost = json!({"type": "lost", "conversation": 1, "after": after});
+    let lost = json!({"type": "lost", "conversation": 1, "after": after, "subject": {"main": true}});
     assert_eq!(heard, [lost, refused]);
 }
 
@@ -888,7 +1009,7 @@ fn a_client_can_have_a_conversation_compacted() {
     lab.ask("r2", "two");
     let before = lab.shown();
     let compact = |lab: &Lab, request: &str| {
-        lab.send(json!({"type": "compact", "request": request, "instructions": "the numbers"}));
+        lab.work(request, json!({"op": "compact", "instructions": "the numbers"}));
     };
     compact(&lab, "c1");
     assert_eq!(lab.shown()[..before.len()], before);
@@ -1001,13 +1122,11 @@ fn a_client_never_differs_from_a_new_one() {
                 2 => {
                     let request = format!("r{step}");
                     let content = json!([{"type": "text", "text": "and"}]);
-                    lab.send(json!({
-                        "type": "submit", "request": request, "content": content, "mode": "steer",
-                    }));
+                    lab.work(request, json!({"op": "submit", "content": content, "mode": "steer"}));
                 }
-                3 => lab.send(json!({"type": "stop"})),
-                4 => lab.send(json!({"type": "configure", "setup": setup(&[])})),
-                5 => lab.send(json!({"type": "configure", "setup": setup(&["nap", "each"])})),
+                3 => lab.stop(),
+                4 => lab.configure(setup(&[])),
+                5 => lab.configure(setup(&["nap", "each"])),
                 6 => lab.decide(pick(2) == 0),
                 7 => {
                     let after = pick(6) as usize;
@@ -1032,7 +1151,7 @@ fn a_client_never_differs_from_a_new_one() {
                 }
                 14 => {
                     let request = format!("c{}", pick(step + 1));
-                    lab.send(json!({"type": "compact", "request": request}));
+                    lab.work(request, json!({"op": "compact"}));
                 }
                 _ => lab.pass(pick(3000)),
             }
@@ -1042,11 +1161,11 @@ fn a_client_never_differs_from_a_new_one() {
             lab = lab.crash([]);
         }
         lab.machine.release_disk();
-        lab.send(json!({"type": "stop"}));
+        lab.stop();
         // What a kill cuts off would show as cut off.
         while !lab.client.borrow().background.is_empty() {
             lab.pass(1500);
-            lab.send(json!({"type": "stop"}));
+            lab.stop();
         }
         lab.done();
     }
@@ -1195,8 +1314,8 @@ fn a_question_beside_a_compacted_conversation_has_the_tools_too() {
     let lab = Lab::new(turns);
     lab.ask("r1", "one");
     lab.ask("r2", "two");
-    lab.send(json!({"type": "compact", "request": "c1"}));
-    lab.send(json!({"type": "askBeside", "request": "q1", "question": "What was that?"}));
+    lab.work("c1", json!({"op": "compact"}));
+    lab.work("q1", json!({"op": "askBeside", "question": "What was that?"}));
     let requests = lab.model.requests();
     let setup = |at: usize| attnx_models::Setup::of(&requests[at].messages);
     assert!(!setup(0).tools.is_empty());
@@ -1211,10 +1330,10 @@ fn a_fork_needs_a_position_that_the_conversation_holds() {
     let why = "a fork needs the position that it goes on from";
     assert_eq!(lab.heard(), [json!({"type": "refused", "why": why})]);
     let lab = lab.open_other(&first, json!({"fork": true, "after": 9999}), []);
-    let lost = json!({"type": "lost", "conversation": first, "after": 9999});
+    let lost = json!({"type": "lost", "conversation": first, "after": 9999, "subject": {"main": true}});
     assert_eq!(lab.heard()[0], lost);
     let lab = lab.open_other(&json!(9999), json!({}), []);
-    let lost = json!({"type": "lost", "conversation": 9999});
+    let lost = json!({"type": "lost", "conversation": 9999, "subject": {"main": true}});
     assert_eq!(lab.heard()[0], lost);
 }
 
@@ -1232,7 +1351,7 @@ fn a_fork_whose_session_was_lost_is_lost_and_not_only_refused() {
         fields.extend(more.as_object().unwrap().clone());
         let new = Lab::start(Machine::new(), Rc::default(), []);
         new.send(open);
-        let lost = json!({"type": "lost", "conversation": forked, "after": before});
+        let lost = json!({"type": "lost", "conversation": forked, "after": before, "subject": {"main": true}});
         assert_eq!(new.heard()[0], lost);
     }
 }
@@ -1257,7 +1376,7 @@ fn a_question_beside_the_conversation_changes_nothing_in_it() {
     lab.ask("r1", "first");
     let (shown, after) = (lab.shown(), lab.client.borrow().after);
     lab.heard();
-    lab.send(json!({"type": "askBeside", "request": "q1", "question": "What was that?"}));
+    lab.work("q1", json!({"op": "askBeside", "question": "What was that?"}));
     let answer = json!({
         "type": "beside", "request": "q1", "status": "answered", "text": "Aside.",
         "usage": used(11, 22),
@@ -1295,9 +1414,9 @@ fn a_client_hears_why_a_question_beside_the_conversation_has_no_answer() {
         nap("a", &[100]).using(used(1, 2)),
         failure,
     ]);
-    let ask = json!({"type": "askBeside", "request": "q1", "question": "What was that?"});
+    let ask = json!({"op": "askBeside", "question": "What was that?"});
     lab.heard();
-    lab.send(ask.clone());
+    lab.work("q1", ask.clone());
     let failed = |why, usage: Usage| {
         json!({
             "type": "beside", "request": "q1", "status": "failed", "why": why,
@@ -1310,7 +1429,7 @@ fn a_client_hears_why_a_question_beside_the_conversation_has_no_answer() {
     );
     lab.ask("r1", "first");
     lab.heard();
-    lab.send(ask);
+    lab.work("q1", ask);
     assert_eq!(lab.heard(), [failed("no more credit", used(1, 2))]);
     lab.done();
 }
@@ -1325,7 +1444,7 @@ fn a_conversation_goes_on_while_the_model_answers_beside_it() {
         Turn::say("Aside."),
     ]);
     lab.ask("r1", "first");
-    lab.send(json!({"type": "askBeside", "request": "q1", "question": "What was that?"}));
+    lab.work("q1", json!({"op": "askBeside", "question": "What was that?"}));
     lab.ask("r2", "second");
     assert_eq!(lab.shown()[4], "model says Two.");
     lab.heard();
@@ -1404,12 +1523,12 @@ fn a_client_hears_the_skills_when_they_change() {
 
     // Unchanged Configure suppresses duplicate Skills.
     lab.client.borrow_mut().types.clear();
-    lab.send(json!({"type": "configure", "setup": with_cwd("/a", Some("Be brief."))}));
+    lab.configure(with_cwd("/a", Some("Be brief.")));
     assert_eq!(lab.client.borrow().types, Vec::<String>::new());
     assert_eq!(lab.heard(), Vec::<Value>::new());
 
     // Configure changing cwd emits updated Skills.
-    lab.send(json!({"type": "configure", "setup": with_cwd("/b", None)}));
+    lab.configure(with_cwd("/b", None));
     assert_eq!(lab.client.borrow().types, ["skills", "skills"]);
     assert_eq!(
         lab.heard(),
@@ -1421,15 +1540,15 @@ fn a_client_hears_the_skills_when_they_change() {
 
     // Switching to an empty cwd emits an empty list, and repeating it emits nothing.
     lab.client.borrow_mut().types.clear();
-    lab.send(json!({"type": "configure", "setup": with_cwd("/empty", None)}));
+    lab.configure(with_cwd("/empty", None));
     assert_eq!(lab.client.borrow().types, ["skills", "skills"]);
     assert_eq!(lab.heard(), [json!({"type": "skills", "skills": []})]);
     lab.client.borrow_mut().types.clear();
-    lab.send(json!({"type": "configure", "setup": with_cwd("/empty", Some("Again"))}));
+    lab.configure(with_cwd("/empty", Some("Again")));
     assert_eq!(lab.client.borrow().types, Vec::<String>::new());
 
     // A run ending with unchanged skills emits no duplicate Skills.
-    lab.send(json!({"type": "configure", "setup": with_cwd("/b", None)}));
+    lab.configure(with_cwd("/b", None));
     lab.heard();
     lab.client.borrow_mut().types.clear();
     lab.ask("r1", "first");
