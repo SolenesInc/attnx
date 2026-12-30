@@ -790,7 +790,7 @@ pub enum CompactionEnd {
 #[serde(rename_all = "camelCase")]
 pub struct RunReport {
     pub end: RunEnd,
-    /// More about a modelError or a signedOut. Clients of protocol 1 can still use `end` alone.
+    /// More about a modelError or a signedOut. Clients can still use `end` alone.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

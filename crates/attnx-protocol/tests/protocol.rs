@@ -825,7 +825,10 @@ fn a_client_decides_whether_a_call_runs() {
     assert_eq!(lab.shown()[1..], end);
     lab.heard();
     lab.work("d3", refuse);
-    let why = format!("the call {} does not wait for a decision on this target", calls[1].0);
+    let why = format!(
+        "the call {} does not wait for a decision on this target",
+        calls[1].0
+    );
     assert_eq!(
         lab.heard()[0],
         json!({
@@ -998,7 +1001,8 @@ fn a_session_that_was_lost_is_not_taken_for_the_old_one() {
     let refused = json!({"type": "refused", "why": why});
     let mut heard = lab.heard();
     heard.dedup();
-    let lost = json!({"type": "lost", "conversation": 1, "after": after, "subject": {"main": true}});
+    let lost =
+        json!({"type": "lost", "conversation": 1, "after": after, "subject": {"main": true}});
     assert_eq!(heard, [lost, refused]);
 }
 
@@ -1009,7 +1013,10 @@ fn a_client_can_have_a_conversation_compacted() {
     lab.ask("r2", "two");
     let before = lab.shown();
     let compact = |lab: &Lab, request: &str| {
-        lab.work(request, json!({"op": "compact", "instructions": "the numbers"}));
+        lab.work(
+            request,
+            json!({"op": "compact", "instructions": "the numbers"}),
+        );
     };
     compact(&lab, "c1");
     assert_eq!(lab.shown()[..before.len()], before);
@@ -1122,7 +1129,10 @@ fn a_client_never_differs_from_a_new_one() {
                 2 => {
                     let request = format!("r{step}");
                     let content = json!([{"type": "text", "text": "and"}]);
-                    lab.work(request, json!({"op": "submit", "content": content, "mode": "steer"}));
+                    lab.work(
+                        request,
+                        json!({"op": "submit", "content": content, "mode": "steer"}),
+                    );
                 }
                 3 => lab.stop(),
                 4 => lab.configure(setup(&[])),
@@ -1315,7 +1325,10 @@ fn a_question_beside_a_compacted_conversation_has_the_tools_too() {
     lab.ask("r1", "one");
     lab.ask("r2", "two");
     lab.work("c1", json!({"op": "compact"}));
-    lab.work("q1", json!({"op": "askBeside", "question": "What was that?"}));
+    lab.work(
+        "q1",
+        json!({"op": "askBeside", "question": "What was that?"}),
+    );
     let requests = lab.model.requests();
     let setup = |at: usize| attnx_models::Setup::of(&requests[at].messages);
     assert!(!setup(0).tools.is_empty());
@@ -1330,7 +1343,8 @@ fn a_fork_needs_a_position_that_the_conversation_holds() {
     let why = "a fork needs the position that it goes on from";
     assert_eq!(lab.heard(), [json!({"type": "refused", "why": why})]);
     let lab = lab.open_other(&first, json!({"fork": true, "after": 9999}), []);
-    let lost = json!({"type": "lost", "conversation": first, "after": 9999, "subject": {"main": true}});
+    let lost =
+        json!({"type": "lost", "conversation": first, "after": 9999, "subject": {"main": true}});
     assert_eq!(lab.heard()[0], lost);
     let lab = lab.open_other(&json!(9999), json!({}), []);
     let lost = json!({"type": "lost", "conversation": 9999, "subject": {"main": true}});
@@ -1376,7 +1390,10 @@ fn a_question_beside_the_conversation_changes_nothing_in_it() {
     lab.ask("r1", "first");
     let (shown, after) = (lab.shown(), lab.client.borrow().after);
     lab.heard();
-    lab.work("q1", json!({"op": "askBeside", "question": "What was that?"}));
+    lab.work(
+        "q1",
+        json!({"op": "askBeside", "question": "What was that?"}),
+    );
     let answer = json!({
         "type": "beside", "request": "q1", "status": "answered", "text": "Aside.",
         "usage": used(11, 22),
@@ -1444,7 +1461,10 @@ fn a_conversation_goes_on_while_the_model_answers_beside_it() {
         Turn::say("Aside."),
     ]);
     lab.ask("r1", "first");
-    lab.work("q1", json!({"op": "askBeside", "question": "What was that?"}));
+    lab.work(
+        "q1",
+        json!({"op": "askBeside", "question": "What was that?"}),
+    );
     lab.ask("r2", "second");
     assert_eq!(lab.shown()[4], "model says Two.");
     lab.heard();

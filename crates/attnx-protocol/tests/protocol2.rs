@@ -14,9 +14,7 @@ use attnx_agent::*;
 use attnx_codemode::CodeMode;
 use attnx_kernel::{Clock, ConversationId, EntryId, TaskId};
 use attnx_models::*;
-use attnx_protocol::{
-    Command, Frame, Item, Message, Subject, VERSION, Work, WorkPhase, serve,
-};
+use attnx_protocol::{Command, Frame, Item, Message, Subject, VERSION, Work, WorkPhase, serve};
 use attnx_telemetry::Telemetry;
 use futures::FutureExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -106,9 +104,7 @@ impl Provider for RoutedModel {
             .get_mut(&key)
             .and_then(|q| q.pop_front());
         async move {
-            let turn = turn.unwrap_or_else(|| {
-                panic!("no scripted turn left for route {key:?}")
-            });
+            let turn = turn.unwrap_or_else(|| panic!("no scripted turn left for route {key:?}"));
             Scripted::new([turn]).answer(request, answer).await
         }
         .boxed_local()
@@ -135,14 +131,16 @@ fn turn_fail(err: CallError) -> Turn {
     Turn::default().and_fail(err)
 }
 
+type SeenActors = Rc<RefCell<Vec<(String, Option<CallActor>)>>>;
+
 /// Tool that records `call.actor()` on every invocation and returns it as text.
 struct EchoActor {
-    seen: Rc<RefCell<Vec<(String, Option<CallActor>)>>>,
+    seen: SeenActors,
 }
 
 impl EchoActor {
-    fn new() -> (Self, Rc<RefCell<Vec<(String, Option<CallActor>)>>>) {
-        let seen: Rc<RefCell<Vec<(String, Option<CallActor>)>>> = Rc::default();
+    fn new() -> (Self, SeenActors) {
+        let seen: SeenActors = Rc::default();
         (Self { seen: seen.clone() }, seen)
     }
 }
@@ -253,10 +251,7 @@ impl ProtoClient {
                         self.positions.insert(subject, *after);
                     }
                     Frame::Skills { skills } => {
-                        self.skills
-                            .entry(subject)
-                            .or_default()
-                            .push(skills.clone());
+                        self.skills.entry(subject).or_default().push(skills.clone());
                     }
                     Frame::UsageRecord { id, usage } => {
                         self.usage_records
@@ -277,15 +272,17 @@ impl ProtoClient {
     }
 
     fn receipt(&self, request: &str) -> Option<&Message> {
-        self.receipts.iter().rev().find(|m| {
-            matches!(m, Message::Receipt { request: r, .. } if r == request)
-        })
+        self.receipts
+            .iter()
+            .rev()
+            .find(|m| matches!(m, Message::Receipt { request: r, .. } if r == request))
     }
 
     fn bound(&self, request: &str) -> Option<&Message> {
-        self.bounds.iter().rev().find(|m| {
-            matches!(m, Message::Bound { request: r, .. } if r == request)
-        })
+        self.bounds
+            .iter()
+            .rev()
+            .find(|m| matches!(m, Message::Bound { request: r, .. } if r == request))
     }
 
     fn work_of(&self, subject: Subject) -> Option<&Work> {
@@ -328,7 +325,7 @@ struct Rig {
     agent: Agent,
     commands: Option<UnboundedSender<String>>,
     client: Rc<RefCell<ProtoClient>>,
-    actors: Rc<RefCell<Vec<(String, Option<CallActor>)>>>,
+    actors: SeenActors,
 }
 
 impl Rig {
@@ -580,9 +577,17 @@ fn open_preflight_rejects_invalid_root_and_cursors_without_mutating() {
         tx.unbounded_send(open_cmd.to_string()).unwrap();
         rig.machine.work();
         let p = probe.borrow();
-        assert_eq!(p.refused.len(), 1, "expected refusal for {open_cmd}: {:?}", p.messages);
+        assert_eq!(
+            p.refused.len(),
+            1,
+            "expected refusal for {open_cmd}: {:?}",
+            p.messages
+        );
         if expect_lost {
-            assert!(!p.lost.is_empty(), "expected Lost before Refused for {open_cmd}");
+            assert!(
+                !p.lost.is_empty(),
+                "expected Lost before Refused for {open_cmd}"
+            );
         }
         assert!(p.root.is_none());
     };
@@ -638,6 +643,23 @@ fn open_preflight_rejects_invalid_root_and_cursors_without_mutating() {
             "protocol": VERSION,
             "conversation": root,
             "resumeWork": [{"subject": {"program": 888888}, "after": 1}],
+            "setup": setup_json(&["*"], None),
+        }),
+        true,
+    );
+    // h) Program's cursor passed as `main`'s `after` is refused with Lost (symmetric cursor isolation).
+    let prog_pos = *rig
+        .client
+        .borrow()
+        .positions
+        .get(&Subject::program(prog_id))
+        .unwrap();
+    check_preflight_refusal(
+        json!({
+            "type": "open",
+            "protocol": VERSION,
+            "conversation": root,
+            "after": prog_pos,
             "setup": setup_json(&["*"], None),
         }),
         true,
@@ -768,7 +790,9 @@ fn views_txt_independent_streams_cursors_and_terminal_catchup() {
         let main_frames = c.streams.get(&Subject::Main).unwrap();
         let main_nested_naps: Vec<_> = main_frames
             .iter()
-            .filter(|f| matches!(f, Frame::Item { item: Item::Call { tool, .. }, .. } if tool == "nap"))
+            .filter(
+                |f| matches!(f, Frame::Item { item: Item::Call { tool, .. }, .. } if tool == "nap"),
+            )
             .collect();
         assert!(
             main_nested_naps.is_empty(),
@@ -791,7 +815,11 @@ fn views_txt_independent_streams_cursors_and_terminal_catchup() {
     }));
 
     let p = rig2.client.borrow();
-    assert!(p.refused.is_empty(), "reconnect should succeed: {:?}", p.refused);
+    assert!(
+        p.refused.is_empty(),
+        "reconnect should succeed: {:?}",
+        p.refused
+    );
 
     // Archived `once` subagent caught up and delivered its final answer + End + Position + Status(false).
     let agent_frames = p.streams.get(&Subject::agent(agent_id)).unwrap();
@@ -802,9 +830,13 @@ fn views_txt_independent_streams_cursors_and_terminal_catchup() {
         "archived subagent must replay remaining text: {agent_frames:?}"
     );
     assert!(
-        agent_frames
-            .iter()
-            .any(|f| matches!(f, Frame::Item { item: Item::End(_), .. })),
+        agent_frames.iter().any(|f| matches!(
+            f,
+            Frame::Item {
+                item: Item::End(_),
+                ..
+            }
+        )),
         "archived subagent must replay End: {agent_frames:?}"
     );
     assert!(
@@ -836,7 +868,10 @@ fn views_txt_independent_streams_cursors_and_terminal_catchup() {
         "finished program must replay completed nested call: {prog_frames:?}"
     );
     assert!(
-        matches!(prog_frames.last(), Some(Frame::Status { working: false, .. })),
+        matches!(
+            prog_frames.last(),
+            Some(Frame::Status { working: false, .. })
+        ),
         "finished program catch-up should end idle: {prog_frames:?}"
     );
     assert!(*p.positions.get(&Subject::program(prog_id)).unwrap() > prog_after_mid);
@@ -844,9 +879,9 @@ fn views_txt_independent_streams_cursors_and_terminal_catchup() {
     // Main never had the program's nested `nap` call leak into its stream.
     let main_frames = p.streams.get(&Subject::Main).unwrap();
     assert!(
-        !main_frames
-            .iter()
-            .any(|f| matches!(f, Frame::Item { item: Item::Call { tool, .. }, .. } if tool == "nap")),
+        !main_frames.iter().any(
+            |f| matches!(f, Frame::Item { item: Item::Call { tool, .. }, .. } if tool == "nap")
+        ),
         "nested program call leaked into main on reconnect: {main_frames:?}"
     );
 }
@@ -927,9 +962,28 @@ fn deferred_binding_actors_idempotency_conflict_and_refusal() {
     );
     let early = rig.client.borrow().receipt("early-msg").unwrap().clone();
     assert!(
-        matches!(early, Message::Receipt { accepted: false, .. }),
+        matches!(
+            early,
+            Message::Receipt {
+                accepted: false,
+                ..
+            }
+        ),
         "unbound agent must reject submit: {early:?}"
     );
+    rig.work(
+        root,
+        Subject::agent(helper_id),
+        "early-cfg",
+        json!({"op": "configure", "setup": setup_json(&["*"], Some("/tmp"))}),
+    );
+    assert!(matches!(
+        rig.client.borrow().receipt("early-cfg"),
+        Some(Message::Receipt {
+            accepted: false,
+            ..
+        })
+    ));
 
     // Bind `helper` with session + anchor.
     rig.send(json!({
@@ -974,7 +1028,10 @@ fn deferred_binding_actors_idempotency_conflict_and_refusal() {
     }));
     assert!(matches!(
         rig.client.borrow().receipt(&bind_req),
-        Some(Message::Receipt { accepted: false, .. })
+        Some(Message::Receipt {
+            accepted: false,
+            ..
+        })
     ));
 
     // Helper ran `echo_actor` and received its own bound actor (NOT main's!).
@@ -1020,11 +1077,17 @@ fn deferred_binding_actors_idempotency_conflict_and_refusal() {
     ));
 
     // Main received the tool error from refusing `denied` and finished cleanly.
-    let main_frames = rig.client.borrow().streams.get(&Subject::Main).unwrap().clone();
+    let main_frames = rig
+        .client
+        .borrow()
+        .streams
+        .get(&Subject::Main)
+        .unwrap()
+        .clone();
     assert!(
-        main_frames
-            .iter()
-            .any(|f| matches!(f, Frame::Item { item: Item::Text { text }, .. } if text == "All done.")),
+        main_frames.iter().any(
+            |f| matches!(f, Frame::Item { item: Item::Text { text }, .. } if text == "All done.")
+        ),
         "main should complete after refused bind: {main_frames:?}"
     );
 }
@@ -1137,7 +1200,11 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
     );
     assert!(matches!(
         rig.client.borrow().receipt("wrong-root"),
-        Some(Message::Receipt { root: ConversationId(999), accepted: false, .. })
+        Some(Message::Receipt {
+            root: ConversationId(999),
+            accepted: false,
+            ..
+        })
     ));
     assert!(rig.client.borrow().refused.is_empty());
 
@@ -1150,7 +1217,10 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
     );
     assert!(matches!(
         rig.client.borrow().receipt("stale-task"),
-        Some(Message::Receipt { accepted: false, .. })
+        Some(Message::Receipt {
+            accepted: false,
+            ..
+        })
     ));
 
     // 3. Competing approvals on subagent hold: winner commits, second (different request) fails.
@@ -1172,7 +1242,10 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
     ));
     assert!(matches!(
         rig.client.borrow().receipt("lose-sub"),
-        Some(Message::Receipt { accepted: false, .. })
+        Some(Message::Receipt {
+            accepted: false,
+            ..
+        })
     ));
 
     // 4. Decide the program's nested hold and main's hold independently.
@@ -1219,15 +1292,13 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
         rig2.client.borrow().receipt("allow-main"),
         Some(Message::Receipt { accepted: true, .. })
     ));
-    rig2.work(
-        root,
-        Subject::Main,
-        "allow-main",
-        json!({"op": "stop"}),
-    );
+    rig2.work(root, Subject::Main, "allow-main", json!({"op": "stop"}));
     assert!(matches!(
         rig2.client.borrow().receipt("allow-main"),
-        Some(Message::Receipt { accepted: false, .. })
+        Some(Message::Receipt {
+            accepted: false,
+            ..
+        })
     ));
 }
 
@@ -1328,7 +1399,8 @@ fn preview_stop_and_stop_group_restore_withdrawn_queued_messages() {
         .unwrap();
     assert_eq!(preview_val["agents"].as_array().unwrap().len(), 1);
 
-    // 2. Stale `expected` in StopGroup is rejected without stopping anything.
+    // 2. Stale `expected` in StopGroup is rejected without stopping anything (both primary and
+    //    non-primary mismatches, AND idle-expectation `run: null` when actually running!).
     rig.work(
         root,
         Subject::Main,
@@ -1342,7 +1414,49 @@ fn preview_stop_and_stop_group_restore_withdrawn_queued_messages() {
     );
     assert!(matches!(
         rig.client.borrow().receipt("stop-stale"),
-        Some(Message::Receipt { accepted: false, .. })
+        Some(Message::Receipt {
+            accepted: false,
+            ..
+        })
+    ));
+    rig.work(
+        root,
+        Subject::Main,
+        "stop-stale-idle",
+        json!({
+            "op": "stopGroup",
+            "scope": "family",
+            "expected": [{"subject": {"main": true}, "run": null}],
+            "selected": [],
+        }),
+    );
+    assert!(matches!(
+        rig.client.borrow().receipt("stop-stale-idle"),
+        Some(Message::Receipt {
+            accepted: false,
+            ..
+        })
+    ));
+    rig.work(
+        root,
+        Subject::Main,
+        "stop-stale-sub",
+        json!({
+            "op": "stopGroup",
+            "scope": "family",
+            "expected": [
+                {"subject": {"main": true}, "run": main_run},
+                {"subject": {"agent": sub_id}, "run": 99999},
+            ],
+            "selected": [],
+        }),
+    );
+    assert!(matches!(
+        rig.client.borrow().receipt("stop-stale-sub"),
+        Some(Message::Receipt {
+            accepted: false,
+            ..
+        })
     ));
     assert_eq!(
         rig.client.borrow().work_of(Subject::Main).unwrap().phase,
@@ -1377,14 +1491,23 @@ fn preview_stop_and_stop_group_restore_withdrawn_queued_messages() {
     };
     let withdrawn = stop_val["withdrawn"].as_object().expect("withdrawn map");
     assert_eq!(
-        withdrawn[&root.0.to_string()][0]["request_id"],
+        withdrawn[&root.0.to_string()][0]["requestId"],
         json!("draft-main"),
         "main draft missing from stopGroup receipt: {withdrawn:?}"
     );
     assert_eq!(
-        withdrawn[&sub_id.0.to_string()][0]["request_id"],
+        withdrawn[&root.0.to_string()][0]["kind"],
+        json!("answer"),
+        "expected tagged camelCase withdrawn kind: {withdrawn:?}"
+    );
+    assert_eq!(
+        withdrawn[&sub_id.0.to_string()][0]["requestId"],
         json!("draft-sub"),
         "sub draft missing from stopGroup receipt: {withdrawn:?}"
+    );
+    assert!(
+        preview_val["agents"][0]["operation"]["runOrigin"].is_u64(),
+        "StopOperation::ActiveTurn must use camelCase runOrigin: {preview_val}"
     );
 
     // Each stream also received `Frame::Submission { status: "unanswered", reason: "aborted" }`.
@@ -1547,7 +1670,10 @@ fn durable_usage_records_dedup_on_reconnect_beside_ephemeral_and_fork_totals() {
         .run(rig3.agent.conversation(forked_root).usage())
         .unwrap();
     let total_input: u64 = totals.models.values().map(|u| u.input).sum();
-    assert_eq!(total_input, 10, "fork should reset Totals.models: {totals:?}");
+    assert_eq!(
+        total_input, 10,
+        "fork should reset Totals.models: {totals:?}"
+    );
 }
 
 #[test]
@@ -1595,7 +1721,12 @@ fn scoped_skills_per_conversation_clear_isolation_and_no_program_skills() {
         ("SUB_SKILLS", vec![turn_text("Sub ready.")]),
     ]);
 
-    let rig = Rig::start(Machine::new(), model, AgentBinding::Deferred, Some(finder()));
+    let rig = Rig::start(
+        Machine::new(),
+        model,
+        AgentBinding::Deferred,
+        Some(finder()),
+    );
     rig.open(json!({
         "setup": setup_json(&["*"], Some("/repo-a")),
     }));
@@ -1752,7 +1883,12 @@ fn whole_family_close_and_resume_preserves_holds_and_queued_input() {
         json!({"op": "submit", "mode": "followUp", "content": [{"type": "text", "text": "after resume"}]}),
     );
     assert_eq!(
-        rig.client.borrow().work_of(Subject::Main).unwrap().holds.len(),
+        rig.client
+            .borrow()
+            .work_of(Subject::Main)
+            .unwrap()
+            .holds
+            .len(),
         1
     );
     assert_eq!(
@@ -1923,4 +2059,112 @@ fn streaming_text_deltas_with_many_agents_skip_family_rebuilds() {
         delta_family_msgs <= 4,
         "expected <= 4 Family updates for a 100-chunk stream with 8 agents, got {delta_family_msgs} in {elapsed:?}"
     );
+}
+
+#[test]
+fn forked_subagent_does_not_replay_parent_usage_and_archive_restore_use_numeric_ids() {
+    let model = RoutedModel::new([
+        (
+            "default",
+            vec![
+                turn_text("Main pre-fork answer."),
+                turn_call(
+                    "sf1",
+                    "agent",
+                    json!({"action": "spawn", "name": "forked", "task": "FORK_SUB", "context": "fork"}),
+                ),
+                turn_text("Main post-spawn."),
+                turn_text("Main noted fork report."),
+            ],
+        ),
+        ("FORK_SUB", vec![turn_text("Forked child answer.")]),
+    ]);
+    let rig = Rig::start(Machine::new(), model, AgentBinding::Immediate, None);
+    rig.open(json!({}));
+    let root = rig.client.borrow().root.unwrap();
+
+    // Turn 1 on main commits a pre-fork Note::Usage entry.
+    rig.work(
+        root,
+        Subject::Main,
+        "m1",
+        json!({"op": "submit", "content": [{"type": "text", "text": "first"}]}),
+    );
+    let main_pre_fork_usage_ids: Vec<EntryId> = rig
+        .client
+        .borrow()
+        .usage_records
+        .get(&Subject::Main)
+        .unwrap()
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(main_pre_fork_usage_ids.len(), 1);
+
+    // Turn 2 spawns a forked subagent (`context: "fork"`).
+    rig.work(
+        root,
+        Subject::Main,
+        "m2",
+        json!({"op": "submit", "content": [{"type": "text", "text": "spawn forked"}]}),
+    );
+    let sub_id = rig.client.borrow().agents()[0];
+
+    // Forked subagent must emit ONLY its own usage record, NEVER main's pre-fork entry ID!
+    let sub_usage_ids: Vec<EntryId> = rig
+        .client
+        .borrow()
+        .usage_records
+        .get(&Subject::agent(sub_id))
+        .unwrap()
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(
+        sub_usage_ids.len(),
+        1,
+        "expected only child's own usage: {sub_usage_ids:?}"
+    );
+    assert!(
+        !sub_usage_ids.contains(&main_pre_fork_usage_ids[0]),
+        "forked subagent replayed parent pre-fork UsageRecord!"
+    );
+
+    // Archive and Restore receipts carry numeric `agent` and `parent` IDs (not strings).
+    rig.work(
+        root,
+        Subject::agent(sub_id),
+        "arch-1",
+        json!({"op": "archive"}),
+    );
+    let arch_val = match rig.client.borrow().receipt("arch-1").unwrap() {
+        Message::Receipt {
+            accepted: true,
+            value: Some(v),
+            ..
+        } => v.clone(),
+        other => panic!("expected archive receipt: {other:?}"),
+    };
+    assert_eq!(arch_val["agent"], json!(sub_id.0));
+    assert_eq!(arch_val["parent"], json!(root.0));
+    assert_eq!(arch_val["archived"], json!(true));
+
+    rig.work(
+        root,
+        Subject::agent(sub_id),
+        "rest-1",
+        json!({"op": "restore", "name": "forked-back"}),
+    );
+    let rest_val = match rig.client.borrow().receipt("rest-1").unwrap() {
+        Message::Receipt {
+            accepted: true,
+            value: Some(v),
+            ..
+        } => v.clone(),
+        other => panic!("expected restore receipt: {other:?}"),
+    };
+    assert_eq!(rest_val["agent"], json!(sub_id.0));
+    assert_eq!(rest_val["parent"], json!(root.0));
+    assert_eq!(rest_val["name"], json!("forked-back"));
+    assert_eq!(rest_val["archived"], json!(false));
 }

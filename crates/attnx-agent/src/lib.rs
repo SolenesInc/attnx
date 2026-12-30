@@ -36,7 +36,7 @@ pub use program::{
     StopAgentPreview, StopOperation, StopPreview, StopProgramPreview, StopResult, StopScope,
     StopSelection, StopSender,
 };
-pub use receipts::{WorkAction, WorkOutcome, WorkReceipt};
+pub use receipts::{ExpectedStopTarget, WorkAction, WorkOutcome, WorkReceipt};
 pub use reply::REPLY_TOOL;
 pub use tail::{MAX_BYTES, MAX_LINES, PROGRAM_MAX_BYTES, Tail};
 pub use tool::{Call, Found, NestedCall, ProgramTaskInfo, Tool, ToolError, ToolOutput};

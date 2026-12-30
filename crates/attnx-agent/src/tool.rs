@@ -982,8 +982,7 @@ impl ToolTask {
         };
         let allowed_tools =
             agents::effective_tools_for_session(run.session(), &self.0, run.conversation()).await?;
-        let actor =
-            agents::actor_for_session(run.session(), &self.0, run.conversation()).await?;
+        let actor = agents::actor_for_session(run.session(), &self.0, run.conversation()).await?;
         let call = Call {
             run,
             asked,

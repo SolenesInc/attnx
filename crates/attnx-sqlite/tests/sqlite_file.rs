@@ -137,9 +137,7 @@ fn a_sqlite_file_keeps_the_promises_of_sql() {
 
 #[test]
 fn forward_only_migrations_upgrade_v1_and_roll_back_on_failure() {
-    use attnx_kernel::{
-        SQLITE_MIGRATIONS, SQLITE_SCHEMA_VERSION, SqliteMigration, SqliteStorage,
-    };
+    use attnx_kernel::{SQLITE_MIGRATIONS, SQLITE_SCHEMA_VERSION, SqliteMigration, SqliteStorage};
 
     // 1. Create a genuine v1 database using only migration 1, write data, then open with full
     //    migrations and verify it upgrades atomically to SQLITE_SCHEMA_VERSION.
@@ -226,7 +224,10 @@ fn forward_only_migrations_upgrade_v1_and_roll_back_on_failure() {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(has_extra, 0, "failed migration must roll back DDL atomically");
+        assert_eq!(
+            has_extra, 0,
+            "failed migration must roll back DDL atomically"
+        );
     }
 
     // 4. Real 0.1.0.db session fixture upgrades from v1 to v2 cleanly.

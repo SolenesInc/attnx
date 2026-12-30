@@ -2949,12 +2949,15 @@ async fn handle_spawn(
         let (origin_program, origin_generation, origin_run) = match run.input() {
             ToolInput::Nested {
                 generation: Some(prog_gen),
+                program,
                 ..
-            } => (run.record().owner, Some(*prog_gen), None),
+            } => (program.or(run.record().owner), Some(*prog_gen), None),
             ToolInput::Nested {
-                generation: None, ..
+                generation: None,
+                program,
+                ..
             } => (
-                run.record().owner,
+                program.or(run.record().owner),
                 parent_live.run.as_ref().map(|r| r.task),
                 parent_live
                     .run
@@ -3499,12 +3502,15 @@ async fn handle_send(
                 let (origin_program, origin_run) = match run.input() {
                     ToolInput::Nested {
                         generation: Some(_),
+                        program,
                         ..
-                    } => (run.record().owner, None),
+                    } => (program.or(run.record().owner), None),
                     ToolInput::Nested {
-                        generation: None, ..
+                        generation: None,
+                        program,
+                        ..
                     } => (
-                        run.record().owner,
+                        program.or(run.record().owner),
                         sender_live
                             .run
                             .as_ref()

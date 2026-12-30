@@ -147,7 +147,7 @@ and gets, among others:
 
 ```json
 {"type": "opened", "protocol": 2, "conversation": 1, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "compactAt": 272000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"], "price": {"input": 0.1, "output": 0.5}, "more": false}]}
-{"type": "family", "root": 1, "revision": 1, "full": true, "changed": [{"subject": {"main": true}, "session": "s-main", "owner": 1, "title": "main", "phase": "idle"}]}
+{"type": "family", "root": 1, "revision": 1, "full": true, "changed": [{"subject": {"main": true}, "session": "s-main", "owner": 1, "title": "main", "phase": "idle", "archived": false, "model": "openai/gpt-6-luna"}]}
 {"type": "receipt", "root": 1, "subject": {"main": true}, "request": "1", "accepted": true}
 {"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "item", "id": "5", "item": {"kind": "user", "request": "1", "text": "How many files are here?", "images": 0}}}
 {"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "asking", "text": "", "images": 0}}}
@@ -204,7 +204,7 @@ Durable model call attempts (generations, retries, compactions, and ahead summar
 costs across reconnects without relying on ephemeral `modelCalled` telemetry events.
 
 `opened.models` includes both OpenCode lists after the others only when `OPENCODE_API_KEY` is set.
-Both `usageRecord` frames and `modelCalled` events give the `payer`: `plan` for ChatGPT, `key` for a direct API key, or `go`,
+Both `usageRecord` frames (under `billing`) and `modelCalled` events (at top level) give the `payer`: `plan` for ChatGPT, `key` for a direct API key, or `go`,
 `go-plus`, `balance`, `byok` or `free` as reported by OpenCode. An unknown payer is `other`.
 `listCost` is the list price of this call and `cost` the charge, both in US dollars. OpenCode can
 estimate `cost` for `byok`. A zero charge on Go is `0`. An unknown amount is absent.
@@ -226,8 +226,9 @@ A call of `bash` with `background` is done at once, and its command goes on. The
 the IDs of the calls that do so, and comes whenever they change. When the command ends, the model hears
 of it: the list gets an item of the kind `background`, and a run starts if none goes on. `stop` does not
 stop background commands; `previewStop` and `stopGroup` preview and stop movable programs and confirmed
-child agent turns atomically, returning any withdrawn queued user messages per conversation. Background
-work ends when attnx does, so the program keeps attnx for as long as there is any.
+child agent turns atomically (with `scope: "family"` also stopping background commands), returning any
+withdrawn queued user and compact submissions per conversation. Background work ends when attnx does,
+so the program keeps attnx for as long as there is any.
 [wire.rs](crates/attnx-protocol/src/wire.rs) has every command and message.
 
 ## What works today

@@ -135,9 +135,7 @@ impl<D: Sql> SqliteStorage<D> {
         migrations: &[SqliteMigration],
     ) -> Result<Self, StorageError> {
         let tables = Tables(sql);
-        let next_id = tables
-            .set_up(migrations)
-            .map_err(StorageError::Failed)?;
+        let next_id = tables.set_up(migrations).map_err(StorageError::Failed)?;
         Ok(SqliteStorage {
             tables: RefCell::new(Some(Rc::new(tables))),
             next_id: Cell::new(next_id),

@@ -495,8 +495,16 @@ fn attn_mcp_server_receives_per_call_actor_meta_and_unrelated_servers_do_not() {
         .map(|(_, msg)| msg)
         .collect();
 
-    assert_eq!(attn_calls.len(), 4, "expected 2 main + 2 sub calls to attn: {attn_calls:?}");
-    assert_eq!(plugin_calls.len(), 4, "expected 2 main + 2 sub calls to notes: {plugin_calls:?}");
+    assert_eq!(
+        attn_calls.len(),
+        4,
+        "expected 2 main + 2 sub calls to attn: {attn_calls:?}"
+    );
+    assert_eq!(
+        plugin_calls.len(),
+        4,
+        "expected 2 main + 2 sub calls to notes: {plugin_calls:?}"
+    );
 
     let expected_main = json!({
         "root": client.root,
@@ -518,8 +526,14 @@ fn attn_mcp_server_receives_per_call_actor_meta_and_unrelated_servers_do_not() {
         .iter()
         .filter(|c| c["params"]["_meta"]["attn/actor"] == expected_sub)
         .count();
-    assert_eq!(main_actor_count, 2, "expected direct + nested main actor: {attn_calls:?}");
-    assert_eq!(sub_actor_count, 2, "expected direct + nested sub actor: {attn_calls:?}");
+    assert_eq!(
+        main_actor_count, 2,
+        "expected direct + nested main actor: {attn_calls:?}"
+    );
+    assert_eq!(
+        sub_actor_count, 2,
+        "expected direct + nested sub actor: {attn_calls:?}"
+    );
 
     for call in &plugin_calls {
         assert!(

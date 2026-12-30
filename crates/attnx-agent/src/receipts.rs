@@ -20,7 +20,7 @@ use crate::agent::{Compact, Input};
 use crate::agents::{self, AgentBindingState, BindDecision, Registry};
 use crate::documents::{Ask, Decision, Inbox, Live, ModelRef, Queued, Settings, SlotStatus};
 use crate::host::Host;
-use crate::program::{self, MoveOutcome, StopScope, StopSelection};
+use crate::program::{self, MoveOutcome, StopSelection};
 use crate::runs;
 
 const CHANGES: usize = 60;
@@ -70,6 +70,80 @@ pub struct WorkOutcome {
     pub started_run: Option<ConversationId>,
     /// User/compact request IDs settled as withdrawn or aborted per conversation.
     pub submission_updates: Vec<(ConversationId, String)>,
+}
+
+/// Expected live state of one subject checked atomically before `WorkAction::StopGroup` mutates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpectedStopTarget {
+    /// Expects `conversation`'s current active run origin to match `run` (`None` requires idle).
+    Conversation {
+        conversation: ConversationId,
+        run: Option<TaskId>,
+    },
+    /// Expects `program` to be live under `conversation` (and if `run` is `Some`, match `program`).
+    Program {
+        conversation: ConversationId,
+        program: TaskId,
+        run: Option<TaskId>,
+    },
+}
+
+/// Wire-clean camelCase representation of a withdrawn user/compact submission in `StopGroup`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireWithdrawn {
+    id: SubmissionId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+    #[serde(flatten)]
+    ask: WireWithdrawnAsk,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum WireWithdrawnAsk {
+    Answer {
+        mode: crate::documents::Mode,
+        content: Vec<attnx_models::Part>,
+    },
+    Compact {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+}
+
+fn wire_withdrawn(item: &Queued) -> Option<WireWithdrawn> {
+    let ask = match &item.ask {
+        Ask::Answer { mode, content } => WireWithdrawnAsk::Answer {
+            mode: *mode,
+            content: content.clone(),
+        },
+        Ask::Compact { instructions } => WireWithdrawnAsk::Compact {
+            instructions: instructions.clone(),
+        },
+        Ask::Agent { .. } | Ask::Hear { .. } => return None,
+    };
+    Some(WireWithdrawn {
+        id: item.id,
+        request_id: item.request_id.clone(),
+        ask,
+    })
+}
+
+/// Wire-clean numeric-ID summary returned by `Archive` and `Restore` receipts.
+fn wire_agent_receipt(agent: ConversationId, summary: &crate::agents::AgentSummary) -> Value {
+    let parent: u64 = summary.parent.parse().unwrap_or(0);
+    json!({
+        "agent": agent,
+        "parent": parent,
+        "name": summary.name,
+        "archived": summary.archived,
+        "state": summary.state,
+    })
 }
 
 /// One mutating protocol-2 command executed atomically with receipt persistence.
@@ -132,7 +206,7 @@ pub enum WorkAction {
     },
     StopGroup {
         selection: StopSelection,
-        expected_primary_run: Option<TaskId>,
+        expected: Vec<ExpectedStopTarget>,
     },
 }
 
@@ -201,8 +275,7 @@ pub(crate) async fn execute(
         })
         .await?;
     if let Some(conversation) = outcome.started_run {
-        host.telemetry
-            .emit(|| Event::RunStarted { conversation });
+        host.telemetry.emit(|| Event::RunStarted { conversation });
     }
     Ok((receipt, outcome))
 }
@@ -356,6 +429,9 @@ async fn run_action(
             instructions,
             free_tools,
         } => {
+            if let Err(rejected) = ensure_agent_writable(tx, root, conversation).await? {
+                return Ok(rejected);
+            }
             let now = tx.now();
             let first = host.models().into_iter().next().map(|offer| ModelRef {
                 provider: offer.provider,
@@ -474,7 +550,9 @@ async fn run_action(
             for item in &withdrawn {
                 tx.settle_submission(item.id, runs::unanswered("aborted", None))
                     .await?;
-                if let Some(req) = &item.request_id {
+                if matches!(item.ask, Ask::Answer { .. } | Ask::Compact { .. })
+                    && let Some(req) = &item.request_id
+                {
                     withdrawn_ids.push(req.clone());
                     outcome.submission_updates.push((conversation, req.clone()));
                 }
@@ -537,7 +615,9 @@ async fn run_action(
                     for req in queued_reqs {
                         outcome.submission_updates.push((target, req));
                     }
-                    Ok(WorkReceipt::accepted(Some(json!(summary))))
+                    Ok(WorkReceipt::accepted(Some(wire_agent_receipt(
+                        target, &summary,
+                    ))))
                 }
                 Err(SessionError::Rejected(why)) => Ok(WorkReceipt::rejected(why)),
                 Err(other) => Err(other),
@@ -545,57 +625,73 @@ async fn run_action(
         }
         WorkAction::RestoreAgent { target, name } => {
             match agents::restore_agent_in_tx(tx, host, root, target, name).await {
-                Ok(summary) => Ok(WorkReceipt::accepted(Some(json!(summary)))),
+                Ok(summary) => Ok(WorkReceipt::accepted(Some(wire_agent_receipt(
+                    target, &summary,
+                )))),
                 Err(SessionError::Rejected(why)) => Ok(WorkReceipt::rejected(why)),
                 Err(other) => Err(other),
             }
         }
         WorkAction::StopGroup {
             selection,
-            expected_primary_run,
+            expected,
         } => {
-            if let Some(want) = expected_primary_run {
-                let matches_primary = match selection.scope {
-                    StopScope::Program {
+            for target in &expected {
+                let matches_target = match *target {
+                    ExpectedStopTarget::Conversation { conversation, run } => {
+                        let current = tx
+                            .existing_doc::<Live>(conversation)
+                            .await?
+                            .and_then(|live| live.run.as_ref())
+                            .map(|live_run| live_run.origin.unwrap_or(live_run.task));
+                        current == run
+                    }
+                    ExpectedStopTarget::Program {
                         conversation,
                         program: program_id,
+                        run,
                     } => {
-                        program_id == want
-                            && tx
-                                .existing_doc::<Live>(conversation)
-                                .await?
-                                .is_some_and(|live| live.programs.iter().any(|p| p.task == want))
-                    }
-                    StopScope::Turn { conversation } => {
-                        tx.existing_doc::<Live>(conversation)
+                        let is_live = tx
+                            .existing_doc::<Live>(conversation)
                             .await?
-                            .and_then(|live| live.run.as_ref())
-                            .map(|run| run.origin.unwrap_or(run.task))
-                            == Some(want)
-                    }
-                    StopScope::Family { root: family_root } => {
-                        tx.existing_doc::<Live>(family_root)
-                            .await?
-                            .and_then(|live| live.run.as_ref())
-                            .map(|run| run.origin.unwrap_or(run.task))
-                            == Some(want)
+                            .is_some_and(|live| live.programs.iter().any(|p| p.task == program_id));
+                        match run {
+                            Some(want) => is_live && want == program_id,
+                            None => !is_live,
+                        }
                     }
                 };
-                if !matches_primary {
+                if !matches_target {
                     return Ok(WorkReceipt::rejected(
-                        "the stop preview is stale: primary operation changed",
+                        "the stop preview is stale: expected live state changed",
                     ));
                 }
             }
             let result = program::stop_with_agents_in_tx(tx, selection).await?;
+            let mut wire_map: BTreeMap<ConversationId, Vec<WireWithdrawn>> = BTreeMap::new();
             for (&conv_id, items) in &result.withdrawn {
+                let mut conv_items = Vec::new();
                 for item in items {
-                    if let Some(req) = &item.request_id {
-                        outcome.submission_updates.push((conv_id, req.clone()));
+                    if let Some(projected) = wire_withdrawn(item) {
+                        if let Some(req) = &projected.request_id {
+                            outcome.submission_updates.push((conv_id, req.clone()));
+                        }
+                        conv_items.push(projected);
                     }
                 }
+                if !conv_items.is_empty() {
+                    wire_map.insert(conv_id, conv_items);
+                }
             }
-            Ok(WorkReceipt::accepted(Some(json!(result))))
+            let mut value = json!({
+                "stoppedPrimary": result.stopped_primary,
+                "stoppedAgents": result.stopped_agents,
+                "skipped": result.skipped,
+            });
+            if !wire_map.is_empty() {
+                value["withdrawn"] = json!(wire_map);
+            }
+            Ok(WorkReceipt::accepted(Some(value)))
         }
     }
 }
@@ -608,10 +704,7 @@ async fn withdraw_submission_in_tx(
     let Some(inbox) = tx.existing_doc::<Inbox>(conversation).await? else {
         return Ok(None);
     };
-    let mut withdrawn: Vec<Queued> = inbox
-        .items
-        .extract_if(.., |item| item.id == id)
-        .collect();
+    let mut withdrawn: Vec<Queued> = inbox.items.extract_if(.., |item| item.id == id).collect();
     for item in &withdrawn {
         tx.settle_submission(item.id, runs::unanswered("withdrawn", None))
             .await?;

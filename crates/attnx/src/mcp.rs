@@ -457,8 +457,8 @@ impl Tool for McpTool {
                 let server = &self.server.name;
                 ToolError::Failed(format!("The MCP server {server} failed: {why}."))
             };
-            let mut asked = CallToolRequestParams::new(self.name.clone())
-                .with_arguments(call.arguments()?);
+            let mut asked =
+                CallToolRequestParams::new(self.name.clone()).with_arguments(call.arguments()?);
             if self.server.how.is_attn()
                 && let Some(actor) = call.actor()
             {

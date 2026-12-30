@@ -216,7 +216,10 @@ impl Agent {
     }
 
     /// Resolves the root conversation of `conversation` by following immutable owner links.
-    pub async fn root_of(&self, conversation: ConversationId) -> Result<ConversationId, SessionError> {
+    pub async fn root_of(
+        &self,
+        conversation: ConversationId,
+    ) -> Result<ConversationId, SessionError> {
         agents::root_of_session(&self.session, conversation).await
     }
 

@@ -76,9 +76,7 @@ impl<'de> Deserialize<'de> for Subject {
         let raw = Raw::deserialize(deserializer)?;
         match (raw.main, raw.agent, raw.program) {
             (Some(true), None, None) => Ok(Subject::Main),
-            (Some(false), None, None) => {
-                Err(serde::de::Error::custom("subject.main must be true"))
-            }
+            (Some(false), None, None) => Err(serde::de::Error::custom("subject.main must be true")),
             (None, Some(agent), None) => Ok(Subject::Agent { agent }),
             (None, None, Some(program)) => Ok(Subject::Program { program }),
             _ => Err(serde::de::Error::custom(
@@ -141,9 +139,6 @@ pub enum Command {
         /// Stored cursors for subagents and programs under the opened root.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         resume_work: Vec<Cursor>,
-        /// Optional host policy grants.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        policy: Option<Value>,
     },
     /// Binds or refuses a spawned subagent awaiting external attn identity binding.
     Bind {
@@ -169,11 +164,7 @@ pub enum Command {
 
 /// Flattened operation inside `Command::Work`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "op",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Operation {
     /// Sends a message to a conversation (`main` or `agent`).
     Submit {
@@ -195,6 +186,7 @@ pub enum Operation {
     /// Starts a run without a new message after a failed run.
     Continue,
     /// Decides a waiting tool call (`status == asking`) owned by the exact target subject.
+    /// `call` is the generation-qualified item ID (`"{generation}/{call}"`) reported in `HoldRef.call`.
     Decide {
         call: String,
         task: TaskId,
@@ -287,6 +279,8 @@ pub struct Work {
 #[serde(rename_all = "camelCase")]
 pub struct WorkOrigin {
     pub generation: TaskId,
+    /// Raw model tool-call ID (unqualified; combine with `generation` as `"{generation}/{call}"`
+    /// to match `Frame::Item.id`).
     pub call: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<TaskId>,
@@ -311,6 +305,7 @@ pub enum WorkPhase {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HoldRef {
+    /// Generation-qualified item ID (`"{generation}/{call}"`) matching `Frame::Item.id` and `Operation::Decide.call`.
     pub call: String,
     pub task: TaskId,
 }

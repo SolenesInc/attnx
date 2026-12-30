@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::pin;
 
 use attnx_agent::{
-    Agent, AgentBindingState, AgentRecord, BindDecision, Compact, Conversation, Input, Live,
-    LiveProgram, MainActor, ProgramState, Registry, Settings, Skill, SlotStatus, StopScope,
-    StopSelection, WorkAction,
+    Agent, AgentBindingState, AgentRecord, BindDecision, Compact, Conversation, ExpectedStopTarget,
+    Input, Live, LiveProgram, MainActor, ProgramState, Registry, Settings, Skill, SlotStatus,
+    StopScope, StopSelection, WorkAction,
 };
 use attnx_kernel::{ConversationId, EntryId, SessionError, SubmissionProgress, TaskId};
+use futures::channel::oneshot;
 use futures::future::{Either, LocalBoxFuture, pending, select};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, Stream, StreamExt};
@@ -20,6 +21,11 @@ use crate::wire::{
 };
 
 const EVERY_TOOL: &str = "*";
+
+type ChatFuture = LocalBoxFuture<'static, Option<(Subject, View, Result<Frames, SessionError>)>>;
+type ProgramFuture = LocalBoxFuture<'static, (TaskId, ProgramView, Result<Frames, SessionError>)>;
+type ChatFutures = FuturesUnordered<ChatFuture>;
+type ProgramFutures = FuturesUnordered<ProgramFuture>;
 
 /// Works for one protocol-2 client until its lines end. Preflights `Open` (protocol, root,
 /// `after`, and every `resumeWork` cursor) before mutating the session, calling `stop_others`, or
@@ -54,17 +60,13 @@ pub async fn serve(
     state.emit_initial_skills(agent, &send).await?;
 
     let mut registry_watch = agent.watch_registry(root);
-    let mut chat_futures: FuturesUnordered<
-        LocalBoxFuture<'static, (Subject, View, Result<Frames, SessionError>)>,
-    > = FuturesUnordered::new();
-    let mut program_futures: FuturesUnordered<
-        LocalBoxFuture<'static, (TaskId, ProgramView, Result<Frames, SessionError>)>,
-    > = FuturesUnordered::new();
+    let mut chat_futures: ChatFutures = FuturesUnordered::new();
+    let mut program_futures: ProgramFutures = FuturesUnordered::new();
     let mut questions: FuturesUnordered<LocalBoxFuture<'_, Result<Vec<Message>, SessionError>>> =
         FuturesUnordered::new();
 
     for (subject, view) in state.take_initial_chat_views() {
-        chat_futures.push(drive_chat_view(subject, view));
+        state.push_chat_view(subject, view, &mut chat_futures);
     }
     for (pid, view) in state.take_initial_program_views() {
         program_futures.push(drive_program_view(pid, view));
@@ -94,7 +96,7 @@ pub async fn serve(
             enum Event {
                 Line(Option<String>),
                 Registry(Result<Option<Registry>, SessionError>),
-                Chat(Subject, View, Result<Frames, SessionError>),
+                Chat(Option<(Subject, View, Result<Frames, SessionError>)>),
                 Program(TaskId, ProgramView, Result<Frames, SessionError>),
                 Beside(Result<Vec<Message>, SessionError>),
             }
@@ -111,8 +113,8 @@ pub async fn serve(
                 match select(s1, s3).await {
                     Either::Left((Either::Left((line, _)), _)) => Event::Line(line),
                     Either::Left((Either::Right((reg, _)), _)) => Event::Registry(reg),
-                    Either::Right((Either::Left((Either::Left(((sub, v, res), _)), _)), _)) => {
-                        Event::Chat(sub, v, res)
+                    Either::Right((Either::Left((Either::Left((chat, _)), _)), _)) => {
+                        Event::Chat(chat)
                     }
                     Either::Right((Either::Left((Either::Right(((pid, v, res), _)), _)), _)) => {
                         Event::Program(pid, v, res)
@@ -178,10 +180,16 @@ pub async fn serve(
                 Event::Registry(reg) => {
                     let _ = reg?;
                     state
-                        .sync_family_and_watches(agent, &send, &mut chat_futures, &mut program_futures)
+                        .sync_family_and_watches(
+                            agent,
+                            &send,
+                            &mut chat_futures,
+                            &mut program_futures,
+                        )
                         .await?;
                 }
-                Event::Chat(subject, view, res) => {
+                Event::Chat(None) => {}
+                Event::Chat(Some((subject, view, res))) => {
                     let frames = res?;
                     let saw_end = frames.iter().any(|frame| {
                         matches!(
@@ -201,7 +209,13 @@ pub async fn serve(
                         });
                     }
                     if let Subject::Agent { agent: id } = subject {
+                        state.agent_cancels.remove(&id);
                         state.agent_cursors.insert(id, view.cursor());
+                        if view.is_caught_up_idle() {
+                            state.idle_agents.insert(id);
+                        } else {
+                            state.idle_agents.remove(&id);
+                        }
                     }
                     if saw_end {
                         state.emit_skills(agent, subject, &send).await?;
@@ -216,9 +230,10 @@ pub async fn serve(
                     if should_drop {
                         if let Subject::Agent { agent: id } = subject {
                             state.watched_agents.remove(&id);
+                            state.idle_agents.remove(&id);
                         }
                     } else {
-                        chat_futures.push(drive_chat_view(subject, view));
+                        state.push_chat_view(subject, view, &mut chat_futures);
                     }
                     if may_affect_family {
                         let conv_id = match subject {
@@ -277,12 +292,25 @@ struct ServerState {
     initial_chat_views: Vec<(Subject, View)>,
     initial_program_views: Vec<(TaskId, ProgramView)>,
     watched_agents: HashSet<ConversationId>,
+    idle_agents: HashSet<ConversationId>,
+    agent_cancels: HashMap<ConversationId, oneshot::Sender<()>>,
     watched_programs: HashSet<TaskId>,
     agent_cursors: HashMap<ConversationId, Option<EntryId>>,
     last_skills: HashMap<Subject, Vec<Skill>>,
 }
 
 impl ServerState {
+    fn push_chat_view(&mut self, subject: Subject, view: View, chat_futures: &mut ChatFutures) {
+        let cancel = match subject {
+            Subject::Agent { agent: id } => {
+                let (tx, rx) = oneshot::channel();
+                self.agent_cancels.insert(id, tx);
+                Some(rx)
+            }
+            _ => None,
+        };
+        chat_futures.push(drive_chat_view(subject, view, cancel));
+    }
     fn take_initial_chat_views(&mut self) -> Vec<(Subject, View)> {
         std::mem::take(&mut self.initial_chat_views)
     }
@@ -375,9 +403,7 @@ impl ServerState {
         agent: &Agent,
         conv_id: ConversationId,
         send: &impl Fn(Message),
-        program_futures: &mut FuturesUnordered<
-            LocalBoxFuture<'static, (TaskId, ProgramView, Result<Frames, SessionError>)>,
-        >,
+        program_futures: &mut ProgramFutures,
     ) -> Result<(), SessionError> {
         let live = agent
             .session()
@@ -478,12 +504,8 @@ impl ServerState {
         &mut self,
         agent: &Agent,
         send: &impl Fn(Message),
-        chat_futures: &mut FuturesUnordered<
-            LocalBoxFuture<'static, (Subject, View, Result<Frames, SessionError>)>,
-        >,
-        program_futures: &mut FuturesUnordered<
-            LocalBoxFuture<'static, (TaskId, ProgramView, Result<Frames, SessionError>)>,
-        >,
+        chat_futures: &mut ChatFutures,
+        program_futures: &mut ProgramFutures,
     ) -> Result<(), SessionError> {
         let (new_works, reg, live_programs) = build_family_snapshot(agent, self.root).await?;
         let mut changed = Vec::new();
@@ -510,15 +532,21 @@ impl ServerState {
             });
         }
 
-        // Attach watches for any newly-created or newly-restored active subagents and any newly
-        // launched programs across the family, reusing the snapshot already read above.
+        // Attach watches for any newly-created or newly-restored active subagents and cancel
+        // watches for idle agents that became terminal (refused bind or archived while idle).
         for (&id, rec) in &reg.agents {
-            let terminal =
-                rec.archived || matches!(rec.binding, AgentBindingState::Refused { .. });
-            if !terminal && self.watched_agents.insert(id) {
+            let terminal = rec.archived || matches!(rec.binding, AgentBindingState::Refused { .. });
+            if terminal {
+                if self.idle_agents.remove(&id) {
+                    self.watched_agents.remove(&id);
+                    if let Some(cancel) = self.agent_cancels.remove(&id) {
+                        let _ = cancel.send(());
+                    }
+                }
+            } else if self.watched_agents.insert(id) {
                 let cursor = self.agent_cursors.get(&id).copied().flatten();
                 let view = View::open(agent.conversation(id), cursor).await?;
-                chat_futures.push(drive_chat_view(Subject::Agent { agent: id }, view));
+                self.push_chat_view(Subject::Agent { agent: id }, view, chat_futures);
                 if matches!(rec.binding, AgentBindingState::Bound { .. }) {
                     self.emit_skills(agent, Subject::Agent { agent: id }, send)
                         .await?;
@@ -562,18 +590,27 @@ fn frames_may_affect_family(frames: &[Frame]) -> bool {
 fn drive_chat_view(
     subject: Subject,
     mut view: View,
-) -> LocalBoxFuture<'static, (Subject, View, Result<Frames, SessionError>)> {
+    cancel: Option<oneshot::Receiver<()>>,
+) -> ChatFuture {
     async move {
-        let res = view.next().await;
-        (subject, view, res)
+        let Some(rx) = cancel else {
+            let res = view.next().await;
+            return Some((subject, view, res));
+        };
+        let res = {
+            let next = pin!(view.next());
+            let cancel = pin!(rx);
+            match select(next, cancel).await {
+                Either::Left((res, _)) => Some(res),
+                Either::Right((_, _)) => None,
+            }
+        };
+        res.map(|res| (subject, view, res))
     }
     .boxed_local()
 }
 
-fn drive_program_view(
-    pid: TaskId,
-    mut view: ProgramView,
-) -> LocalBoxFuture<'static, (TaskId, ProgramView, Result<Frames, SessionError>)> {
+fn drive_program_view(pid: TaskId, mut view: ProgramView) -> ProgramFuture {
     async move {
         let res = view.next().await;
         (pid, view, res)
@@ -594,7 +631,6 @@ async fn open(
         setup,
         main_actor,
         resume_work,
-        policy: _,
     } = read(line)?
     else {
         return rejected("the first message must be open");
@@ -607,14 +643,15 @@ async fn open(
     // cursor BEFORE any mutation (`fork`, `configure`, `stop_others`, or starting tasks).
     let mut root_chat = conversation.map_or_else(|| agent.root(), |id| agent.conversation(id));
     let root_id = root_chat.id();
-    let lost = |conv: ConversationId, at: Option<EntryId>, subject: Option<Subject>, what: String| {
-        send(Message::Lost {
-            conversation: conv,
-            after: at,
-            subject,
-        });
-        rejected(format!("the session does not hold {what}"))
-    };
+    let lost =
+        |conv: ConversationId, at: Option<EntryId>, subject: Option<Subject>, what: String| {
+            send(Message::Lost {
+                conversation: conv,
+                after: at,
+                subject,
+            });
+            rejected(format!("the session does not hold {what}"))
+        };
 
     let conv_rec = agent
         .session()
@@ -667,7 +704,11 @@ async fn open(
         .await?
         .unwrap_or_default();
 
-    for Cursor { subject, after: cur } in resume_work {
+    for Cursor {
+        subject,
+        after: cur,
+    } in resume_work
+    {
         if !seen_subjects.insert(subject) {
             return rejected("resumeWork contains a duplicate subject");
         }
@@ -719,9 +760,12 @@ async fn open(
                         format!("program {pid} under root {root_id}"),
                     );
                 }
-                let view =
-                    ProgramView::open(agent.conversation(info.conversation), info.clone(), Some(cur))
-                        .await?;
+                let view = ProgramView::open(
+                    agent.conversation(info.conversation),
+                    info.clone(),
+                    Some(cur),
+                )
+                .await?;
                 if !view.is_after(cur) {
                     return lost(
                         info.conversation,
@@ -767,16 +811,14 @@ async fn open(
             if watched_agents.contains(&id) {
                 continue;
             }
-            let terminal =
-                rec.archived || matches!(rec.binding, AgentBindingState::Refused { .. });
+            let terminal = rec.archived || matches!(rec.binding, AgentBindingState::Refused { .. });
             let live = agent
                 .session()
                 .snapshot::<Live>(id)
                 .await?
                 .unwrap_or_default();
-            let has_live = live.run.is_some()
-                || !live.background.is_empty()
-                || !live.programs.is_empty();
+            let has_live =
+                live.run.is_some() || !live.background.is_empty() || !live.programs.is_empty();
             if !terminal || has_live {
                 let view = View::open(agent.conversation(id), None).await?;
                 watched_agents.insert(id);
@@ -802,8 +844,7 @@ async fn open(
                     && watched_programs.insert(prog.task)
                     && let Some(info) = agent.program_task(prog.task).await?
                 {
-                    let view =
-                        ProgramView::open(agent.conversation(conv_id), info, None).await?;
+                    let view = ProgramView::open(agent.conversation(conv_id), info, None).await?;
                     initial_program_views.push((prog.task, view));
                 }
             }
@@ -817,6 +858,8 @@ async fn open(
         initial_chat_views,
         initial_program_views,
         watched_agents,
+        idle_agents: HashSet::new(),
+        agent_cancels: HashMap::new(),
         watched_programs,
         agent_cursors,
         last_skills: HashMap::new(),
@@ -834,12 +877,8 @@ async fn handle_bind(
     anchor: Option<String>,
     refusal: Option<String>,
     send: &impl Fn(Message),
-    chat_futures: &mut FuturesUnordered<
-        LocalBoxFuture<'static, (Subject, View, Result<Frames, SessionError>)>,
-    >,
-    program_futures: &mut FuturesUnordered<
-        LocalBoxFuture<'static, (TaskId, ProgramView, Result<Frames, SessionError>)>,
-    >,
+    chat_futures: &mut ChatFutures,
+    program_futures: &mut ProgramFutures,
 ) -> Result<(), SessionError> {
     let subject = Subject::Agent { agent: agent_id };
     if cmd_root != state.root {
@@ -935,12 +974,8 @@ async fn handle_work<'a>(
     request: String,
     op: Operation,
     send: &impl Fn(Message),
-    chat_futures: &mut FuturesUnordered<
-        LocalBoxFuture<'static, (Subject, View, Result<Frames, SessionError>)>,
-    >,
-    program_futures: &mut FuturesUnordered<
-        LocalBoxFuture<'static, (TaskId, ProgramView, Result<Frames, SessionError>)>,
-    >,
+    chat_futures: &mut ChatFutures,
+    program_futures: &mut ProgramFutures,
 ) -> Result<Option<LocalBoxFuture<'a, Result<Vec<Message>, SessionError>>>, SessionError> {
     let reject = |why: String| {
         send(Message::Receipt {
@@ -971,7 +1006,10 @@ async fn handle_work<'a>(
                 .await?
                 .unwrap_or_default();
             if !reg.agents.contains_key(&id) {
-                reject(format!("agent {id} is not registered under root {}", state.root));
+                reject(format!(
+                    "agent {id} is not registered under root {}",
+                    state.root
+                ));
                 return Ok(None);
             }
             (id, None)
@@ -1181,25 +1219,69 @@ async fn handle_work<'a>(
                     return Ok(None);
                 }
             };
-            let expected_primary_run = expected
-                .iter()
-                .find(|entry| entry.subject == subject)
-                .and_then(|entry| entry.run);
+            let reg = agent
+                .session()
+                .snapshot::<Registry>(state.root)
+                .await?
+                .unwrap_or_default();
+            let mut expected_targets = Vec::with_capacity(expected.len());
+            for entry in expected {
+                match entry.subject {
+                    Subject::Main => {
+                        expected_targets.push(ExpectedStopTarget::Conversation {
+                            conversation: state.root,
+                            run: entry.run,
+                        });
+                    }
+                    Subject::Agent { agent: id } => {
+                        if !reg.agents.contains_key(&id) {
+                            reject(format!(
+                                "expected agent {id} is not registered under root {}",
+                                state.root
+                            ));
+                            return Ok(None);
+                        }
+                        expected_targets.push(ExpectedStopTarget::Conversation {
+                            conversation: id,
+                            run: entry.run,
+                        });
+                    }
+                    Subject::Program { program: pid } => {
+                        let Some(info) = agent.program_task(pid).await? else {
+                            if entry.run.is_none() {
+                                continue;
+                            }
+                            reject(format!("expected program {pid} does not exist"));
+                            return Ok(None);
+                        };
+                        if agent.root_of(info.conversation).await? != state.root {
+                            reject(format!(
+                                "expected program {pid} does not belong to root {}",
+                                state.root
+                            ));
+                            return Ok(None);
+                        }
+                        expected_targets.push(ExpectedStopTarget::Program {
+                            conversation: info.conversation,
+                            program: pid,
+                            run: entry.run,
+                        });
+                    }
+                }
+            }
             WorkAction::StopGroup {
                 selection: StopSelection {
                     scope: stop_scope,
                     agents: selected,
                 },
-                expected_primary_run,
+                expected: expected_targets,
             }
         }
         Operation::PreviewStop { .. } | Operation::AskBeside { .. } => unreachable!(),
     };
 
     let key = format!("{}:{request}", subject.receipt_key());
-    let (receipt, outcome) = agent
-        .execute_work(state.root, key, fp, action)
-        .await?;
+    let (receipt, outcome) = agent.execute_work(state.root, key, fp, action).await?;
 
     send(Message::Receipt {
         root: state.root,
@@ -1321,7 +1403,14 @@ async fn build_family(
 async fn build_family_snapshot(
     agent: &Agent,
     root: ConversationId,
-) -> Result<(BTreeMap<Subject, Work>, Registry, Vec<(ConversationId, TaskId)>), SessionError> {
+) -> Result<
+    (
+        BTreeMap<Subject, Work>,
+        Registry,
+        Vec<(ConversationId, TaskId)>,
+    ),
+    SessionError,
+> {
     let mut works = BTreeMap::new();
     let mut live_programs = Vec::new();
     let reg = agent
@@ -1391,9 +1480,10 @@ fn work_for_registered_agent(
     settings: &Settings,
 ) -> Work {
     let (session, bind_override) = match &rec.binding {
-        AgentBindingState::Pending { request, .. } => {
-            (None, Some((WorkPhase::Binding, Some(request.clone()), None)))
-        }
+        AgentBindingState::Pending { request, .. } => (
+            None,
+            Some((WorkPhase::Binding, Some(request.clone()), None)),
+        ),
         AgentBindingState::Bound { session, .. } => (session.clone(), None),
         AgentBindingState::Refused { reason } => {
             (None, Some((WorkPhase::Refused, None, Some(reason.clone()))))
@@ -1634,7 +1724,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(chunk[4 * i..4 * i + 4].try_into().unwrap());

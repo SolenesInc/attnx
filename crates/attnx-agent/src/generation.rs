@@ -276,9 +276,7 @@ impl Generation {
                 )
                 .await
             }
-            StopReason::Error => {
-                self.failed(run, this, message, remedy, attempt_usage).await
-            }
+            StopReason::Error => self.failed(run, this, message, remedy, attempt_usage).await,
             StopReason::ToolUse => self.call_tools(run, message, attempt_usage).await,
             _ => self.answered(run, message, attempt_usage).await,
         }

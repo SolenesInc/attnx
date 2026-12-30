@@ -59,7 +59,7 @@ fn one_key_offers_both_prefixes_last_and_never_chooses_them() {
     let mut client = open(&folder, &service, json!({"cwd": folder.path()}));
     let lines = client.until(is_idle);
     let opened = lines.iter().find(|line| line["type"] == "opened").unwrap();
-    assert_eq!(opened["protocol"], 1);
+    assert_eq!(opened["protocol"], attnx_protocol::VERSION);
     let mut providers: Vec<_> = opened["models"]
         .as_array()
         .unwrap()
@@ -131,7 +131,7 @@ fn translated_responses_return_reasoning_and_an_image_only_to_the_right_plan() {
             .any(|part| part["type"] == "input_image")
     );
 
-    client.send(json!({"type":"configure", "setup":setup(&folder, "opencode", model)}));
+    client.configure(setup(&folder, "opencode", model));
     ask(&mut client, "r2", "Are you sure?");
     assert_eq!(session(&service, "/openai/v1/responses"), conversation);
     let third = service.requests.recv().unwrap();
@@ -206,7 +206,7 @@ fn messages_keep_signed_thinking_and_observe_the_output_limit() {
 
     let mut next = setup(&folder, "opencode", "claude-haiku-4-5");
     next["instructions"] = json!("New setup");
-    client.send(json!({"type":"configure", "setup":next}));
+    client.configure(next);
     ask(&mut client, "r2", "Try again");
     let third = service.requests.recv().unwrap();
     assert_eq!(third["max_tokens"], 64_000);
@@ -217,7 +217,7 @@ fn messages_keep_signed_thinking_and_observe_the_output_limit() {
     assert!(!third.to_string().contains("\"signed\""));
 
     let opus = setup(&folder, "opencode", "claude-opus-4-5");
-    client.send(json!({"type":"configure", "setup":opus}));
+    client.configure(opus);
     ask(&mut client, "r3", "And again");
     let fourth = service.requests.recv().unwrap();
     assert!(fourth.get("thinking").is_none());
@@ -241,7 +241,7 @@ fn go_reads_the_conversation_from_its_cache_for_a_summary() {
     client.until(is_idle);
     ask(&mut client, "r1", "One");
     ask(&mut client, "r2", "Two");
-    client.send(json!({"type":"compact", "request":"r3"}));
+    client.work_main("r3", json!({"op": "compact"}));
     let lines = client.until(is_idle);
     assert!(lines.iter().any(|line| line["item"]["end"] == "compacted"));
     let path = "/go/openai/v1/responses";

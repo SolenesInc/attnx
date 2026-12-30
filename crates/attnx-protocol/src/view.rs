@@ -25,7 +25,10 @@ pub(crate) struct View {
     watch: Watch<Live>,
     /// When the live state is worth another look, though it is the same.
     look_at: Option<u64>,
+    /// Last conversation-owned entry ID emitted to the client (excludes program-owned entries).
     after: Option<EntryId>,
+    /// Last entry ID scanned on `chat` (includes skipped program-owned entries).
+    scan_after: Option<EntryId>,
     /// The items that can still change, as the client has them.
     shown: IndexMap<String, Item>,
     /// The attempt at an answer that is shown last.
@@ -59,6 +62,7 @@ impl View {
             look_at: None,
             chat,
             after: None,
+            scan_after: None,
             shown: IndexMap::new(),
             attempt: None,
             is_first_look: true,
@@ -71,6 +75,7 @@ impl View {
         if let Some(after) = after {
             let entries = view.chat.entries(None).await?.into_iter();
             for entry in entries.take_while(|entry| entry.id <= after) {
+                view.scan_after = Some(entry.id);
                 view.entry(entry, None, &mut Frames::new())?;
             }
         }
@@ -115,9 +120,16 @@ impl View {
                 None => self.chat.watch().next().await?,
             };
             let live = live.unwrap_or_default();
-            let entries = self.chat.entries(self.after).await?;
+            let entries = self.chat.entries(self.scan_after).await?;
+            let own_entries: Vec<EntryRecord> = entries
+                .into_iter()
+                .filter(|entry| {
+                    self.scan_after = Some(entry.id);
+                    !is_program_owned(entry)
+                })
+                .collect();
             let mut lines = Frames::new();
-            if entries.is_empty() {
+            if own_entries.is_empty() {
                 self.learn_nested(&live).await?;
                 self.look(&live, &mut lines);
                 self.caught_up_idle = live.run.is_none()
@@ -127,7 +139,7 @@ impl View {
             } else {
                 self.caught_up_idle = false;
                 let mut nested = HashMap::new();
-                for entry in &entries {
+                for entry in &own_entries {
                     if let Some(Note::Nested {
                         task,
                         program: None,
@@ -139,7 +151,7 @@ impl View {
                 }
                 let before_after = self.after;
                 // They can be newer than the live state, which waits for the next look.
-                for entry in entries {
+                for entry in own_entries {
                     let is_message = matches!(Note::of(&entry), Some(Note::Input { .. }));
                     if let (true, Some(after)) = (is_message && !lines.is_empty(), self.after) {
                         lines.push(Frame::Position { after });
@@ -229,27 +241,21 @@ impl View {
         nested: Option<NestedCall>,
         lines: &mut Frames,
     ) -> Result<(), SessionError> {
+        if is_program_owned(&entry) {
+            return Ok(());
+        }
         self.after = Some(entry.id);
         let note = Note::of(&entry);
-        match &note {
-            // Program-owned entries live on each program's independent ProgramView stream,
-            // never on the outer conversation stream (F6 / views.txt).
-            Some(
-                Note::ProgramStart { .. }
-                | Note::ProgramMoved { .. }
-                | Note::ProgramEnd { .. }
-                | Note::Nested {
-                    program: Some(_), ..
-                },
-            ) => return Ok(()),
-            Some(Note::Usage(usage)) => {
+        if let Some(Note::Usage(usage)) = &note {
+            // Only emit durable usage for model calls committed on this conversation itself,
+            // never pre-fork parent entries inherited by a forked subagent or forked root.
+            if entry.conversation_id == self.chat.id() {
                 lines.push(Frame::UsageRecord {
                     id: entry.id,
                     usage: usage.clone(),
                 });
-                return Ok(());
             }
-            _ => {}
+            return Ok(());
         }
         if let (
             Some(Note::Nested {
@@ -503,4 +509,19 @@ pub(crate) fn end_of(text: &str) -> &str {
         start += 1;
     }
     &text[start..]
+}
+
+fn is_program_owned(entry: &EntryRecord) -> bool {
+    matches!(
+        Note::of(entry),
+        Some(
+            Note::ProgramStart { .. }
+                | Note::ProgramMoved { .. }
+                | Note::ProgramEnd { .. }
+                | Note::Nested {
+                    program: Some(_),
+                    ..
+                }
+        )
+    )
 }

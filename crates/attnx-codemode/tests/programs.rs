@@ -3176,20 +3176,22 @@ fn stop_with_agents_returns_withdrawn_queued_messages_per_conversation() {
         .unwrap();
     let result = lab
         .machine
-        .run(lab.agent.stop_with_agents(StopSelection {
-            scope: StopScope::Turn {
-                conversation: main_id,
-            },
-            agents: preview
-                .agents
-                .into_iter()
-                .map(|a| ConfirmedAgentStop {
-                    conversation: a.conversation,
-                    operation: a.operation,
-                    allow_shared: false,
-                })
-                .collect(),
-        }))
+        .run(
+            lab.agent.stop_with_agents(StopSelection {
+                scope: StopScope::Turn {
+                    conversation: main_id,
+                },
+                agents: preview
+                    .agents
+                    .into_iter()
+                    .map(|a| ConfirmedAgentStop {
+                        conversation: a.conversation,
+                        operation: a.operation,
+                        allow_shared: false,
+                    })
+                    .collect(),
+            }),
+        )
         .unwrap();
     lab.machine.work();
     assert!(result.stopped_primary);
@@ -3254,18 +3256,20 @@ fn stop_with_agents_returns_withdrawn_queued_messages_per_conversation() {
         .unwrap();
     let result = lab
         .machine
-        .run(lab.agent.stop_with_agents(StopSelection {
-            scope: StopScope::Family { root: main_id },
-            agents: preview
-                .agents
-                .into_iter()
-                .map(|a| ConfirmedAgentStop {
-                    conversation: a.conversation,
-                    operation: a.operation,
-                    allow_shared: true,
-                })
-                .collect(),
-        }))
+        .run(
+            lab.agent.stop_with_agents(StopSelection {
+                scope: StopScope::Family { root: main_id },
+                agents: preview
+                    .agents
+                    .into_iter()
+                    .map(|a| ConfirmedAgentStop {
+                        conversation: a.conversation,
+                        operation: a.operation,
+                        allow_shared: true,
+                    })
+                    .collect(),
+            }),
+        )
         .unwrap();
     lab.machine.work();
     assert!(result.stopped_primary);
@@ -3276,7 +3280,10 @@ fn stop_with_agents_returns_withdrawn_queued_messages_per_conversation() {
         .expect("Family stop must return withdrawn queued messages for main");
     assert_eq!(main_withdrawn.len(), 1);
     assert_eq!(main_withdrawn[0].id, main_q);
-    assert_eq!(main_withdrawn[0].request_id.as_deref(), Some("req-fam-main"));
+    assert_eq!(
+        main_withdrawn[0].request_id.as_deref(),
+        Some("req-fam-main")
+    );
     let worker_withdrawn = result
         .withdrawn
         .get(&worker)

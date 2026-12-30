@@ -173,12 +173,7 @@ impl ProgramView {
         Ok(())
     }
 
-    fn apply_entry(
-        &mut self,
-        entry: EntryRecord,
-        nested: Option<NestedCall>,
-        lines: &mut Frames,
-    ) {
+    fn apply_entry(&mut self, entry: EntryRecord, nested: Option<NestedCall>, lines: &mut Frames) {
         self.after = Some(entry.id);
         match Note::of(&entry) {
             Some(Note::ProgramStart {

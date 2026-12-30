@@ -581,7 +581,11 @@ fn bash_overrides_and_strips_attn_terminal_and_session_env_per_call() {
         (
             "default",
             vec![
-                whole([called("b1", "bash", json!({"command": probe_cmd("main-direct")}))]),
+                whole([called(
+                    "b1",
+                    "bash",
+                    json!({"command": probe_cmd("main-direct")}),
+                )]),
                 whole([called("b2", "codemode", json!({"code": cm_code}))]),
                 whole([called(
                     "b3",
@@ -605,14 +609,22 @@ fn bash_overrides_and_strips_attn_terminal_and_session_env_per_call() {
         (
             "SUB_WITH_ANCHOR",
             vec![
-                whole([called("sa1", "bash", json!({"command": probe_cmd("sub-anchored")}))]),
+                whole([called(
+                    "sa1",
+                    "bash",
+                    json!({"command": probe_cmd("sub-anchored")}),
+                )]),
                 whole([said("Sub A done.")]),
             ],
         ),
         (
             "SUB_NO_ANCHOR",
             vec![
-                whole([called("sb1", "bash", json!({"command": probe_cmd("sub-unanchored")}))]),
+                whole([called(
+                    "sb1",
+                    "bash",
+                    json!({"command": probe_cmd("sub-unanchored")}),
+                )]),
                 whole([said("Sub B done.")]),
             ],
         ),
@@ -694,11 +706,26 @@ fn bash_overrides_and_strips_attn_terminal_and_session_env_per_call() {
 
     let log = fs::read_to_string(folder.path().join("env.log")).unwrap();
     let lines: Vec<&str> = log.lines().collect();
-    assert!(lines.contains(&"main-direct:term=term-main:sess=UNSET"), "{lines:?}");
-    assert!(lines.contains(&"main-cm:term=term-main:sess=UNSET"), "{lines:?}");
-    assert!(lines.contains(&"main-bg:term=term-main:sess=UNSET"), "{lines:?}");
-    assert!(lines.contains(&"sub-anchored:term=term-a:sess=UNSET"), "{lines:?}");
-    assert!(lines.contains(&"sub-unanchored:term=UNSET:sess=UNSET"), "{lines:?}");
+    assert!(
+        lines.contains(&"main-direct:term=term-main:sess=UNSET"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"main-cm:term=term-main:sess=UNSET"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"main-bg:term=term-main:sess=UNSET"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"sub-anchored:term=term-a:sess=UNSET"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"sub-unanchored:term=UNSET:sess=UNSET"),
+        "{lines:?}"
+    );
 }
 
 #[test]
@@ -771,12 +798,15 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
         setup_a.clone(),
         json!({"mainActor": {"session": "sess-main", "anchor": "term-main"}}),
     );
-    record_out(&mut transcript, client.until_raw(|m| {
-        m["type"] == "stream"
-            && m["subject"] == json!({"main": true})
-            && m["frame"]["type"] == "status"
-            && m["frame"]["working"] == false
-    }));
+    record_out(
+        &mut transcript,
+        client.until_raw(|m| {
+            m["type"] == "stream"
+                && m["subject"] == json!({"main": true})
+                && m["frame"]["type"] == "status"
+                && m["frame"]["working"] == false
+        }),
+    );
 
     // Submit turn 1 on main.
     let submit_cmd = json!({
@@ -891,11 +921,14 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
     });
     transcript.push(json!({"dir": "client", "msg": cfg_worker}));
     client.send(cfg_worker);
-    let cleared = record_out(&mut transcript, client.until_raw(|m| {
-        m["type"] == "stream"
-            && m["subject"] == json!({"agent": worker_id})
-            && m["frame"]["type"] == "skills"
-    }));
+    let cleared = record_out(
+        &mut transcript,
+        client.until_raw(|m| {
+            m["type"] == "stream"
+                && m["subject"] == json!({"agent": worker_id})
+                && m["frame"]["type"] == "skills"
+        }),
+    );
     assert_eq!(cleared.last().unwrap()["frame"]["skills"], json!([]));
 
     // Clean close of attnx serve while both program hold and worker hold are active.
@@ -915,7 +948,10 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
         ],
     });
     let mut client2 = Client::open_with(&mut command2, &saved_main_after, setup_a, reopen_extra);
-    record_out(&mut transcript, client2.until_raw(|m| m["type"] == "family" && m["full"] == true));
+    record_out(
+        &mut transcript,
+        client2.until_raw(|m| m["type"] == "family" && m["full"] == true),
+    );
 
     // Allow the preserved program hold AND worker hold on the resumed process!
     let (worker_call, worker_task) = worker_hold.unwrap();
