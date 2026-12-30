@@ -1839,3 +1839,88 @@ fn whole_family_close_and_resume_preserves_holds_and_queued_input() {
         "sub did not preserve queued message across close/resume: {sub_texts:?}"
     );
 }
+
+/// Streaming text deltas on one conversation while 8 subagents are registered must not trigger
+/// per-delta `Family` rebuilds or emit spurious `Family` messages.
+#[test]
+fn streaming_text_deltas_with_many_agents_skip_family_rebuilds() {
+    use std::time::Instant;
+
+    let mut default_turns = Vec::new();
+    let mut routes: Vec<(&'static str, Vec<Turn>)> = Vec::new();
+    let names = [
+        ("w1", "W1_INIT"),
+        ("w2", "W2_INIT"),
+        ("w3", "W3_INIT"),
+        ("w4", "W4_INIT"),
+        ("w5", "W5_INIT"),
+        ("w6", "W6_INIT"),
+        ("w7", "W7_INIT"),
+        ("w8", "W8_INIT"),
+    ];
+    for (i, (name, marker)) in names.iter().enumerate() {
+        default_turns.push(turn_call(
+            &format!("sp-{i}"),
+            "agent",
+            json!({"action": "spawn", "name": name, "task": marker}),
+        ));
+        routes.push((marker, vec![turn_text("ready")]));
+    }
+    default_turns.push(turn_text("All 8 spawned."));
+    // Room for subagent report turns if any fire before our streaming turn:
+    for _ in 0..8 {
+        default_turns.push(turn_text("Noted."));
+    }
+    // Now a streaming turn with 100 separate text chunks!
+    let mut streamed = Turn::default();
+    for i in 0..100 {
+        streamed = streamed.and_say(&format!("chunk-{i} "));
+    }
+    default_turns.push(streamed);
+    routes.push(("default", default_turns));
+
+    let model = RoutedModel::new(routes);
+    let rig = Rig::start(Machine::new(), model, AgentBinding::Immediate, None);
+    rig.open(json!({}));
+    let root = rig.client.borrow().root.unwrap();
+
+    // Spawn all 8 subagents and let them settle.
+    rig.work(
+        root,
+        Subject::Main,
+        "spawn-all",
+        json!({"op": "submit", "content": [{"type": "text", "text": "spawn 8"}]}),
+    );
+    assert_eq!(rig.client.borrow().agents().len(), 8);
+
+    // Measure the 100-chunk streaming turn on main while all 8 subagents exist in the family.
+    let family_before = rig
+        .client
+        .borrow()
+        .messages
+        .iter()
+        .filter(|m| matches!(m, Message::Family { .. }))
+        .count();
+    let started = Instant::now();
+    rig.work(
+        root,
+        Subject::Main,
+        "stream-100",
+        json!({"op": "submit", "content": [{"type": "text", "text": "stream 100 chunks"}]}),
+    );
+    let elapsed = started.elapsed();
+
+    let family_after = rig
+        .client
+        .borrow()
+        .messages
+        .iter()
+        .filter(|m| matches!(m, Message::Family { .. }))
+        .count();
+    let delta_family_msgs = family_after - family_before;
+    // Only the working->idle transitions (at most a handful, NOT 100+ per-chunk rebuilds).
+    assert!(
+        delta_family_msgs <= 4,
+        "expected <= 4 Family updates for a 100-chunk stream with 8 agents, got {delta_family_msgs} in {elapsed:?}"
+    );
+}

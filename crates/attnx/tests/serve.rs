@@ -563,3 +563,419 @@ fn a_client_hears_of_the_skills_and_updates_when_they_change() {
     client.commands.take();
     assert!(client.attnx.wait().unwrap().success());
 }
+
+#[test]
+fn bash_overrides_and_strips_attn_terminal_and_session_env_per_call() {
+    let folder = tempfile::tempdir().unwrap();
+    let probe_cmd = |tag: &str| {
+        format!(
+            "printf '{tag}:term=%s:sess=%s\\n' \"${{ATTN_TERMINAL_ID-UNSET}}\" \"${{ATTN_SESSION_ID-UNSET}}\" >> env.log"
+        )
+    };
+    let cm_code = format!(
+        "await tools.bash({{command: {}}}); return 'ok';",
+        json!(probe_cmd("main-cm"))
+    );
+
+    let service = Service::routed([
+        (
+            "default",
+            vec![
+                whole([called("b1", "bash", json!({"command": probe_cmd("main-direct")}))]),
+                whole([called("b2", "codemode", json!({"code": cm_code}))]),
+                whole([called(
+                    "b3",
+                    "bash",
+                    json!({"command": probe_cmd("main-bg"), "background": true}),
+                )]),
+                whole([called(
+                    "s1",
+                    "agent",
+                    json!({"action": "spawn", "name": "with-anchor", "task": "SUB_WITH_ANCHOR", "once": true}),
+                )]),
+                whole([called(
+                    "s2",
+                    "agent",
+                    json!({"action": "spawn", "name": "no-anchor", "task": "SUB_NO_ANCHOR", "once": true}),
+                )]),
+                whole([said("Env probe finished.")]),
+                whole([said("Background noted.")]),
+            ],
+        ),
+        (
+            "SUB_WITH_ANCHOR",
+            vec![
+                whole([called("sa1", "bash", json!({"command": probe_cmd("sub-anchored")}))]),
+                whole([said("Sub A done.")]),
+            ],
+        ),
+        (
+            "SUB_NO_ANCHOR",
+            vec![
+                whole([called("sb1", "bash", json!({"command": probe_cmd("sub-unanchored")}))]),
+                whole([said("Sub B done.")]),
+            ],
+        ),
+    ]);
+
+    let mut command = Client::command(&folder, &service);
+    // Inherit stale ambient env vars on the attnx process to prove per-call override AND strip!
+    command
+        .env("ATTN_SESSION_ID", "stale-sess")
+        .env("ATTN_TERMINAL_ID", "stale-term");
+    let setup = json!({
+        "cwd": folder.path(),
+        "freeTools": ["*"],
+    });
+    let mut client = Client::open_with(
+        &mut command,
+        &Value::Null,
+        setup,
+        json!({"mainActor": {"session": "sess-main", "anchor": "term-main"}}),
+    );
+    client.until(is_idle);
+    client.ask("r1", "probe env");
+
+    // Bind subagent A WITH an anchor.
+    let bind_a = client
+        .until_raw(|m| {
+            m["type"] == "family"
+                && m["changed"].as_array().is_some_and(|list| {
+                    list.iter()
+                        .any(|w| w["phase"] == "binding" && w["title"] == "with-anchor")
+                })
+        })
+        .pop()
+        .unwrap();
+    let wa = bind_a["changed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["phase"] == "binding" && w["title"] == "with-anchor")
+        .unwrap();
+    client.send(json!({
+        "type": "bind",
+        "root": client.root,
+        "agent": wa["subject"]["agent"],
+        "request": wa["bindRequest"],
+        "session": "sess-a",
+        "anchor": "term-a",
+    }));
+
+    // Bind subagent B WITHOUT an anchor (must strip ATTN_TERMINAL_ID, never fall back!).
+    let bind_b = client
+        .until_raw(|m| {
+            m["type"] == "family"
+                && m["changed"].as_array().is_some_and(|list| {
+                    list.iter()
+                        .any(|w| w["phase"] == "binding" && w["title"] == "no-anchor")
+                })
+        })
+        .pop()
+        .unwrap();
+    let wb = bind_b["changed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["phase"] == "binding" && w["title"] == "no-anchor")
+        .unwrap();
+    client.send(json!({
+        "type": "bind",
+        "root": client.root,
+        "agent": wb["subject"]["agent"],
+        "request": wb["bindRequest"],
+        "session": "sess-b",
+    }));
+
+    client.until(|m| m["item"] == json!({"kind": "text", "text": "Env probe finished."}));
+    client.until(is_idle);
+    client.commands.take();
+    assert!(client.attnx.wait().unwrap().success());
+
+    let log = fs::read_to_string(folder.path().join("env.log")).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(lines.contains(&"main-direct:term=term-main:sess=UNSET"), "{lines:?}");
+    assert!(lines.contains(&"main-cm:term=term-main:sess=UNSET"), "{lines:?}");
+    assert!(lines.contains(&"main-bg:term=term-main:sess=UNSET"), "{lines:?}");
+    assert!(lines.contains(&"sub-anchored:term=term-a:sess=UNSET"), "{lines:?}");
+    assert!(lines.contains(&"sub-unanchored:term=UNSET:sess=UNSET"), "{lines:?}");
+}
+
+#[test]
+fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::create_dir_all(folder.path().join("repo-a/.agents/skills/alpha")).unwrap();
+    fs::write(
+        folder.path().join("repo-a/.agents/skills/alpha/SKILL.md"),
+        "---\ndescription: Alpha skill\n---\nSteps.\n",
+    )
+    .unwrap();
+    fs::create_dir_all(folder.path().join("repo-empty")).unwrap();
+
+    let service = Service::routed([
+        (
+            "default",
+            vec![
+                whole([called(
+                    "p1",
+                    "codemode",
+                    json!({
+                        "code": "const r = await tools.bash({command: 'echo prog-hello'}); return r.output.trim();",
+                        "background": true,
+                        "description": "Say hello from program"
+                    }),
+                )]),
+                whole([called(
+                    "a1",
+                    "agent",
+                    json!({"action": "spawn", "name": "worker", "task": "WORKER_PROTO2"}),
+                )]),
+                whole([said("Main turn 1 done.")]),
+                whole([said("Main noted worker/program.")]),
+                whole([said("Main noted second report.")]),
+            ],
+        ),
+        (
+            "WORKER_PROTO2",
+            vec![
+                whole([called("w1", "bash", json!({"command": "echo sub-hello"}))]),
+                whole([said("Worker turn 1 done.")]),
+                whole([said("Worker resumed turn 2.")]),
+            ],
+        ),
+    ]);
+
+    let mut transcript: Vec<Value> = Vec::new();
+    let record_out = |transcript: &mut Vec<Value>, msgs: Vec<Value>| -> Vec<Value> {
+        for m in &msgs {
+            transcript.push(json!({"dir": "server", "msg": m}));
+        }
+        msgs
+    };
+
+    let setup_a = json!({
+        "cwd": folder.path().join("repo-a"),
+        "freeTools": ["codemode", "agent"],
+    });
+    let mut command = Client::command(&folder, &service);
+    let open_cmd = json!({
+        "type": "open",
+        "protocol": attnx_protocol::VERSION,
+        "mainActor": {"session": "sess-main", "anchor": "term-main"},
+        "setup": setup_a,
+    });
+    transcript.push(json!({"dir": "client", "msg": open_cmd}));
+    let mut client = Client::open_with(
+        &mut command,
+        &Value::Null,
+        setup_a.clone(),
+        json!({"mainActor": {"session": "sess-main", "anchor": "term-main"}}),
+    );
+    record_out(&mut transcript, client.until_raw(|m| {
+        m["type"] == "stream"
+            && m["subject"] == json!({"main": true})
+            && m["frame"]["type"] == "status"
+            && m["frame"]["working"] == false
+    }));
+
+    // Submit turn 1 on main.
+    let submit_cmd = json!({
+        "type": "work",
+        "root": client.root,
+        "subject": {"main": true},
+        "request": "req-main-1",
+        "op": "submit",
+        "content": [{"type": "text", "text": "Launch program and worker"}],
+    });
+    transcript.push(json!({"dir": "client", "msg": submit_cmd}));
+    client.send(submit_cmd);
+
+    // Wait for BOTH the program's nested bash hold AND the worker's binding request.
+    let mut prog_hold: Option<(u64, String, u64)> = None;
+    let mut worker_bind: Option<(u64, String)> = None;
+    let mut saw_usage_record = false;
+    let mut prog_after = Value::Null;
+    while prog_hold.is_none() || worker_bind.is_none() {
+        let msgs = record_out(&mut transcript, client.until_raw(|_| true));
+        for m in msgs {
+            if m["type"] == "stream" && m["frame"]["type"] == "usageRecord" {
+                saw_usage_record = true;
+            }
+            if m["type"] == "stream"
+                && m["frame"]["type"] == "position"
+                && m["subject"]["program"].is_u64()
+            {
+                prog_after = m["frame"]["after"].clone();
+            }
+            if m["type"] == "family"
+                && let Some(changed) = m["changed"].as_array()
+            {
+                for w in changed {
+                    if let Some(pid) = w["subject"]["program"].as_u64()
+                        && let Some(hold) = w["holds"].as_array().and_then(|h| h.first())
+                    {
+                        prog_hold = Some((
+                            pid,
+                            hold["call"].as_str().unwrap().to_owned(),
+                            hold["task"].as_u64().unwrap(),
+                        ));
+                    }
+                    if let Some(aid) = w["subject"]["agent"].as_u64()
+                        && w["phase"] == "binding"
+                        && let Some(req) = w["bindRequest"].as_str()
+                    {
+                        worker_bind = Some((aid, req.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_usage_record, "expected durable usageRecord on stream");
+
+    // Bind the worker subagent.
+    let (worker_id, bind_req) = worker_bind.unwrap();
+    let bind_cmd = json!({
+        "type": "bind",
+        "root": client.root,
+        "agent": worker_id,
+        "request": bind_req,
+        "session": "sess-worker",
+        "anchor": "term-worker",
+    });
+    transcript.push(json!({"dir": "client", "msg": bind_cmd}));
+    client.send(bind_cmd);
+
+    // Wait for worker's bash hold so we can test clean close + resume with live holds on BOTH
+    // the background program AND the worker subagent!
+    let mut worker_hold: Option<(String, u64)> = None;
+    let mut worker_after = Value::Null;
+    let (prog_id, prog_call, prog_task) = prog_hold.unwrap();
+    while worker_hold.is_none() || worker_after.is_null() || prog_after.is_null() {
+        let msgs = record_out(&mut transcript, client.until_raw(|_| true));
+        for m in msgs {
+            if m["type"] == "stream" && m["frame"]["type"] == "position" {
+                if m["subject"] == json!({"agent": worker_id}) {
+                    worker_after = m["frame"]["after"].clone();
+                } else if m["subject"] == json!({"program": prog_id}) {
+                    prog_after = m["frame"]["after"].clone();
+                }
+            }
+            if m["type"] == "family"
+                && let Some(changed) = m["changed"].as_array()
+            {
+                for w in changed {
+                    if w["subject"] == json!({"agent": worker_id})
+                        && let Some(hold) = w["holds"].as_array().and_then(|h| h.first())
+                    {
+                        worker_hold = Some((
+                            hold["call"].as_str().unwrap().to_owned(),
+                            hold["task"].as_u64().unwrap(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // Clear ONLY worker's skills by reconfiguring worker to `repo-empty`, proving isolated `skills: []`.
+    let cfg_worker = json!({
+        "type": "work",
+        "root": client.root,
+        "subject": {"agent": worker_id},
+        "request": "cfg-worker-empty",
+        "op": "configure",
+        "setup": {
+            "cwd": folder.path().join("repo-empty"),
+            "freeTools": ["codemode", "agent"],
+        },
+    });
+    transcript.push(json!({"dir": "client", "msg": cfg_worker}));
+    client.send(cfg_worker);
+    let cleared = record_out(&mut transcript, client.until_raw(|m| {
+        m["type"] == "stream"
+            && m["subject"] == json!({"agent": worker_id})
+            && m["frame"]["type"] == "skills"
+    }));
+    assert_eq!(cleared.last().unwrap()["frame"]["skills"], json!([]));
+
+    // Clean close of attnx serve while both program hold and worker hold are active.
+    let saved_main_after = client.after.clone();
+    let saved_root = client.root;
+    client.commands.take();
+    assert!(client.attnx.wait().unwrap().success());
+
+    // Reopen with `after` + `resumeWork` cursors for BOTH agent and program!
+    let mut command2 = Client::command(&folder, &service);
+    let reopen_extra = json!({
+        "conversation": saved_root,
+        "mainActor": {"session": "sess-main", "anchor": "term-main"},
+        "resumeWork": [
+            {"subject": {"agent": worker_id}, "after": worker_after},
+            {"subject": {"program": prog_id}, "after": prog_after},
+        ],
+    });
+    let mut client2 = Client::open_with(&mut command2, &saved_main_after, setup_a, reopen_extra);
+    record_out(&mut transcript, client2.until_raw(|m| m["type"] == "family" && m["full"] == true));
+
+    // Allow the preserved program hold AND worker hold on the resumed process!
+    let (worker_call, worker_task) = worker_hold.unwrap();
+    let allow_prog = json!({
+        "type": "work",
+        "root": saved_root,
+        "subject": {"program": prog_id},
+        "request": "allow-prog-1",
+        "op": "decide",
+        "call": prog_call,
+        "task": prog_task,
+        "decision": "allow",
+    });
+    let allow_worker = json!({
+        "type": "work",
+        "root": saved_root,
+        "subject": {"agent": worker_id},
+        "request": "allow-worker-1",
+        "op": "decide",
+        "call": worker_call,
+        "task": worker_task,
+        "decision": "allow",
+    });
+    transcript.push(json!({"dir": "client", "msg": allow_prog}));
+    transcript.push(json!({"dir": "client", "msg": allow_worker}));
+    client2.send(allow_prog);
+    client2.send(allow_worker);
+
+    // Wait until worker answers and program completes (its nested bash prints `prog-hello`).
+    let mut saw_worker_done = false;
+    let mut saw_prog_done = false;
+    while !saw_worker_done || !saw_prog_done {
+        let msgs = record_out(&mut transcript, client2.until_raw(|_| true));
+        for m in msgs {
+            if m["type"] == "stream"
+                && m["subject"] == json!({"agent": worker_id})
+                && m["frame"]["item"]["text"] == "Worker turn 1 done."
+            {
+                saw_worker_done = true;
+            }
+            if m["type"] == "stream"
+                && m["subject"] == json!({"program": prog_id})
+                && m["frame"]["item"]["tool"] == "bash"
+                && m["frame"]["item"]["end"] == "done"
+            {
+                assert_eq!(m["frame"]["item"]["text"], "prog-hello\n");
+                saw_prog_done = true;
+            }
+        }
+    }
+
+    if let Ok(path) = std::env::var("ATTNX_WRITE_PROTO2_FIXTURE") {
+        let mut out = String::new();
+        for entry in &transcript {
+            out.push_str(&entry.to_string());
+            out.push('\n');
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    client2.commands.take();
+    assert!(client2.attnx.wait().unwrap().success());
+}

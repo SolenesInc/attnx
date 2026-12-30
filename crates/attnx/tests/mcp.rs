@@ -373,3 +373,161 @@ fn a_program_gets_parsed_and_uncut_mcp_results_up_to_one_mib() {
     assert_eq!(parsed["hugeTruncated"], true);
     assert_eq!(parsed["err"], r#"{"notes":2}"#);
 }
+
+#[test]
+fn attn_mcp_server_receives_per_call_actor_meta_and_unrelated_servers_do_not() {
+    let folder = tempfile::tempdir().unwrap();
+    let attn_srv = Notes::new();
+    let plugin_srv = Notes::new();
+    let servers = json!({
+        "attn": {
+            "url": attn_srv.url,
+            "headers": {"Authorization": "Bearer sesame"},
+            "attn": true,
+        },
+        "notes": {
+            "url": plugin_srv.url,
+            "headers": {"Authorization": "Bearer sesame"},
+        },
+    });
+
+    let main_codemode = r#"
+        await tools.mcp__attn__struct_ok({});
+        await tools.mcp__notes__struct_ok({});
+        return "main-cm-ok";
+    "#;
+    let sub_codemode = r#"
+        await tools.mcp__attn__struct_ok({});
+        await tools.mcp__notes__struct_ok({});
+        return "sub-cm-ok";
+    "#;
+
+    let service = Service::routed([
+        (
+            "default",
+            vec![
+                whole([
+                    called("m-attn", "mcp__attn__struct_ok", json!({})),
+                    called("m-notes", "mcp__notes__struct_ok", json!({})),
+                ]),
+                whole([called("m-cm", "codemode", json!({"code": main_codemode}))]),
+                whole([called(
+                    "m-spawn",
+                    "agent",
+                    json!({"action": "spawn", "name": "worker", "task": "SUB_MCP_ACTOR", "once": true}),
+                )]),
+                whole([said("All MCP calls done.")]),
+            ],
+        ),
+        (
+            "SUB_MCP_ACTOR",
+            vec![
+                whole([
+                    called("s-attn", "mcp__attn__struct_ok", json!({})),
+                    called("s-notes", "mcp__notes__struct_ok", json!({})),
+                ]),
+                whole([called("s-cm", "codemode", json!({"code": sub_codemode}))]),
+                whole([said("Sub MCP done.")]),
+            ],
+        ),
+    ]);
+
+    let mut command = Client::command(&folder, &service);
+    command.env("ATTNX_MCP_SERVERS", servers.to_string());
+    let setup = json!({
+        "cwd": folder.path(),
+        "freeTools": ["*"],
+    });
+    let mut client = Client::open_with(
+        &mut command,
+        &Value::Null,
+        setup,
+        json!({"mainActor": {"session": "sess-main", "anchor": "term-main"}}),
+    );
+    client.until(is_idle);
+    client.ask("r1", "run mcp actor test");
+
+    // Wait for `worker` to enter `phase: "binding"` and bind it with its own session + anchor.
+    let binding_msg = client
+        .until_raw(|m| {
+            m["type"] == "family"
+                && m["changed"].as_array().is_some_and(|list| {
+                    list.iter()
+                        .any(|w| w["phase"] == "binding" && w["subject"]["agent"].is_u64())
+                })
+        })
+        .pop()
+        .unwrap();
+    let sub_work = binding_msg["changed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["phase"] == "binding" && w["subject"]["agent"].is_u64())
+        .unwrap();
+    let sub_id = sub_work["subject"]["agent"].as_u64().unwrap();
+    let bind_req = sub_work["bindRequest"].as_str().unwrap().to_owned();
+
+    client.send(json!({
+        "type": "bind",
+        "root": client.root,
+        "agent": sub_id,
+        "request": bind_req,
+        "session": "sess-sub",
+        "anchor": "term-sub",
+    }));
+
+    client.until(|m| m["item"] == json!({"kind": "text", "text": "All MCP calls done."}));
+    client.until(is_idle);
+    client.commands.take();
+    assert!(client.attnx.wait().unwrap().success());
+
+    // Collect every `tools/call` received by `attn` vs unrelated `notes`.
+    let attn_calls: Vec<Value> = attn_srv
+        .heard
+        .try_iter()
+        .filter(|(_, msg)| msg["method"] == "tools/call")
+        .map(|(_, msg)| msg)
+        .collect();
+    let plugin_calls: Vec<Value> = plugin_srv
+        .heard
+        .try_iter()
+        .filter(|(_, msg)| msg["method"] == "tools/call")
+        .map(|(_, msg)| msg)
+        .collect();
+
+    assert_eq!(attn_calls.len(), 4, "expected 2 main + 2 sub calls to attn: {attn_calls:?}");
+    assert_eq!(plugin_calls.len(), 4, "expected 2 main + 2 sub calls to notes: {plugin_calls:?}");
+
+    let expected_main = json!({
+        "root": client.root,
+        "conversation": client.root,
+        "session": "sess-main",
+        "anchor": "term-main",
+    });
+    let expected_sub = json!({
+        "root": client.root,
+        "conversation": sub_id,
+        "session": "sess-sub",
+        "anchor": "term-sub",
+    });
+    let main_actor_count = attn_calls
+        .iter()
+        .filter(|c| c["params"]["_meta"]["attn/actor"] == expected_main)
+        .count();
+    let sub_actor_count = attn_calls
+        .iter()
+        .filter(|c| c["params"]["_meta"]["attn/actor"] == expected_sub)
+        .count();
+    assert_eq!(main_actor_count, 2, "expected direct + nested main actor: {attn_calls:?}");
+    assert_eq!(sub_actor_count, 2, "expected direct + nested sub actor: {attn_calls:?}");
+
+    for call in &plugin_calls {
+        assert!(
+            call["params"]
+                .get("_meta")
+                .and_then(|m| m.get("attn/actor"))
+                .is_none(),
+            "unrelated MCP server must never receive _meta[\"attn/actor\"]: {call}"
+        );
+    }
+}

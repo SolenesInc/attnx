@@ -4,7 +4,7 @@
 
 pub mod catalog;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, channel};
@@ -44,6 +44,58 @@ impl Service {
                 heard
                     .send(serde_json::from_slice(&asked.body).unwrap())
                     .unwrap();
+                thread::spawn(move || answer(stream, reply));
+            }
+        });
+        Service {
+            url,
+            requests,
+            heads,
+        }
+    }
+
+    /// Routes each incoming HTTP request to the queue whose key appears in the serialized request
+    /// (longest matching key wins, falling back to `"default"`). Safe for concurrent main + subagent turns.
+    pub fn routed(routes: impl IntoIterator<Item = (&'static str, Vec<Reply>)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (heard, requests) = channel();
+        let (head, heads) = channel();
+        let mut queues: HashMap<String, VecDeque<Reply>> = routes
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), VecDeque::from(v)))
+            .collect();
+        thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                let asked = Asked::read(&stream);
+                let body: Value = serde_json::from_slice(&asked.body).unwrap();
+                // Match only user-role input messages so a parent's `function_call` arguments
+                // (e.g. `agent` spawn `task`) never steal a subagent's route on later turns.
+                let mut user_text = String::new();
+                if let Some(items) = body["input"].as_array() {
+                    for item in items {
+                        if item["role"] == "user" {
+                            user_text.push_str(&item.to_string());
+                            user_text.push('\n');
+                        }
+                    }
+                }
+                let mut keys: Vec<_> = queues
+                    .keys()
+                    .filter(|k| k.as_str() != "default")
+                    .cloned()
+                    .collect();
+                keys.sort_by_key(|k| std::cmp::Reverse(k.len()));
+                let key = keys
+                    .into_iter()
+                    .find(|k| user_text.contains(k.as_str()))
+                    .unwrap_or_else(|| "default".into());
+                let reply = queues
+                    .get_mut(&key)
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or_else(|| whole([said("fallback")]));
+                let _ = head.send((asked.what, asked.headers));
+                let _ = heard.send(body);
                 thread::spawn(move || answer(stream, reply));
             }
         });
