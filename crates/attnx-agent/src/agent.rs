@@ -9,8 +9,8 @@ use attnx_models::Part;
 use attnx_telemetry::{Event, ToolCallEnd};
 
 use crate::agents::{
-    self, AgentAnswer, AgentSummary, Anchor, BindDecision, BindOutcome, Carrier, PendingBinding,
-    Registry,
+    self, AgentAnswer, AgentSummary, Anchor, BindDecision, BindOutcome, Carrier, MainActor,
+    PendingBinding, Registry,
 };
 use crate::ahead::Summary;
 use crate::beside::{self, Beside};
@@ -22,8 +22,9 @@ use crate::documents::{
 use crate::generation::Generation;
 use crate::host::{Host, Offer, Skill};
 use crate::program::{self, MoveOutcome, StopPreview, StopResult, StopScope, StopSelection};
+use crate::receipts::{self, WorkAction, WorkOutcome, WorkReceipt};
 use crate::runs;
-use crate::tool::{NestedCall, ToolTask};
+use crate::tool::{NestedCall, ProgramTaskInfo, ToolTask};
 
 /// The conversations of one session, and what works on them. A clone is the same agent.
 #[derive(Clone)]
@@ -194,6 +195,40 @@ impl Agent {
     /// Sweeps any live `Anchor` tasks that have no registered conversation row in their root's `Registry`.
     pub async fn sweep_orphan_anchors(&self) -> Result<Vec<TaskId>, SessionError> {
         agents::sweep_orphan_anchors(&self.session).await
+    }
+
+    /// Sets or clears the bound attn actor identity for `main` on `root`.
+    pub fn set_main_actor(&self, root: ConversationId, actor: Option<MainActor>) {
+        self.host.set_main_actor(root, actor);
+    }
+
+    /// Returns the bound attn actor identity for `main` on `root`, if set.
+    pub fn main_actor(&self, root: ConversationId) -> Option<MainActor> {
+        self.host.main_actor(root)
+    }
+
+    /// Reads durable metadata of a `ToolInput::Program` task, even after it finishes.
+    pub async fn program_task(
+        &self,
+        task: TaskId,
+    ) -> Result<Option<ProgramTaskInfo>, SessionError> {
+        ProgramTaskInfo::read(&self.session, task).await
+    }
+
+    /// Resolves the root conversation of `conversation` by following immutable owner links.
+    pub async fn root_of(&self, conversation: ConversationId) -> Result<ConversationId, SessionError> {
+        agents::root_of_session(&self.session, conversation).await
+    }
+
+    /// Atomically executes a protocol-2 work action together with durable receipt persistence.
+    pub async fn execute_work(
+        &self,
+        root: ConversationId,
+        key: String,
+        fingerprint: String,
+        action: WorkAction,
+    ) -> Result<(WorkReceipt, WorkOutcome), SessionError> {
+        receipts::execute(&self.session, &self.host, root, key, fingerprint, action).await
     }
 
     /// Computes a fresh preview of the exact live programs and agent operations affected by

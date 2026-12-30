@@ -38,11 +38,13 @@ pub enum FileError {
 /// Runs commands with bash.
 pub trait Shell {
     /// All that the command puts out also goes to the file `output`, when there is one.
+    /// `anchor` is the bound chat terminal anchor (`ATTN_TERMINAL_ID`) for the calling actor, if any.
     fn start<'a>(
         &'a self,
         cwd: Option<&'a str>,
         command: &'a str,
         output: Option<&'a str>,
+        anchor: Option<&'a str>,
     ) -> LocalBoxFuture<'a, Result<Box<dyn Process>, String>>;
 
     /// Makes an empty file for the output of a command, and returns its path.

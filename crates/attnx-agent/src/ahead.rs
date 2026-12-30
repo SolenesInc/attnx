@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::beside::{self, Said};
 use crate::compaction;
 use crate::context::Context;
-use crate::documents::{CompactionEnd, CompactionReason, Live, Settings};
+use crate::documents::{CompactionEnd, CompactionReason, Live, Settings, UsageKind};
 use crate::generation;
 use crate::host::Host;
 use crate::runs::{self, Spent};
@@ -266,7 +266,15 @@ impl Task for Summary {
             question,
         )
         .await?;
-        let said = beside::answer(&self.0, session, conversation, model, &mut request, attempt);
+        let said = beside::answer(
+            &self.0,
+            session,
+            conversation,
+            model,
+            &mut request,
+            attempt,
+            Some(UsageKind::Summary),
+        );
         let Said { answer, spent } = said.await;
         let error = match answer {
             Ok(text) => {

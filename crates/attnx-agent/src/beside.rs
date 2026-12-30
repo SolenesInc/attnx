@@ -6,8 +6,10 @@ use attnx_models::{
     StopReason, ToolCall, ToolResultMessage, Usage, UserMessage,
 };
 
+use attnx_telemetry::ModelCallEnd;
+
 use crate::context::Context;
-use crate::documents::{ModelRef, Settings};
+use crate::documents::{AttemptUsage, ModelRef, Settings, UsageKind};
 use crate::generation;
 use crate::host::{Host, ModelCall};
 use crate::runs::Spent;
@@ -67,7 +69,16 @@ pub(crate) async fn ask(
     .await?;
     let mut attempt = 1;
     let answer = loop {
-        let said = answer(host, session, conversation, model, &mut request, attempt).await;
+        let said = answer(
+            host,
+            session,
+            conversation,
+            model,
+            &mut request,
+            attempt,
+            None,
+        )
+        .await;
         usage += said.spent.usage;
         match said.answer {
             Ok(text) => break Ok(text),
@@ -118,29 +129,49 @@ pub(crate) async fn answer(
     (service, named): (&Rc<dyn Provider>, &ModelRef),
     request: &mut Request,
     attempt: u32,
+    usage_kind: Option<UsageKind>,
 ) -> Said {
     let mut spent = Spent {
         model: named.clone(),
         usage: Usage::default(),
+        calls: Vec::new(),
     };
     let mut deaf_answers = 0;
     let answer = loop {
         let ModelRef { provider, model } = named;
-        let answer = Answer::new(AssistantMessage::pending(provider, model, session.now()));
+        let began = session.now();
+        let answer = Answer::new(AssistantMessage::pending(provider, model, began));
         let called = service.answer(request.clone(), &answer).await;
         let mut message = answer.message.into_inner();
         if let Err(error) = &called {
             message.stop_reason = StopReason::Error;
             message.error_message = Some(error.message.clone());
         }
+        let billing = answer.billing.get();
+        let now = session.now();
         let call = ModelCall {
             attempt,
             answer: &message,
-            billing: answer.billing.get(),
+            billing,
             first_piece: None,
-            now: session.now(),
+            now,
         };
         host.report_call(conversation, call);
+        if let Some(kind) = usage_kind {
+            spent.calls.push(AttemptUsage {
+                provider: message.provider.clone(),
+                model: message.model.clone(),
+                kind,
+                attempt,
+                end: match message.stop_reason {
+                    StopReason::Error => ModelCallEnd::Failed,
+                    _ => ModelCallEnd::Answered,
+                },
+                milliseconds: now.saturating_sub(began),
+                usage: message.usage,
+                billing,
+            });
+        }
         spent.usage += message.usage;
         if let Err(error) = called {
             break Err(error);

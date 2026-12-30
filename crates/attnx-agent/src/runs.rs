@@ -12,8 +12,9 @@ use serde_json::json;
 
 use crate::compaction::{self, Compaction, CompactionInput};
 use crate::documents::{
-    Ask, Attempt, BackgroundCall, CompactionReason, Inbox, Live, LiveCompaction, LiveRun, Mode,
-    ModelFailure, ModelRef, Note, Queued, RunFailure, RunReport, Settings, Totals, TurnModel,
+    Ask, Attempt, AttemptUsage, BackgroundCall, CompactionReason, Inbox, Live, LiveCompaction,
+    LiveRun, Mode, ModelFailure, ModelRef, Note, Queued, RunFailure, RunReport, Settings, Totals,
+    TurnModel,
 };
 use crate::generation::{Generation, GenerationInput};
 
@@ -511,6 +512,21 @@ pub(crate) async fn append(
 pub(crate) struct Spent {
     pub model: ModelRef,
     pub usage: Usage,
+    pub calls: Vec<AttemptUsage>,
+}
+
+/// Records durable usage and billing for one settled model call attempt. Invisible to the model.
+pub(crate) async fn append_usage(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+    usage: AttemptUsage,
+) -> Result<EntryId, SessionError> {
+    let entry = NewEntry {
+        kind: "usage".into(),
+        data: Some(Note::Usage(usage).json()),
+        ..NewEntry::default()
+    };
+    tx.append_entry(conversation, entry).await
 }
 
 /// Adds what the model answered, and counts what it cost.
@@ -525,6 +541,7 @@ pub(crate) async fn append_answer(
             model: message.model.clone(),
         },
         usage: message.usage,
+        calls: Vec::new(),
     };
     count(tx, conversation, &spent).await?;
     let live = tx.doc(conversation, Live::default).await?;
@@ -543,7 +560,8 @@ pub(crate) async fn append_answer(
     .await
 }
 
-/// Counts what was spent, for the conversation and the run that goes on.
+/// Counts what was spent, for the conversation and the run that goes on, and persists each
+/// attempt's billing entry atomically in the same transaction.
 pub(crate) async fn count(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
@@ -554,6 +572,9 @@ pub(crate) async fn count(
     let live = tx.doc(conversation, Live::default).await?;
     if let Some(run) = &mut live.run {
         run.usage += spent.usage;
+    }
+    for call in &spent.calls {
+        append_usage(tx, conversation, call.clone()).await?;
     }
     Ok(())
 }

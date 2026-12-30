@@ -56,6 +56,9 @@ const PIECE: usize = 64 * 1024;
 #[derive(Default)]
 pub struct Bash {
     hidden: Vec<String>,
+    /// When true (used by `attnx serve`), explicitly sets `ATTN_TERMINAL_ID` from the calling
+    /// actor's bound anchor or strips it when absent, and always strips inherited `ATTN_SESSION_ID`.
+    manage_actor_env: bool,
 }
 
 impl Bash {
@@ -65,7 +68,20 @@ impl Bash {
         self
     }
 
-    fn spawn(&self, cwd: Option<&str>, command: &str, file: Option<&str>) -> io::Result<Running> {
+    /// Explicitly sets or strips `ATTN_TERMINAL_ID` per command from the calling actor's bound
+    /// anchor and removes conflicting inherited caller variables (`ATTN_SESSION_ID`).
+    pub fn with_actor_env(mut self) -> Self {
+        self.manage_actor_env = true;
+        self
+    }
+
+    fn spawn(
+        &self,
+        cwd: Option<&str>,
+        command: &str,
+        file: Option<&str>,
+        anchor: Option<&str>,
+    ) -> io::Result<Running> {
         let all = match file {
             Some(path) => Some(All {
                 file: File::options().append(true).open(path)?,
@@ -97,6 +113,17 @@ impl Bash {
         for variable in &self.hidden {
             bash.env_remove(variable);
         }
+        if self.manage_actor_env || anchor.is_some() {
+            bash.env_remove("ATTN_SESSION_ID");
+            match anchor {
+                Some(anchor) => {
+                    bash.env("ATTN_TERMINAL_ID", anchor);
+                }
+                None => {
+                    bash.env_remove("ATTN_TERMINAL_ID");
+                }
+            }
+        }
         let mut child = bash.spawn()?;
         // It holds the writing end of the output, which must close with the command's own.
         drop(bash);
@@ -118,8 +145,9 @@ impl Shell for Bash {
         cwd: Option<&'a str>,
         command: &'a str,
         output: Option<&'a str>,
+        anchor: Option<&'a str>,
     ) -> LocalBoxFuture<'a, Result<Box<dyn Process>, String>> {
-        let started = match self.spawn(cwd, command, output) {
+        let started = match self.spawn(cwd, command, output, anchor) {
             Ok(running) => Ok(Box::new(running) as Box<dyn Process>),
             Err(error) => Err(format!("Could not start bash: {error}.")),
         };

@@ -398,53 +398,65 @@ pub(crate) async fn move_program(
     program_id: TaskId,
 ) -> Result<MoveOutcome, SessionError> {
     session
-        .commit(async |tx| {
-            let Some(live) = tx.existing_doc::<Live>(conversation).await? else {
-                return Ok::<_, SessionError>(MoveOutcome::NotForeground);
-            };
-            let Some(entry) = live.programs.iter().find(|p| p.task == program_id).cloned() else {
-                return Ok(MoveOutcome::NotForeground);
-            };
-            if entry.state == ProgramState::Background {
-                return Ok(MoveOutcome::AlreadyBackground);
-            }
-            let host_live = tx
-                .task(program_id)
-                .await?
-                .is_some_and(|t| !is_terminal(&t) && !t.abort_requested);
-            let launcher_live = tx
-                .task(entry.launcher)
-                .await?
-                .is_some_and(|t| !is_terminal(&t) && !t.abort_requested);
-            if !host_live || !launcher_live {
-                return Ok(MoveOutcome::NotForeground);
-            }
-            let delivery = tx
-                .signal(
-                    entry.launcher,
-                    ProgramSignal::KEY,
-                    &ProgramSignal::Moved { host: program_id },
-                )
-                .await?;
-            if delivery != Delivery::Delivered {
-                return Ok(MoveOutcome::NotForeground);
-            }
-            let live = tx.doc(conversation, Live::default).await?;
-            if let Some(program) = live.program(program_id) {
-                program.state = ProgramState::Background;
-            }
-            if !live.background.iter().any(|bg| bg.task == program_id) {
-                live.background.push(BackgroundCall {
-                    id: program_id,
-                    generation: entry.generation,
-                    call: entry.call,
-                    name: entry.name,
-                    task: program_id,
-                });
-            }
-            Ok(MoveOutcome::Moved)
-        })
+        .commit(async |tx| move_program_in_tx(tx, conversation, program_id).await)
         .await
+}
+
+pub(crate) async fn move_program_in_tx(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+    program_id: TaskId,
+) -> Result<MoveOutcome, SessionError> {
+    let Some(live) = tx.existing_doc::<Live>(conversation).await? else {
+        return Ok::<_, SessionError>(MoveOutcome::NotForeground);
+    };
+    let Some(entry) = live.programs.iter().find(|p| p.task == program_id).cloned() else {
+        return Ok(MoveOutcome::NotForeground);
+    };
+    if entry.state == ProgramState::Background {
+        return Ok(MoveOutcome::AlreadyBackground);
+    }
+    let host_live = tx
+        .task(program_id)
+        .await?
+        .is_some_and(|t| !is_terminal(&t) && !t.abort_requested);
+    let launcher_live = tx
+        .task(entry.launcher)
+        .await?
+        .is_some_and(|t| !is_terminal(&t) && !t.abort_requested);
+    if !host_live || !launcher_live {
+        return Ok(MoveOutcome::NotForeground);
+    }
+    let delivery = tx
+        .signal(
+            entry.launcher,
+            ProgramSignal::KEY,
+            &ProgramSignal::Moved { host: program_id },
+        )
+        .await?;
+    if delivery != Delivery::Delivered {
+        return Ok(MoveOutcome::NotForeground);
+    }
+    let live = tx.doc(conversation, Live::default).await?;
+    if let Some(program) = live.program(program_id) {
+        program.state = ProgramState::Background;
+    }
+    if !live.background.iter().any(|bg| bg.task == program_id) {
+        live.background.push(BackgroundCall {
+            id: program_id,
+            generation: entry.generation,
+            call: entry.call,
+            name: entry.name,
+            task: program_id,
+        });
+    }
+    let moved = attnx_kernel::NewEntry {
+        kind: "program-moved".into(),
+        data: Some(Note::ProgramMoved { program: program_id }.json()),
+        ..attnx_kernel::NewEntry::default()
+    };
+    tx.append_entry(conversation, moved).await?;
+    Ok(MoveOutcome::Moved)
 }
 
 /// Stops one program host (foreground or background) and its nested tool calls. Never stops
@@ -455,23 +467,29 @@ pub(crate) async fn stop_program(
     program_id: TaskId,
 ) -> Result<bool, SessionError> {
     session
-        .commit(async |tx| {
-            let owns = tx
-                .existing_doc::<Live>(conversation)
-                .await?
-                .is_some_and(|live| live.programs.iter().any(|p| p.task == program_id));
-            if !owns {
-                return Ok::<_, SessionError>(false);
-            }
-            let Some(task) = tx.task(program_id).await? else {
-                return Ok(false);
-            };
-            if task.conversation_id != conversation {
-                return Ok(false);
-            }
-            tx.abort_task(program_id).await
-        })
+        .commit(async |tx| stop_program_in_tx(tx, conversation, program_id).await)
         .await
+}
+
+pub(crate) async fn stop_program_in_tx(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+    program_id: TaskId,
+) -> Result<bool, SessionError> {
+    let owns = tx
+        .existing_doc::<Live>(conversation)
+        .await?
+        .is_some_and(|live| live.programs.iter().any(|p| p.task == program_id));
+    if !owns {
+        return Ok::<_, SessionError>(false);
+    }
+    let Some(task) = tx.task(program_id).await? else {
+        return Ok(false);
+    };
+    if task.conversation_id != conversation {
+        return Ok(false);
+    }
+    tx.abort_task(program_id).await
 }
 
 /// Queues the terminal `Ask::Hear` report of a detached program with a stable completion ID, or
@@ -600,7 +618,14 @@ pub(crate) async fn stop_with_agents(
     selection: StopSelection,
 ) -> Result<StopResult, SessionError> {
     session
-        .commit(async |tx| {
+        .commit(async |tx| stop_with_agents_in_tx(tx, selection).await)
+        .await
+}
+
+pub(crate) async fn stop_with_agents_in_tx(
+    tx: &mut Tx<'_>,
+    selection: StopSelection,
+) -> Result<StopResult, SessionError> {
             let fresh = preview_stop_in_tx(tx, selection.scope).await?;
             let fresh_by_agent: BTreeMap<ConversationId, StopAgentPreview> = fresh
                 .agents
@@ -919,8 +944,6 @@ pub(crate) async fn stop_with_agents(
             }
 
             Ok(result)
-        })
-        .await
 }
 
 /// Stops all work belonging directly to `conversation` (its active turn, foreground and background

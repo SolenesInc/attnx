@@ -33,6 +33,27 @@ pub const AGENT_TOOL: &str = "agent";
 const MAX_NAME_LEN: usize = 200;
 const SCAN_PAGE: usize = 64;
 
+/// Bound attn identity supplied for `main` on `Open`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MainActor {
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+}
+
+/// Resolved per-call attn identity attached to MCP calls (`_meta["attn/actor"]`)
+/// and bash processes (`ATTN_TERMINAL_ID`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallActor {
+    pub root: ConversationId,
+    pub conversation: ConversationId,
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+}
+
 /// How newly spawned subagents bind to an external home session identity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AgentBinding {
@@ -1453,6 +1474,45 @@ pub(crate) async fn root_of_session(
     }
 }
 
+/// Resolves the bound attn actor identity for a tool call on `conversation`.
+///
+/// For a root conversation (`conversation == root`), uses `Host::main_actor(root)`.
+/// For a subagent (`conversation != root`), reads `Registry.agents[conversation].binding` and
+/// returns `None` unless bound with a `session` — never falling back to `main`.
+pub(crate) async fn actor_for_session(
+    session: &Session,
+    host: &Host,
+    conversation: ConversationId,
+) -> Result<Option<CallActor>, SessionError> {
+    let root = root_of_session(session, conversation).await?;
+    if conversation == root {
+        return Ok(host.main_actor(root).map(|main| CallActor {
+            root,
+            conversation,
+            session: main.session,
+            anchor: main.anchor,
+        }));
+    }
+    let Some(registry) = session.snapshot::<Registry>(root).await? else {
+        return Ok(None);
+    };
+    let Some(rec) = registry.agents.get(&conversation) else {
+        return Ok(None);
+    };
+    match &rec.binding {
+        AgentBindingState::Bound {
+            session: Some(bound_session),
+            anchor,
+        } => Ok(Some(CallActor {
+            root,
+            conversation,
+            session: bound_session.clone(),
+            anchor: anchor.clone(),
+        })),
+        _ => Ok(None),
+    }
+}
+
 /// Computes the effective allowed tool names for `conversation` (excluding `reply`), intersecting
 /// every ancestor's allowlist down from root with `host.tools`.
 pub(crate) fn effective_tool_names(
@@ -1622,108 +1682,114 @@ pub(crate) async fn bind_agent(
     request: &str,
     decision: BindDecision,
 ) -> Result<BindOutcome, SessionError> {
-    let request = request.to_owned();
     session
-        .commit(async |tx| {
-            let registry = tx.doc(root, Registry::default).await?;
-            let Some(rec) = registry.agents.get_mut(&agent) else {
+        .commit(async |tx| bind_agent_in_tx(tx, root, agent, request, decision).await)
+        .await
+}
+
+pub(crate) async fn bind_agent_in_tx(
+    tx: &mut Tx<'_>,
+    root: ConversationId,
+    agent: ConversationId,
+    request: &str,
+    decision: BindDecision,
+) -> Result<BindOutcome, SessionError> {
+    let request = request.to_owned();
+    let registry = tx.doc(root, Registry::default).await?;
+    let Some(rec) = registry.agents.get_mut(&agent) else {
+        return Err(SessionError::Rejected(format!(
+            "agent {agent} is not registered under root {root}"
+        )));
+    };
+    match &rec.binding {
+        AgentBindingState::Bound { session, anchor } => match &decision {
+            BindDecision::Bound {
+                session: want_s,
+                anchor: want_a,
+            } if session == want_s && anchor == want_a => Ok(BindOutcome::AlreadyApplied),
+            _ => Err(SessionError::Rejected(format!(
+                "agent {agent} is already bound with a different identity"
+            ))),
+        },
+        AgentBindingState::Refused { reason } => match &decision {
+            BindDecision::Refused { reason: want } if reason == want => {
+                Ok(BindOutcome::AlreadyApplied)
+            }
+            _ => Err(SessionError::Rejected(format!(
+                "agent {agent} binding was already refused"
+            ))),
+        },
+        AgentBindingState::Pending {
+            request: expected,
+            launcher,
+            ..
+        } => {
+            if expected != &request {
                 return Err(SessionError::Rejected(format!(
-                    "agent {agent} is not registered under root {root}"
+                    "binding request {request:?} does not match pending request {expected:?}"
                 )));
-            };
-            match &rec.binding {
-                AgentBindingState::Bound { session, anchor } => match &decision {
-                    BindDecision::Bound {
-                        session: want_s,
-                        anchor: want_a,
-                    } if session == want_s && anchor == want_a => Ok(BindOutcome::AlreadyApplied),
-                    _ => Err(SessionError::Rejected(format!(
-                        "agent {agent} is already bound with a different identity"
-                    ))),
-                },
-                AgentBindingState::Refused { reason } => match &decision {
-                    BindDecision::Refused { reason: want } if reason == want => {
-                        Ok(BindOutcome::AlreadyApplied)
-                    }
-                    _ => Err(SessionError::Rejected(format!(
-                        "agent {agent} binding was already refused"
-                    ))),
-                },
-                AgentBindingState::Pending {
-                    request: expected,
-                    launcher,
-                    ..
-                } => {
-                    if expected != &request {
-                        return Err(SessionError::Rejected(format!(
-                            "binding request {request:?} does not match pending request {expected:?}"
-                        )));
-                    }
-                    let launcher = *launcher;
-                    let anchor_task = rec.anchor;
-                    let signal = BindSignal(decision.clone());
-                    match &decision {
-                        BindDecision::Bound { session, anchor } => {
-                            rec.binding = AgentBindingState::Bound {
-                                session: session.clone(),
-                                anchor: anchor.clone(),
-                            };
-                            // Signal only carriers still in `CarriersDoc.pending` (an agent archived
-                            // during `Bind` already drained `CarriersDoc.pending` and must not run).
-                            // Clear `launcher` on each entry once signalled so a later stop/archive
-                            // before `Deliver` reports through the Carrier instead of targeting the
-                            // already-completed launcher.
-                            let pending: Vec<PendingCarrier> = match tx
-                                .existing_doc::<CarriersDoc>(agent)
-                                .await?
-                            {
-                                Some(doc) => {
-                                    let snapshot = doc.pending.clone();
-                                    for item in &mut doc.pending {
-                                        item.launcher = None;
-                                    }
-                                    snapshot
+            }
+            let launcher = *launcher;
+            let anchor_task = rec.anchor;
+            let signal = BindSignal(decision.clone());
+            match &decision {
+                BindDecision::Bound { session, anchor } => {
+                    rec.binding = AgentBindingState::Bound {
+                        session: session.clone(),
+                        anchor: anchor.clone(),
+                    };
+                    // Signal only carriers still in `CarriersDoc.pending` (an agent archived
+                    // during `Bind` already drained `CarriersDoc.pending` and must not run).
+                    // Clear `launcher` on each entry once signalled so a later stop/archive
+                    // before `Deliver` reports through the Carrier instead of targeting the
+                    // already-completed launcher.
+                    let pending: Vec<PendingCarrier> =
+                        match tx.existing_doc::<CarriersDoc>(agent).await? {
+                            Some(doc) => {
+                                let snapshot = doc.pending.clone();
+                                for item in &mut doc.pending {
+                                    item.launcher = None;
                                 }
-                                None => Vec::new(),
-                            };
-                            for item in pending {
-                                let _ = tx.signal(item.task, BindSignal::KEY, &signal).await?;
-                                if let Some(l) = item.launcher {
-                                    let _ = tx.signal(l, BindSignal::KEY, &signal).await?;
-                                }
+                                snapshot
                             }
-                        }
-                        BindDecision::Refused { reason } => {
-                            rec.binding = AgentBindingState::Refused {
-                                reason: reason.clone(),
-                            };
-                            rec.archived = true;
-                            clear_reply_schema(tx, root, agent).await?;
-                            let pending: Vec<PendingCarrier> = tx
-                                .existing_doc::<CarriersDoc>(agent)
-                                .await?
-                                .map(|doc| std::mem::take(&mut doc.pending))
-                                .unwrap_or_default();
-                            for item in pending {
-                                if let Some(l) = item.launcher {
-                                    let _ = tx.signal(l, BindSignal::KEY, &signal).await?;
-                                } else {
-                                    let _ = tx.signal(item.task, BindSignal::KEY, &signal).await?;
-                                }
-                            }
-                            if let Some(l) = launcher {
-                                let _ = tx.signal(l, BindSignal::KEY, &signal).await?;
-                                // Detached deferred spawn: launcher already returned the refusal,
-                                // so abort Anchor (and its initial Carrier) to avoid duplicate reports.
-                                tx.abort_task(anchor_task).await?;
-                            }
+                            None => Vec::new(),
+                        };
+                    for item in pending {
+                        let _ = tx.signal(item.task, BindSignal::KEY, &signal).await?;
+                        if let Some(l) = item.launcher {
+                            let _ = tx.signal(l, BindSignal::KEY, &signal).await?;
                         }
                     }
-                    Ok(BindOutcome::Applied)
+                }
+                BindDecision::Refused { reason } => {
+                    rec.binding = AgentBindingState::Refused {
+                        reason: reason.clone(),
+                    };
+                    rec.archived = true;
+                    clear_reply_schema(tx, root, agent).await?;
+                    let pending: Vec<PendingCarrier> = tx
+                        .existing_doc::<CarriersDoc>(agent)
+                        .await?
+                        .map(|doc| std::mem::take(&mut doc.pending))
+                        .unwrap_or_default();
+                    for item in pending {
+                        if let Some(l) = item.launcher {
+                            let _ = tx.signal(l, BindSignal::KEY, &signal).await?;
+                        } else {
+                            let _ = tx.signal(item.task, BindSignal::KEY, &signal).await?;
+                        }
+                    }
+                    if let Some(l) = launcher {
+                        let _ = tx.signal(l, BindSignal::KEY, &signal).await?;
+                        // Detached deferred spawn: launcher already returned the refusal,
+                        // so abort Anchor (and its initial Carrier) to avoid duplicate reports.
+                        tx.abort_task(anchor_task).await?;
+                    }
                 }
             }
-        })
-        .await
+            Ok(BindOutcome::Applied)
+        }
+    }
 }
 
 /// Computes an `AgentSummary` for `rec` using current `Live` and `Settings` documents.
@@ -1920,19 +1986,26 @@ pub(crate) async fn archive_agent(
     target: ConversationId,
 ) -> Result<AgentSummary, SessionError> {
     session
-        .commit(async |tx| {
-            let reg = tx.doc(root, Registry::default).await?;
-            if !reg.agents.contains_key(&target) {
-                return Err(SessionError::Rejected(format!(
-                    "agent {target} does not exist under root {root}"
-                )));
-            }
-            stop_target(tx, root, target, None, true).await?;
-            let reg = tx.doc(root, Registry::default).await?.clone();
-            let rec = reg.agents[&target].clone();
-            summarize_record_tx(tx, host, &reg, &rec).await
-        })
+        .commit(async |tx| archive_agent_in_tx(tx, host, root, target).await)
         .await
+}
+
+pub(crate) async fn archive_agent_in_tx(
+    tx: &mut Tx<'_>,
+    host: &Host,
+    root: ConversationId,
+    target: ConversationId,
+) -> Result<AgentSummary, SessionError> {
+    let reg = tx.doc(root, Registry::default).await?;
+    if !reg.agents.contains_key(&target) {
+        return Err(SessionError::Rejected(format!(
+            "agent {target} does not exist under root {root}"
+        )));
+    }
+    stop_target(tx, root, target, None, true).await?;
+    let reg = tx.doc(root, Registry::default).await?.clone();
+    let rec = reg.agents[&target].clone();
+    summarize_record_tx(tx, host, &reg, &rec).await
 }
 
 /// Restores an archived agent under `root`, optionally assigning a new free name.
@@ -1944,38 +2017,46 @@ pub(crate) async fn restore_agent(
     new_name: Option<String>,
 ) -> Result<AgentSummary, SessionError> {
     session
-        .commit(async |tx| {
-            let reg = tx.doc(root, Registry::default).await?;
-            let Some(existing) = reg.agents.get(&target).cloned() else {
-                return Err(SessionError::Rejected(format!(
-                    "agent {target} does not exist under root {root}"
-                )));
-            };
-            if matches!(existing.binding, AgentBindingState::Refused { .. }) {
-                return Err(SessionError::Rejected(format!(
-                    "agent {target} was never bound and cannot be restored"
-                )));
-            }
-            let desired = match new_name {
-                Some(name) => validate_name(&name).map_err(SessionError::Rejected)?,
-                None => existing.name.clone(),
-            };
-            if let Some(holder) = reg.active_named(&desired)
-                && holder.id != target
-            {
-                let suggestion = reg.suggest_free_name(&desired);
-                return Err(SessionError::Rejected(format!(
-                    "Active agent name {desired:?} is already in use. Pass a free name such as {suggestion:?}."
-                )));
-            }
-            let rec = reg.agents.get_mut(&target).expect("checked above");
-            rec.name = desired;
-            rec.archived = false;
-            let rec_clone = rec.clone();
-            let reg_clone = reg.clone();
-            summarize_record_tx(tx, host, &reg_clone, &rec_clone).await
-        })
+        .commit(async |tx| restore_agent_in_tx(tx, host, root, target, new_name).await)
         .await
+}
+
+pub(crate) async fn restore_agent_in_tx(
+    tx: &mut Tx<'_>,
+    host: &Host,
+    root: ConversationId,
+    target: ConversationId,
+    new_name: Option<String>,
+) -> Result<AgentSummary, SessionError> {
+    let reg = tx.doc(root, Registry::default).await?;
+    let Some(existing) = reg.agents.get(&target).cloned() else {
+        return Err(SessionError::Rejected(format!(
+            "agent {target} does not exist under root {root}"
+        )));
+    };
+    if matches!(existing.binding, AgentBindingState::Refused { .. }) {
+        return Err(SessionError::Rejected(format!(
+            "agent {target} was never bound and cannot be restored"
+        )));
+    }
+    let desired = match new_name {
+        Some(name) => validate_name(&name).map_err(SessionError::Rejected)?,
+        None => existing.name.clone(),
+    };
+    if let Some(holder) = reg.active_named(&desired)
+        && holder.id != target
+    {
+        let suggestion = reg.suggest_free_name(&desired);
+        return Err(SessionError::Rejected(format!(
+            "Active agent name {desired:?} is already in use. Pass a free name such as {suggestion:?}."
+        )));
+    }
+    let rec = reg.agents.get_mut(&target).expect("checked above");
+    rec.name = desired;
+    rec.archived = false;
+    let rec_clone = rec.clone();
+    let reg_clone = reg.clone();
+    summarize_record_tx(tx, host, &reg_clone, &rec_clone).await
 }
 
 /// Signals `Quiet` to a submission's `Carrier` ONLY if `stopper` is `Some(from)` matching that

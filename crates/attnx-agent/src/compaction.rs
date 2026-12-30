@@ -17,7 +17,7 @@ use crate::beside::{self, Said};
 use crate::context::Context;
 use crate::documents::{
     Attempt, CompactionEnd, CompactionReason, CompactionReport, Live, LiveCompaction, Note, Retry,
-    RunReport,
+    RunReport, UsageKind,
 };
 use crate::generation;
 use crate::host::Host;
@@ -134,6 +134,7 @@ impl Task for Compaction {
             model,
             &mut request,
             at.attempt,
+            Some(UsageKind::Compaction),
         );
         let Said { answer, spent } = said.await;
         let error = match answer {

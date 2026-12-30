@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
-use crate::agents::{self, AGENT_TOOL, AgentToolStep};
+use crate::agents::{self, AGENT_TOOL, AgentToolStep, CallActor};
 use crate::calls::{Calls, stop_calls_of};
 use crate::documents::{
     Ask, BackgroundCall, Decision, Live, LiveProgram, Note, ProgramState, Settings, SlotStatus,
@@ -112,6 +112,7 @@ pub struct Call<'a> {
     host: &'a Host,
     allowed_tools: Vec<ToolSpec>,
     cwd: Option<String>,
+    actor: Option<CallActor>,
     output: Growing<Tail>,
 }
 
@@ -259,6 +260,11 @@ impl<'a> Call<'a> {
         self.cwd.as_deref()
     }
 
+    /// The bound attn actor identity of the calling conversation, when present.
+    pub fn actor(&self) -> Option<&CallActor> {
+        self.actor.as_ref()
+    }
+
     pub async fn sleep(&self, milliseconds: u64) {
         let session = self.run.session();
         session.sleep_until(session.now() + milliseconds).await
@@ -320,6 +326,12 @@ pub(crate) enum ToolInput {
         /// Frozen generation task ID when spawned by a `ToolInput::Program` host.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         generation: Option<TaskId>,
+        /// Owning `ToolInput::Program` host task ID when spawned inside a movable program.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program: Option<TaskId>,
+        /// Zero-based journal index inside the owning program host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
     },
     /// The call has its result, and goes on.
     Background { call: ToolCall, with: Value },
@@ -388,6 +400,48 @@ pub struct Found {
     pub end: ToolCallEnd,
     #[serde(flatten)]
     pub output: ToolOutput,
+}
+
+/// Durable metadata of a `ToolInput::Program` task, readable even after the program finishes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgramTaskInfo {
+    pub task: TaskId,
+    pub conversation: ConversationId,
+    pub generation: TaskId,
+    pub call: ToolCall,
+    pub description: Option<String>,
+    pub background: bool,
+    pub terminal: bool,
+}
+
+impl ProgramTaskInfo {
+    pub(crate) async fn read(
+        session: &Session,
+        task: TaskId,
+    ) -> Result<Option<Self>, SessionError> {
+        let Some(record) = session.read(move |records| records.task(task)).await? else {
+            return Ok(None);
+        };
+        let Ok(ToolInput::Program {
+            generation,
+            call,
+            description,
+            background,
+            ..
+        }) = serde_json::from_value::<ToolInput>(record.input)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(ProgramTaskInfo {
+            task: record.id,
+            conversation: record.conversation_id,
+            generation,
+            call,
+            description,
+            background,
+            terminal: matches!(record.state, TaskState::Terminal { .. }),
+        }))
+    }
 }
 
 impl NestedCall {
@@ -706,6 +760,22 @@ impl ToolTask {
             } else {
                 ProgramState::Foreground
             };
+            let start_entry = NewEntry {
+                kind: "program-start".into(),
+                data: Some(
+                    Note::ProgramStart {
+                        program: host,
+                        generation,
+                        call: asked.id.clone(),
+                        name: asked.name.clone(),
+                        description: description.clone(),
+                        background: launch.background,
+                    }
+                    .json(),
+                ),
+                ..NewEntry::default()
+            };
+            tx.append_entry(conversation, start_entry).await?;
             let live = tx.doc(conversation, Live::default).await?;
             live.programs.push(LiveProgram {
                 task: host,
@@ -912,12 +982,15 @@ impl ToolTask {
         };
         let allowed_tools =
             agents::effective_tools_for_session(run.session(), &self.0, run.conversation()).await?;
+        let actor =
+            agents::actor_for_session(run.session(), &self.0, run.conversation()).await?;
         let call = Call {
             run,
             asked,
             host: &self.0,
             allowed_tools,
             cwd,
+            actor,
             output: Growing::default(),
         };
         let work = match run.input() {
@@ -1246,6 +1319,36 @@ async fn store(
                 .map_or(*started_bg, |p| p.state == ProgramState::Background);
         let fallback = program::fallback_description(asked);
         let desc = description.as_deref().unwrap_or(fallback.as_str());
+        let (end_text, end_images) = {
+            let parts = output.clone().into_parts();
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter_map(|part| match part {
+                    Part::Text { text } => Some(text.as_str()),
+                    Part::Image { .. } => None,
+                })
+                .collect();
+            let images = parts.len() - texts.len();
+            (texts.join("\n"), images)
+        };
+        let end_entry = NewEntry {
+            kind: "program-end".into(),
+            data: Some(
+                Note::ProgramEnd {
+                    program: task.id,
+                    generation: *generation,
+                    call: asked.id.clone(),
+                    name: asked.name.clone(),
+                    end,
+                    text: end_text,
+                    images: end_images,
+                    details: output.details.clone(),
+                }
+                .json(),
+            ),
+            ..NewEntry::default()
+        };
+        tx.append_entry(conversation, end_entry).await?;
         if is_background {
             if end == ToolCallEnd::Aborted {
                 if let Some(bg) = removed_bg {
@@ -1314,9 +1417,14 @@ async fn store(
         let live = tx.doc(conversation, Live::default).await?;
         live.background.push(background);
     }
-    if let ToolInput::Nested { .. } = input {
+    if let ToolInput::Nested { program, index, .. } = input {
         let task = task.id;
-        let note = generation.map(|generation| Note::Nested { generation, task });
+        let note = generation.map(|generation| Note::Nested {
+            generation,
+            task,
+            program: *program,
+            index: *index,
+        });
         let entry = NewEntry {
             kind: "nested-call".into(),
             data: note.map(|note| note.json()),

@@ -9,8 +9,8 @@ use attnx_kernel::{
     ConversationId, Document, EntryId, EntryRecord, History, LatestFork, Place, RewindableFork,
     Signal, SubmissionId, TaskId,
 };
-use attnx_models::{AssistantMessage, Part, Usage};
-use attnx_telemetry::{RunEnd, ToolCallEnd};
+use attnx_models::{AssistantMessage, Billing, Part, Usage};
+use attnx_telemetry::{ModelCallEnd, RunEnd, ToolCallEnd};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -700,7 +700,43 @@ pub enum Note {
     },
     /// A call ended that another call made. The model does not see it. `Conversation::nested` says
     /// what it was and what it found.
-    Nested { generation: TaskId, task: TaskId },
+    Nested {
+        generation: TaskId,
+        task: TaskId,
+        /// Present when this nested call belongs to a `ToolInput::Program` host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        program: Option<TaskId>,
+        /// Zero-based journal index inside the owning program host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<usize>,
+    },
+    /// A whole-program host started under this conversation. Invisible to the model and outer view.
+    ProgramStart {
+        program: TaskId,
+        generation: TaskId,
+        call: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default)]
+        background: bool,
+    },
+    /// A foreground whole-program host moved into the background.
+    ProgramMoved { program: TaskId },
+    /// A whole-program host ended (completed, failed, or aborted). Invisible to the model and outer view.
+    ProgramEnd {
+        program: TaskId,
+        generation: TaskId,
+        call: String,
+        name: String,
+        end: ToolCallEnd,
+        text: String,
+        images: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
+    },
+    /// Durable usage and billing for one settled model call attempt on this conversation.
+    Usage(AttemptUsage),
     /// The model hears how a call ended in the background.
     Background {
         background: BackgroundCall,
@@ -772,6 +808,29 @@ pub struct RunReport {
     /// The tokens of the last model call, which are what the conversation takes up in the model's
     /// context. After a compaction it is an estimate, with all of them as `input`.
     pub context: Usage,
+}
+
+/// Which kind of durable model call produced a `Note::Usage` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UsageKind {
+    Generation,
+    Compaction,
+    Summary,
+}
+
+/// Durable billing and token accounting for one settled model call attempt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptUsage {
+    pub provider: String,
+    pub model: String,
+    pub kind: UsageKind,
+    pub attempt: u32,
+    pub end: ModelCallEnd,
+    pub milliseconds: u64,
+    pub usage: Usage,
+    pub billing: Billing,
 }
 
 impl Note {

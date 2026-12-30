@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use attnx_kernel::{ConversationId, Session, SessionError};
@@ -8,7 +10,7 @@ use futures::future::{LocalBoxFuture, join_all, ready};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-use crate::agents::{self, AgentBinding, AgentTool};
+use crate::agents::{self, AgentBinding, AgentTool, MainActor};
 use crate::documents::{ModelRef, RunReport, Settings};
 use crate::tool::Tool;
 
@@ -22,6 +24,7 @@ pub struct Host {
     pub(crate) telemetry: Telemetry,
     pub(crate) agent_binding: AgentBinding,
     pub(crate) movable_programs: bool,
+    pub(crate) main_actors: RefCell<BTreeMap<ConversationId, MainActor>>,
 }
 
 /// Validated model and effort resolved for a subagent.
@@ -317,6 +320,22 @@ impl Host {
             usage: answer.usage,
             billing,
         });
+    }
+
+    pub(crate) fn set_main_actor(&self, root: ConversationId, actor: Option<MainActor>) {
+        let mut map = self.main_actors.borrow_mut();
+        match actor {
+            Some(actor) => {
+                map.insert(root, actor);
+            }
+            None => {
+                map.remove(&root);
+            }
+        }
+    }
+
+    pub(crate) fn main_actor(&self, root: ConversationId) -> Option<MainActor> {
+        self.main_actors.borrow().get(&root).cloned()
     }
 
     pub(crate) fn tool_named(&self, name: &str) -> Option<&Rc<dyn Tool>> {

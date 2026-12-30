@@ -237,7 +237,8 @@ impl Bash {
         file: Option<&str>,
         hear: &mut dyn FnMut(&[u8]),
     ) -> Result<(Box<dyn Process>, End), ToolError> {
-        let process = self.shell.start(call.cwd(), command, file).await;
+        let anchor = call.actor().and_then(|actor| actor.anchor.as_deref());
+        let process = self.shell.start(call.cwd(), command, file, anchor).await;
         let mut process = process.map_err(ToolError::Failed)?;
         let too_long = async {
             match timeout {

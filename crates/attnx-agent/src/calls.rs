@@ -289,12 +289,15 @@ impl<'a> Calls<'a> {
             let by = &self.call.asked.id;
             let mut slots = Vec::new();
             for (name, arguments) in new {
-                let call = call_of(by, journal.calls.len(), name.clone(), arguments);
+                let index = journal.calls.len();
+                let call = call_of(by, index, name.clone(), arguments);
                 let id = call.id.clone();
                 let input = ToolInput::Nested {
                     by: by.clone(),
                     call,
                     generation: program_generation,
+                    program: is_program.then(|| run.id()),
+                    index: is_program.then_some(index),
                 };
                 let owner = TaskOwner::Task(run.id());
                 let task = tx.create_task::<ToolTask>(owner, input).await?;

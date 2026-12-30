@@ -9,14 +9,16 @@ use attnx_kernel::{
 use attnx_models::{
     Answer, AssistantMessage, CallError, Message, Remedy, Request, Reset, Setup, StopReason,
 };
-use attnx_telemetry::{Event, Resumed, RunEnd};
+use attnx_telemetry::{Event, ModelCallEnd, Resumed, RunEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::from_value;
 
 use crate::ahead::{self, Ahead, Draft};
 use crate::compaction::{self, Compaction, CompactionInput, Written};
 use crate::context::{self, Context};
-use crate::documents::{Attempt, CompactionReason, Live, ModelFailure, ModelRef, Retry, Slot};
+use crate::documents::{
+    Attempt, AttemptUsage, CompactionReason, Live, ModelFailure, ModelRef, Retry, Slot, UsageKind,
+};
 use crate::host::{Host, ModelCall};
 use crate::progress::show_while;
 use crate::reply::{self, ReplyDoc};
@@ -132,7 +134,11 @@ impl Generation {
         let settings = runs::settings_for_turn(session, conversation).await?;
         let (service, ModelRef { provider, model }) = match self.0.model(&settings) {
             Ok(found) => found,
-            Err(why) => return self.fail(run, Cause::Run(RunEnd::NoModel), why, None).await,
+            Err(why) => {
+                return self
+                    .fail(run, Cause::Run(RunEnd::NoModel), why, None, None)
+                    .await;
+            }
         };
         let context = Context::of(session, conversation).await?;
         let mut messages = context.messages();
@@ -141,7 +147,13 @@ impl Generation {
         if !matches!(last, Some(Message::User(_) | Message::ToolResult(_))) {
             let why = "The conversation has nothing to answer.";
             return self
-                .fail(run, Cause::Run(RunEnd::NothingToAnswer), why.into(), None)
+                .fail(
+                    run,
+                    Cause::Run(RunEnd::NothingToAnswer),
+                    why.into(),
+                    None,
+                    None,
+                )
                 .await;
         }
         let began = session.now();
@@ -173,7 +185,7 @@ impl Generation {
                     Ok(())
                 }
                 _ => {
-                    self.compact(run, this, CompactionReason::Threshold, None)
+                    self.compact(run, this, CompactionReason::Threshold, None, None)
                         .await
                 }
             };
@@ -231,22 +243,44 @@ impl Generation {
                 error.remedy
             }
         };
+        let billing = answer.billing.get();
         let call = ModelCall {
             attempt,
             answer: &message,
-            billing: answer.billing.get(),
+            billing,
             first_piece: first_piece.get().copied(),
             now,
         };
         self.0.report_call(conversation, call);
+        let attempt_usage = AttemptUsage {
+            provider: message.provider.clone(),
+            model: message.model.clone(),
+            kind: UsageKind::Generation,
+            attempt,
+            end: match message.stop_reason {
+                StopReason::Error => ModelCallEnd::Failed,
+                _ => ModelCallEnd::Answered,
+            },
+            milliseconds: now.saturating_sub(message.timestamp),
+            usage: message.usage,
+            billing,
+        };
         match message.stop_reason {
             StopReason::Error if remedy == Remedy::Shorten && can_shrink() => {
-                self.compact(run, this, CompactionReason::Overflow, Some(message))
-                    .await
+                self.compact(
+                    run,
+                    this,
+                    CompactionReason::Overflow,
+                    Some(message),
+                    Some(attempt_usage),
+                )
+                .await
             }
-            StopReason::Error => self.failed(run, this, message, remedy).await,
-            StopReason::ToolUse => self.call_tools(run, message).await,
-            _ => self.answered(run, message).await,
+            StopReason::Error => {
+                self.failed(run, this, message, remedy, attempt_usage).await
+            }
+            StopReason::ToolUse => self.call_tools(run, message, attempt_usage).await,
+            _ => self.answered(run, message, attempt_usage).await,
         }
     }
 
@@ -272,10 +306,14 @@ impl Generation {
         this: Try,
         reason: CompactionReason,
         message: Option<AssistantMessage>,
+        attempt_usage: Option<AttemptUsage>,
     ) -> Ran {
         let conversation = run.conversation();
         run.commit(async |tx| {
             keep(tx, conversation, message).await?;
+            if let Some(usage) = attempt_usage {
+                runs::append_usage(tx, conversation, usage).await?;
+            }
             let input = CompactionInput {
                 reason,
                 instructions: None,
@@ -316,7 +354,7 @@ impl Generation {
             TaskOutcome::Aborted { .. } => "It was stopped.".into(),
         };
         let why = format!("The conversation is too long, and it has no summary. {why}");
-        self.fail(run, end, why, None).await
+        self.fail(run, end, why, None, None).await
     }
 
     /// Asks again after the last process ended while the model answered.
@@ -337,9 +375,9 @@ impl Generation {
             return Ok(());
         }
         match wait(this.attempt, Remedy::Wait(0)) {
-            Some(wait) => self.retry(run, this, wait, why.into(), None).await,
+            Some(wait) => self.retry(run, this, wait, why.into(), None, None).await,
             None => {
-                self.fail(run, Cause::Run(RunEnd::Interrupted), why.into(), None)
+                self.fail(run, Cause::Run(RunEnd::Interrupted), why.into(), None, None)
                     .await
             }
         }
@@ -351,13 +389,23 @@ impl Generation {
         this: Try,
         message: AssistantMessage,
         remedy: Remedy,
+        attempt_usage: AttemptUsage,
     ) -> Ran {
         let why = message.error_message.clone().unwrap_or_default();
         match wait(this.attempt, remedy) {
-            Some(wait) => self.retry(run, this, wait, why, Some(message)).await,
-            None => {
-                self.fail(run, end(remedy, run.session().now()), why, Some(message))
+            Some(wait) => {
+                self.retry(run, this, wait, why, Some(message), Some(attempt_usage))
                     .await
+            }
+            None => {
+                self.fail(
+                    run,
+                    end(remedy, run.session().now()),
+                    why,
+                    Some(message),
+                    Some(attempt_usage),
+                )
+                .await
             }
         }
     }
@@ -370,10 +418,14 @@ impl Generation {
         wait: u64,
         error: String,
         message: Option<AssistantMessage>,
+        attempt_usage: Option<AttemptUsage>,
     ) -> Ran {
         let conversation = run.conversation();
         run.commit(async |tx| {
             keep(tx, conversation, message).await?;
+            if let Some(usage) = attempt_usage {
+                runs::append_usage(tx, conversation, usage).await?;
+            }
             let from = tx.now();
             let at = from + wait;
             tx.doc(conversation, Live::default).await?.attempt = Some(Attempt {
@@ -400,11 +452,15 @@ impl Generation {
         end: Cause,
         why: String,
         message: Option<AssistantMessage>,
+        attempt_usage: Option<AttemptUsage>,
     ) -> Ran {
         let conversation = run.conversation();
         let mut ended = None;
         run.commit(async |tx| {
             keep(tx, conversation, message).await?;
+            if let Some(usage) = attempt_usage {
+                runs::append_usage(tx, conversation, usage).await?;
+            }
             let outcome = Outcome::Failed(end, Some(why.clone()));
             ended = runs::end(tx, conversation, outcome).await?;
             Ok::<_, SessionError>(Step::Failed {
@@ -417,7 +473,12 @@ impl Generation {
         Ok(())
     }
 
-    async fn call_tools(&self, run: &Run<Self>, message: AssistantMessage) -> Ran {
+    async fn call_tools(
+        &self,
+        run: &Run<Self>,
+        message: AssistantMessage,
+        attempt_usage: AttemptUsage,
+    ) -> Ran {
         let conversation = run.conversation();
         run.commit(async |tx| {
             let calls = message
@@ -425,6 +486,7 @@ impl Generation {
                 .map(|call| (call.id.clone(), call.name.clone()));
             let calls: Vec<(String, String)> = calls.collect();
             let answer = runs::append_answer(tx, conversation, message).await?;
+            runs::append_usage(tx, conversation, attempt_usage).await?;
             let mut slots = Vec::new();
             for (call, name) in calls {
                 let input = ToolInput::Answered {
@@ -493,11 +555,17 @@ impl Generation {
         Ok(())
     }
 
-    async fn answered(&self, run: &Run<Self>, message: AssistantMessage) -> Ran {
+    async fn answered(
+        &self,
+        run: &Run<Self>,
+        message: AssistantMessage,
+        attempt_usage: AttemptUsage,
+    ) -> Ran {
         let conversation = run.conversation();
         let (mut ended, mut started) = (None, false);
         run.commit(async |tx| {
             let answer = runs::append_answer(tx, conversation, message).await?;
+            runs::append_usage(tx, conversation, attempt_usage).await?;
             ended = runs::end(tx, conversation, Outcome::Answered(answer)).await?;
             started = runs::start_next(tx, conversation).await?;
             Ok::<_, SessionError>(Step::Done(()))
