@@ -17,7 +17,7 @@ use crate::beside::{self, Said};
 use crate::context::Context;
 use crate::documents::{
     Attempt, CompactionEnd, CompactionReason, CompactionReport, Live, LiveCompaction, Note, Retry,
-    RunReport, Settings,
+    RunReport,
 };
 use crate::generation;
 use crate::host::Host;
@@ -83,8 +83,7 @@ impl Task for Compaction {
                 what: Resumed::ModelCall,
             });
         }
-        let settings = session.snapshot::<Settings>(conversation).await?;
-        let settings = settings.unwrap_or_default();
+        let settings = runs::settings_for_turn(session, conversation).await?;
         let model = match self.0.model(&settings) {
             Ok(found) => found,
             Err(why) => return self.fail(run, Cause::Run(RunEnd::NoModel), why, None).await,

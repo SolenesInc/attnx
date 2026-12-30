@@ -3390,3 +3390,103 @@ fn adversarial_regression_checks_deadlock_slot_status_reply_nested_origin_progra
         "reordering identical tools on fork must not emit cache-miss note: {fk_line}"
     );
 }
+
+#[test]
+fn r6_new_agent_intro_and_sender_labels_on_carrier_messages() {
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "sScout",
+                    "agent",
+                    json!({"name": "Scout", "task": "[actor:Scout] inspect repo", "wait": true}),
+                ),
+                Turn::call(
+                    "sNoAgent",
+                    "agent",
+                    json!({"name": "Leaf", "task": "[actor:Leaf] echo only", "tools": ["echo"], "wait": true}),
+                ),
+                Turn::call(
+                    "sAlpha",
+                    "agent",
+                    json!({"name": "Alpha", "task": "[actor:Alpha] message Scout", "wait": true}),
+                ),
+                Turn::say("All done."),
+            ],
+        ),
+        (
+            "Scout",
+            vec![
+                Turn::say("Scout initial done."),
+                Turn::say("Scout answered Alpha."),
+            ],
+        ),
+        ("Leaf", vec![Turn::say("Leaf done.")]),
+        (
+            "Alpha",
+            vec![
+                Turn::call(
+                    "a2s",
+                    "agent",
+                    json!({"action": "send", "to": "Scout", "message": "[actor:Scout] check line 10", "wait": true}),
+                ),
+                Turn::say("Alpha got Scout reply."),
+            ],
+        ),
+    ]);
+    lab.say("run r6");
+
+    let all = lab.agents(false);
+    let scout = id_of(all.iter().find(|a| a.name == "Scout").unwrap());
+    let leaf = id_of(all.iter().find(|a| a.name == "Leaf").unwrap());
+
+    // 1. Spawned child WITH `agent` tool gets sender label + intro naming itself, starter,
+    // return behavior, and `"parent"`.
+    let scout_users: Vec<String> = lab
+        .history(scout)
+        .into_iter()
+        .filter(|l| l.starts_with("user "))
+        .collect();
+    assert_eq!(
+        scout_users.len(),
+        2,
+        "expected initial task + sibling send: {scout_users:?}"
+    );
+    let first = &scout_users[0];
+    assert!(
+        first.contains("[from agent: main]"),
+        "spawned child first message must label sender `[from agent: main]`: {first}"
+    );
+    assert!(
+        first.contains("Scout") && first.contains("main") && first.contains("parent"),
+        "spawned child with `agent` tool must be told its name, starter, and \"parent\": {first}"
+    );
+
+    // 2. Sibling message carries `[from agent: Alpha]` and does NOT repeat the first-message intro.
+    let sibling_msg = &scout_users[1];
+    assert!(
+        sibling_msg.contains("[from agent: Alpha]") && sibling_msg.contains("check line 10"),
+        "sibling message must label sender `[from agent: Alpha]`: {sibling_msg}"
+    );
+    assert!(
+        !sibling_msg.contains("\"parent\""),
+        "follow-up sibling message should not repeat the spawn intro: {sibling_msg}"
+    );
+
+    // 3. Spawned child WITHOUT `agent` tool gets sender label + intro naming itself and starter,
+    // and does NOT claim it can message `"parent"`.
+    let leaf_first = lab
+        .history(leaf)
+        .into_iter()
+        .find(|l| l.starts_with("user "))
+        .expect("Leaf should have first user message");
+    assert!(
+        leaf_first.contains("[from agent: main]") && leaf_first.contains("Leaf"),
+        "Leaf first message must label sender and name Leaf: {leaf_first}"
+    );
+    assert!(
+        !leaf_first.contains("\"parent\""),
+        "Leaf without `agent` tool must not be told it can send to \"parent\": {leaf_first}"
+    );
+}

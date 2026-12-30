@@ -694,11 +694,20 @@ impl Carrier {
                 .map(|s| s.count)
                 .unwrap_or(0);
             if existing.is_none() {
+                let has_agent_tool = if input.first {
+                    let registry = tx.existing_doc::<Registry>(input.root).await?.cloned();
+                    effective_tool_names(&self.0, registry.as_ref(), input.to)
+                        .iter()
+                        .any(|tool| tool == AGENT_TOOL)
+                } else {
+                    false
+                };
+                let body = format_carrier_message(input, has_agent_tool);
                 let ask = Ask::Agent {
                     from: input.from,
                     from_name: input.from_name.clone(),
                     report: false,
-                    content: vec![Part::text(input.text.clone())],
+                    content: vec![Part::text(body)],
                 };
                 let (_, has_started) =
                     runs::queue_with_notify(tx, input.to, Some(request_id), ask, Some(notify))
@@ -1242,6 +1251,29 @@ async fn mark_delivered(
 
 fn sender_key_of(sender: ConversationId) -> String {
     sender.0.to_string()
+}
+
+fn format_carrier_message(input: &CarrierInput, has_agent_tool: bool) -> String {
+    if input.first {
+        let intro = if has_agent_tool {
+            format!(
+                "You are subagent {:?}, started by {}. Your final message goes back to {}. \
+                 You can also send updates or questions to \"parent\" with the `agent` tool.",
+                input.name, input.from_name, input.from_name
+            )
+        } else {
+            format!(
+                "You are subagent {:?}, started by {}. Your final message goes back to {}.",
+                input.name, input.from_name, input.from_name
+            )
+        };
+        format!(
+            "[from agent: {}]\n{intro}\n\n{}",
+            input.from_name, input.text
+        )
+    } else {
+        format!("[from agent: {}]\n{}", input.from_name, input.text)
+    }
 }
 
 fn carrier_request_id(carrier: TaskId, attempt: u8) -> String {

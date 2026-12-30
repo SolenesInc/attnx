@@ -1,8 +1,9 @@
 //! How runs begin and end, as parts of the commits that make it so.
 
 use attnx_kernel::{
-    ConversationId, EntryId, InputProgress, NewEntry, NewSubmission, SessionError, Settlement,
-    SubmissionId, SubmissionNotify, SubmissionProgress, TaskId, TaskOwner, Tx, Unanswered,
+    ConversationId, EntryId, InputProgress, NewEntry, NewSubmission, Session, SessionError,
+    Settlement, SubmissionId, SubmissionNotify, SubmissionProgress, TaskId, TaskOwner, Tx,
+    Unanswered,
 };
 use attnx_models::{AssistantMessage, Message, Part, StopReason, Usage, UserMessage};
 use attnx_telemetry::{RunEnd, ToolCallEnd};
@@ -42,6 +43,28 @@ impl Cause {
             Self::Model(failure) => (RunEnd::ModelError, Some(failure)),
         }
     }
+}
+
+/// Effective settings for the current turn, applying the frozen model and effort of a subagent's
+/// active run when present so mid-turn `agent(action: "update")` applies at the next turn boundary.
+pub(crate) async fn settings_for_turn(
+    session: &Session,
+    conversation: ConversationId,
+) -> Result<Settings, SessionError> {
+    let mut settings = session
+        .snapshot::<Settings>(conversation)
+        .await?
+        .unwrap_or_default();
+    if let Some(frozen) = session
+        .snapshot::<Live>(conversation)
+        .await?
+        .and_then(|live| live.run)
+        .and_then(|run| run.frozen)
+    {
+        settings.model = frozen.model;
+        settings.effort = frozen.effort;
+    }
+    Ok(settings)
 }
 
 pub(crate) async fn is_busy(
