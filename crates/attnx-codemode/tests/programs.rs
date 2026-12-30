@@ -3129,3 +3129,162 @@ fn r8_r9_r10_store_conflict_null_roundtrip_and_fork_with_queued_hear() {
         "fork while Ask::Hear is still queued in Inbox must emit tell_gone: {fork_hist:?}"
     );
 }
+
+#[test]
+fn stop_with_agents_returns_withdrawn_queued_messages_per_conversation() {
+    // Turn scope: main has an active turn and a queued user follow-up with a request_id.
+    let lab = RoutedLab::new(vec![
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "s",
+                    "agent",
+                    json!({ "name": "Worker", "task": "[actor:Worker] busy", "wait": true }),
+                ),
+                Turn::say("main done"),
+            ],
+        ),
+        (
+            "Worker",
+            vec![
+                Turn::call("hold", "echo", json!({ "text": "worker-gate" })),
+                Turn::say("worker done"),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "agent".into()]));
+    lab.say("start");
+    let worker = id_of(&lab.agents(false)[0]);
+    let main_id = lab.chat().id();
+
+    // Queue a user message on main while main is busy waiting on Worker.
+    let queued_main = lab
+        .machine
+        .run(
+            lab.chat()
+                .submit(Input::text("typed while busy").request_id("req-main-queued")),
+        )
+        .unwrap();
+    lab.machine.work();
+
+    let preview = lab
+        .machine
+        .run(lab.agent.preview_stop(StopScope::Turn {
+            conversation: main_id,
+        }))
+        .unwrap();
+    let result = lab
+        .machine
+        .run(lab.agent.stop_with_agents(StopSelection {
+            scope: StopScope::Turn {
+                conversation: main_id,
+            },
+            agents: preview
+                .agents
+                .into_iter()
+                .map(|a| ConfirmedAgentStop {
+                    conversation: a.conversation,
+                    operation: a.operation,
+                    allow_shared: false,
+                })
+                .collect(),
+        }))
+        .unwrap();
+    lab.machine.work();
+    assert!(result.stopped_primary);
+    let main_withdrawn = result
+        .withdrawn
+        .get(&main_id)
+        .expect("Turn stop must return withdrawn queued messages for main");
+    assert_eq!(main_withdrawn.len(), 1);
+    assert_eq!(main_withdrawn[0].id, queued_main);
+    assert_eq!(
+        main_withdrawn[0].request_id.as_deref(),
+        Some("req-main-queued")
+    );
+    assert!(!result.withdrawn.contains_key(&worker));
+
+    // Family scope: both main and Worker have queued personal messages when family stop runs.
+    let lab = RoutedLab::new(vec![
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "s",
+                    "agent",
+                    json!({ "name": "Worker", "task": "[actor:Worker] busy", "wait": true }),
+                ),
+                Turn::say("main done"),
+            ],
+        ),
+        (
+            "Worker",
+            vec![
+                Turn::call("hold", "echo", json!({ "text": "worker-gate" })),
+                Turn::say("worker done"),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "agent".into()]));
+    lab.say("start family");
+    let worker = id_of(&lab.agents(false)[0]);
+    let main_id = lab.chat().id();
+
+    let main_q = lab
+        .machine
+        .run(
+            lab.chat()
+                .submit(Input::text("main draft").request_id("req-fam-main")),
+        )
+        .unwrap();
+    let worker_q = lab
+        .machine
+        .run(
+            lab.agent
+                .conversation(worker)
+                .submit(Input::text("worker draft").request_id("req-fam-worker")),
+        )
+        .unwrap();
+    lab.machine.work();
+
+    let preview = lab
+        .machine
+        .run(lab.agent.preview_stop(StopScope::Family { root: main_id }))
+        .unwrap();
+    let result = lab
+        .machine
+        .run(lab.agent.stop_with_agents(StopSelection {
+            scope: StopScope::Family { root: main_id },
+            agents: preview
+                .agents
+                .into_iter()
+                .map(|a| ConfirmedAgentStop {
+                    conversation: a.conversation,
+                    operation: a.operation,
+                    allow_shared: true,
+                })
+                .collect(),
+        }))
+        .unwrap();
+    lab.machine.work();
+    assert!(result.stopped_primary);
+    assert_eq!(result.stopped_agents, vec![worker]);
+    let main_withdrawn = result
+        .withdrawn
+        .get(&main_id)
+        .expect("Family stop must return withdrawn queued messages for main");
+    assert_eq!(main_withdrawn.len(), 1);
+    assert_eq!(main_withdrawn[0].id, main_q);
+    assert_eq!(main_withdrawn[0].request_id.as_deref(), Some("req-fam-main"));
+    let worker_withdrawn = result
+        .withdrawn
+        .get(&worker)
+        .expect("Family stop must return withdrawn queued messages for Worker");
+    assert_eq!(worker_withdrawn.len(), 1);
+    assert_eq!(worker_withdrawn[0].id, worker_q);
+    assert_eq!(
+        worker_withdrawn[0].request_id.as_deref(),
+        Some("req-fam-worker")
+    );
+}

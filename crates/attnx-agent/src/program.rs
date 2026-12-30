@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::agents::{self, Carrier, CarrierInput, CarriersDoc, Registry};
 use crate::documents::{
-    Ask, BackgroundCall, Inbox, Live, LiveProgram, Note, ProgramState, Store, StoreConflict,
+    Ask, BackgroundCall, Inbox, Live, LiveProgram, Note, ProgramState, Queued, Store, StoreConflict,
 };
 use crate::runs;
 use crate::tail::Tail;
@@ -187,12 +187,16 @@ pub struct SkippedStop {
 }
 
 /// Result of `Agent::stop_with_agents`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StopResult {
     pub stopped_primary: bool,
     pub stopped_agents: Vec<ConversationId>,
     pub skipped: Vec<SkippedStop>,
+    /// Queued non-notice messages withdrawn and settled as aborted per conversation, so clients
+    /// can return them to each conversation's composer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub withdrawn: BTreeMap<ConversationId, Vec<Queued>>,
 }
 
 /// Normalizes an optional short description provided on a program launch.
@@ -827,10 +831,17 @@ pub(crate) async fn stop_with_agents(
                         || !aborted_fg.is_empty()
                         || !aborted_conv.is_empty()
                         || !withdrawn.is_empty();
+                    if !withdrawn.is_empty() {
+                        result.withdrawn.insert(conversation, withdrawn);
+                    }
                 }
                 StopScope::Family { root } => {
-                    result.stopped_primary =
+                    let (stopped, withdrawn) =
                         stop_conversation_all_work_in_tx(tx, root, root, &BTreeSet::new()).await?;
+                    result.stopped_primary = stopped;
+                    if !withdrawn.is_empty() {
+                        result.withdrawn.insert(root, withdrawn);
+                    }
                 }
             }
 
@@ -851,13 +862,16 @@ pub(crate) async fn stop_with_agents(
                         )
                         .await?;
                         if is_family {
-                            stop_conversation_all_work_in_tx(
+                            let (_, withdrawn) = stop_conversation_all_work_in_tx(
                                 tx,
                                 root,
                                 conversation,
                                 &quiet_carriers,
                             )
                             .await?;
+                            if !withdrawn.is_empty() {
+                                result.withdrawn.insert(conversation, withdrawn);
+                            }
                         } else {
                             stop_agent_active_turn_in_tx(tx, root, conversation, &quiet_carriers)
                                 .await?;
@@ -878,13 +892,16 @@ pub(crate) async fn stop_with_agents(
                         )
                         .await?;
                         if is_family {
-                            stop_conversation_all_work_in_tx(
+                            let (_, withdrawn) = stop_conversation_all_work_in_tx(
                                 tx,
                                 root,
                                 conversation,
                                 &quiet_carriers,
                             )
                             .await?;
+                            if !withdrawn.is_empty() {
+                                result.withdrawn.insert(conversation, withdrawn);
+                            }
                         } else {
                             stop_agent_pending_in_tx(
                                 tx,
@@ -914,7 +931,7 @@ async fn stop_conversation_all_work_in_tx(
     root: ConversationId,
     conversation: ConversationId,
     quiet_carriers: &BTreeSet<TaskId>,
-) -> Result<bool, SessionError> {
+) -> Result<(bool, Vec<Queued>), SessionError> {
     let stop_count = agents::record_stop(tx, conversation).await?;
     agents::quiet_specific_carriers(tx, quiet_carriers).await?;
     let mut stopped_any = false;
@@ -959,7 +976,7 @@ async fn stop_conversation_all_work_in_tx(
         .await?;
         stopped_any = true;
     }
-    Ok(stopped_any)
+    Ok((stopped_any, withdrawn))
 }
 
 /// Filters `carriers` down to only those whose originating program or run is actually being
