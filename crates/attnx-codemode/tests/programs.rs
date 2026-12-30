@@ -1633,7 +1633,7 @@ fn stale_save_conflict_rejects_atomically_and_fresh_program_can_deliberately_ove
             .find(|l| l.starts_with("tool#late error"))
             .expect("late call must fail on conflict");
         assert!(late_line.contains("result still available"), "{late_line}");
-        assert!(late_line.contains("Key \"answer\" changed"), "{late_line}");
+        assert!(late_line.contains("key \"answer\" changed"), "{late_line}");
         assert!(late_line.contains("\"saved\":false"), "{late_line}");
         assert!(late_line.contains("\"current\":\"newer\""), "{late_line}");
     }

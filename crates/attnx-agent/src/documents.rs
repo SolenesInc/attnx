@@ -115,7 +115,7 @@ impl Store {
                                 too_large: true,
                                 bytes: Some(bytes),
                                 hint: Some(format!(
-                                    "Call load({key:?}) in a fresh program to inspect the current value."
+                                    "Value omitted for size. Call load({key:?}) in a fresh program to read it."
                                 )),
                             });
                         }

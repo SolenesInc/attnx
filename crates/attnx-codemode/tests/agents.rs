@@ -1906,7 +1906,11 @@ fn fork_retirement_rejects_owned_root_and_retires_old_family_without_waking() {
         .machine
         .run(lab.agent.conversation(old_child).stop_others())
         .unwrap_err();
-    assert!(err.to_string().contains("owned subagent"));
+    assert!(
+        err.to_string()
+            .contains("subagent and cannot be opened as the main conversation"),
+        "{err}"
+    );
 
     // Fork main at `fork_at` to create a new root branch R2, then switch to R2 via `R2.stop_others()`.
     let r2 = lab.machine.run(lab.chat().fork(fork_at)).unwrap();

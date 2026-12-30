@@ -826,7 +826,7 @@ fn a_client_decides_whether_a_call_runs() {
     lab.heard();
     lab.work("d3", refuse);
     let why = format!(
-        "the call {} does not wait for a decision on this target",
+        "Tool call {} is not waiting for approval on this target.",
         calls[1].0
     );
     assert_eq!(
@@ -997,7 +997,9 @@ fn a_session_that_was_lost_is_not_taken_for_the_old_one() {
     lab.heard();
     let after = lab.client.borrow().after.unwrap();
     let lab = Lab::open(Machine::new(), lab.client, []);
-    let why = format!("the session does not hold position {after}");
+    let why = format!(
+        "This session does not contain position {after} in conversation 1. Reopen from the start or check that this is the right session file."
+    );
     let refused = json!({"type": "refused", "why": why});
     let mut heard = lab.heard();
     heard.dedup();
@@ -1340,7 +1342,7 @@ fn a_fork_needs_a_position_that_the_conversation_holds() {
     let (lab, _) = two_exchanges();
     let first = lab.conversation();
     let lab = lab.open_other(&first, json!({"fork": true}), []);
-    let why = "a fork needs the position that it goes on from";
+    let why = "Forking requires a saved position (after) to branch from.";
     assert_eq!(lab.heard(), [json!({"type": "refused", "why": why})]);
     let lab = lab.open_other(&first, json!({"fork": true, "after": 9999}), []);
     let lost =

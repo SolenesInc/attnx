@@ -61,13 +61,14 @@ impl Tool for CodeMode {
                  parsed JSON when the server returns JSON or structuredContent, otherwise text (up \
                  to {} KiB), and throw on MCP errors; `tools.read` returns text (up to {} KiB); \
                  other tools return text without images and throw on error. Make calls at the same \
-                 `Promise.allSettled`. Keep JSON values across programs in this conversation with \
-                 `store(key, value)` (pass `undefined` to delete; up to {} KiB per value, {} KiB \
-                 total; saved only when the program succeeds) and read them with `load(key)` \
-                 (returns `undefined` if absent; kept values survive compaction). You get what the \
-                 program returns (compact JSON for non-strings), and what it writes with \
-                 console.log: at most the last {MAX_LINES} lines or {} KB. The program has no \
-                 modules, network, files or timers of its own.",
+                 time with `Promise.all` or `Promise.allSettled`. Keep JSON values across programs \
+                 in this conversation with `store(key, value)` (pass `undefined` to delete; up to \
+                 {} KiB per value, {} KiB total; saved together only when the program succeeds and \
+                 no written key changed while it ran) and read them with `load(key)` (returns \
+                 `undefined` if absent; kept values survive compaction). You get what the program \
+                 returns (compact JSON for non-strings), and what it writes with console.log: at \
+                 most the last {MAX_LINES} lines or {} KB. The program has no modules, network, \
+                 files or timers of its own.",
                 PROGRAM_MAX_BYTES / 1024,
                 PROGRAM_MAX_BYTES / 1024,
                 PROGRAM_MAX_BYTES / 1024,
@@ -87,21 +88,26 @@ impl Tool for CodeMode {
     fn program_spec(&self) -> Option<ToolSpec> {
         let mut spec = self.spec();
         spec.description.push_str(
-            " Pass `background: true` (with an optional short `description`) to start the whole \
-             program in the background and return its ID immediately; you will receive one \
-             message when it finishes.",
+            " Pass `background: true` to start the program in the background and return its ID \
+             immediately, with an optional short `description` as its label. One message arrives \
+             when it finishes, so keep working or end your turn. The user can also move a running \
+             program to the background, which returns its ID here and sends one message when it \
+             finishes.",
         );
         spec.parameters = json!({
             "type": "object",
             "properties": {
-                "code": {"type": "string"},
+                "code": {
+                    "type": "string",
+                    "description": "JavaScript or TypeScript body of an async function."
+                },
                 "background": {
                     "type": "boolean",
-                    "description": "Start this program in the background and return immediately with its program ID."
+                    "description": "Start this program in the background and return its ID immediately."
                 },
                 "description": {
                     "type": "string",
-                    "description": "Short description shown while the program runs and in its completion notice."
+                    "description": "Short label shown while the program runs and in its completion notice."
                 }
             },
             "required": ["code"],

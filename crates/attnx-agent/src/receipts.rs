@@ -259,7 +259,7 @@ pub(crate) async fn execute(
                     return Ok::<_, SessionError>(existing.receipt.clone());
                 }
                 return Ok(WorkReceipt::rejected(
-                    "request ID was already used for a different command",
+                    "This request ID was already used for a different command. Send a new request ID.",
                 ));
             }
             let receipt = run_action(tx, host, root, action, &mut outcome).await?;
@@ -290,30 +290,30 @@ async fn ensure_agent_writable(
     }
     let Some(reg) = tx.existing_doc::<Registry>(root).await? else {
         return Ok(Err(WorkReceipt::rejected(format!(
-            "agent {conversation} is not registered under root {root}"
+            "Agent {conversation} does not belong to conversation {root}."
         ))));
     };
     let Some(rec) = reg.agents.get(&conversation) else {
         return Ok(Err(WorkReceipt::rejected(format!(
-            "agent {conversation} is not registered under root {root}"
+            "Agent {conversation} does not belong to conversation {root}."
         ))));
     };
     match &rec.binding {
         AgentBindingState::Pending { .. } => {
             return Ok(Err(WorkReceipt::rejected(format!(
-                "agent {conversation} is awaiting identity binding"
+                "Agent {conversation} is not ready yet (waiting to be bound). Try again once it starts."
             ))));
         }
         AgentBindingState::Refused { .. } => {
             return Ok(Err(WorkReceipt::rejected(format!(
-                "agent {conversation} binding was refused"
+                "Agent {conversation} never started because host binding was refused."
             ))));
         }
         AgentBindingState::Bound { .. } => {}
     }
     if rec.archived {
         return Ok(Err(WorkReceipt::rejected(format!(
-            "agent {conversation} is archived and must be restored before accepting work"
+            "Agent {conversation} is archived. Restore it before sending new work."
         ))));
     }
     Ok(Ok(()))
@@ -410,7 +410,7 @@ async fn run_action(
                 .await?
             else {
                 return Ok(WorkReceipt::rejected(format!(
-                    "there is no message {original_request}"
+                    "Request {original_request:?} was not found in conversation {conversation}."
                 )));
             };
             let withdrawn = withdraw_submission_in_tx(tx, conversation, submission.id).await?;
@@ -454,7 +454,7 @@ async fn run_action(
             }
             if runs::is_busy(tx, conversation).await? {
                 return Ok(WorkReceipt::rejected(format!(
-                    "conversation {conversation} works already"
+                    "Conversation {conversation} is already running."
                 )));
             }
             let submission = NewSubmission {
@@ -481,7 +481,7 @@ async fn run_action(
         } => {
             let Some(live) = tx.existing_doc::<Live>(conversation).await? else {
                 return Ok(WorkReceipt::rejected(format!(
-                    "the call {call} does not wait for a decision on this target"
+                    "Tool call {call} is not waiting for approval on this target."
                 )));
             };
             let matches_hold = match program {
@@ -506,23 +506,23 @@ async fn run_action(
             };
             if !matches_hold {
                 return Ok(WorkReceipt::rejected(format!(
-                    "the call {call} does not wait for a decision on this target"
+                    "Tool call {call} is not waiting for approval on this target."
                 )));
             }
             let Some(task_rec) = tx.task(task).await? else {
                 return Ok(WorkReceipt::rejected(format!(
-                    "the call {call} does not exist"
+                    "Tool call {call} was not found."
                 )));
             };
             if task_rec.conversation_id != conversation {
                 return Ok(WorkReceipt::rejected(format!(
-                    "the call {call} belongs to another conversation"
+                    "Tool call {call} belongs to a different conversation."
                 )));
             }
             match tx.signal(task, Decision::KEY, &decision).await? {
                 Delivery::Delivered => Ok(WorkReceipt::accepted(None)),
                 _ => Ok(WorkReceipt::rejected(format!(
-                    "the call {call} is decided already"
+                    "Tool call {call} has already been decided."
                 ))),
             }
         }
@@ -537,9 +537,9 @@ async fn run_action(
                     .and_then(|live| live.run.as_ref())
                     .map(|run| run.origin.unwrap_or(run.task));
                 if current_run != Some(want) {
-                    return Ok(WorkReceipt::rejected(
-                        "the run has changed or already ended",
-                    ));
+                    return Ok(WorkReceipt::rejected(format!(
+                        "Nothing was stopped because the active run on conversation {conversation} has already changed or ended."
+                    )));
                 }
             }
             let stop_count = agents::record_stop(tx, conversation).await?;
@@ -571,12 +571,16 @@ async fn run_action(
             if let Some(want) = expected_run
                 && want != program_id
             {
-                return Ok(WorkReceipt::rejected("the program does not match"));
+                return Ok(WorkReceipt::rejected(format!(
+                    "Nothing was stopped because program {program_id} does not match the expected run."
+                )));
             }
             if program::stop_program_in_tx(tx, conversation, program_id).await? {
                 Ok(WorkReceipt::accepted(None))
             } else {
-                Ok(WorkReceipt::rejected("the program is not running"))
+                Ok(WorkReceipt::rejected(format!(
+                    "Program {program_id} is not running."
+                )))
             }
         }
         WorkAction::MoveProgram {
@@ -585,11 +589,13 @@ async fn run_action(
         } => match program::move_program_in_tx(tx, conversation, program_id).await? {
             MoveOutcome::Moved => Ok(WorkReceipt::accepted(Some(json!({"outcome": "moved"})))),
             MoveOutcome::AlreadyBackground => Ok(WorkReceipt::rejected_with(
-                "the program is already in the background",
+                format!("Program {program_id} is already running in the background."),
                 Some(json!({"outcome": "alreadyBackground"})),
             )),
             MoveOutcome::NotForeground => Ok(WorkReceipt::rejected_with(
-                "the program is not running in the foreground",
+                format!(
+                    "Program {program_id} is not running in the foreground, so it cannot be moved to the background."
+                ),
                 Some(json!({"outcome": "notForeground"})),
             )),
         },
@@ -663,7 +669,7 @@ async fn run_action(
                 };
                 if !matches_target {
                     return Ok(WorkReceipt::rejected(
-                        "the stop preview is stale: expected live state changed",
+                        "Nothing was stopped because the running work changed after the stop preview. Preview again before stopping.",
                     ));
                 }
             }

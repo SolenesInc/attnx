@@ -33,7 +33,7 @@ pub const AGENT_TOOL: &str = "agent";
 const MAX_NAME_LEN: usize = 200;
 const SCAN_PAGE: usize = 64;
 
-/// Bound attn identity supplied for `main` on `Open`.
+/// Host identity (`session` and optional `anchor`) supplied for `main` when opening a session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MainActor {
@@ -42,8 +42,8 @@ pub struct MainActor {
     pub anchor: Option<String>,
 }
 
-/// Resolved per-call attn identity attached to MCP calls (`_meta["attn/actor"]`)
-/// and bash processes (`ATTN_TERMINAL_ID`).
+/// Resolved per-call host identity (attached as `_meta["attn/actor"]` for MCP servers marked
+/// `"attn": true` and `ATTN_TERMINAL_ID` for bash under `attnx serve`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallActor {
@@ -1474,7 +1474,7 @@ pub(crate) async fn root_of_session(
     }
 }
 
-/// Resolves the bound attn actor identity for a tool call on `conversation`.
+/// Resolves the bound host actor identity for a tool call on `conversation`.
 ///
 /// For a root conversation (`conversation == root`), uses `Host::main_actor(root)`.
 /// For a subagent (`conversation != root`), reads `Registry.agents[conversation].binding` and
@@ -1698,7 +1698,7 @@ pub(crate) async fn bind_agent_in_tx(
     let registry = tx.doc(root, Registry::default).await?;
     let Some(rec) = registry.agents.get_mut(&agent) else {
         return Err(SessionError::Rejected(format!(
-            "agent {agent} is not registered under root {root}"
+            "Agent {agent} does not belong to conversation {root}."
         )));
     };
     match &rec.binding {
@@ -1708,7 +1708,7 @@ pub(crate) async fn bind_agent_in_tx(
                 anchor: want_a,
             } if session == want_s && anchor == want_a => Ok(BindOutcome::AlreadyApplied),
             _ => Err(SessionError::Rejected(format!(
-                "agent {agent} is already bound with a different identity"
+                "Agent {agent} is already bound to a different session."
             ))),
         },
         AgentBindingState::Refused { reason } => match &decision {
@@ -1716,7 +1716,7 @@ pub(crate) async fn bind_agent_in_tx(
                 Ok(BindOutcome::AlreadyApplied)
             }
             _ => Err(SessionError::Rejected(format!(
-                "agent {agent} binding was already refused"
+                "Agent {agent} binding was already refused with a different reason."
             ))),
         },
         AgentBindingState::Pending {
@@ -1726,7 +1726,7 @@ pub(crate) async fn bind_agent_in_tx(
         } => {
             if expected != &request {
                 return Err(SessionError::Rejected(format!(
-                    "binding request {request:?} does not match pending request {expected:?}"
+                    "Binding request {request:?} for agent {agent} does not match the pending request {expected:?}."
                 )));
             }
             let launcher = *launcher;
@@ -1999,7 +1999,7 @@ pub(crate) async fn archive_agent_in_tx(
     let reg = tx.doc(root, Registry::default).await?;
     if !reg.agents.contains_key(&target) {
         return Err(SessionError::Rejected(format!(
-            "agent {target} does not exist under root {root}"
+            "Agent {target} does not belong to conversation {root}."
         )));
     }
     stop_target(tx, root, target, None, true).await?;
@@ -2031,12 +2031,12 @@ pub(crate) async fn restore_agent_in_tx(
     let reg = tx.doc(root, Registry::default).await?;
     let Some(existing) = reg.agents.get(&target).cloned() else {
         return Err(SessionError::Rejected(format!(
-            "agent {target} does not exist under root {root}"
+            "Agent {target} does not belong to conversation {root}."
         )));
     };
     if matches!(existing.binding, AgentBindingState::Refused { .. }) {
         return Err(SessionError::Rejected(format!(
-            "agent {target} was never bound and cannot be restored"
+            "Agent {target} never started because host binding was refused, so it cannot be restored."
         )));
     }
     let desired = match new_name {

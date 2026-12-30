@@ -31,7 +31,7 @@ pub struct SqliteMigration {
     pub statements: &'static [&'static str],
 }
 
-/// Ordered forward-only SQLite schema migrations applied on open (matching pi-durable).
+/// Ordered forward-only SQLite schema migrations applied when opening a session.
 pub const SQLITE_MIGRATIONS: &[SqliteMigration] = &[
     SqliteMigration {
         version: 1,
@@ -166,13 +166,13 @@ impl<D: Sql> Tables<D> {
         let target = migrations
             .last()
             .map(|m| m.version)
-            .ok_or("at least one SQLite migration is required")?;
+            .ok_or("SQLite storage requires at least one migration.")?;
         for (index, migration) in migrations.iter().enumerate() {
             let expected = (index as i64) + 1;
             if migration.version != expected {
                 return Err(format!(
-                    "SQLite migrations must be numbered sequentially from 1, got {} at position {}",
-                    migration.version, expected
+                    "SQLite migrations must be numbered sequentially starting at 1. Expected version {expected}, got {}.",
+                    migration.version
                 ));
             }
         }
@@ -186,11 +186,13 @@ impl<D: Sql> Tables<D> {
             let version = integer(schema.first().ok_or("the session row is missing")?, 0)? as i64;
             if version > target {
                 return Err(format!(
-                    "this attnx reads up to schema {target}, not {version}"
+                    "This session file uses schema version {version}, which is newer than the maximum version ({target}) this version of attnx supports. Update attnx to open it."
                 ));
             }
             if version < 1 {
-                return Err(format!("this attnx cannot read schema {version}"));
+                return Err(format!(
+                    "This session file has an invalid schema version ({version}). Expected version 1 through {target}."
+                ));
             }
             version
         };

@@ -12,10 +12,10 @@ use serde_json::{Map, Value};
 /// message or a new field is no such change, because both sides ignore what they do not know.
 pub const VERSION: u32 = 2;
 
-/// Explicit target of a protocol-2 stream or command.
+/// Target of a protocol 2 command, stream frame, or family entry.
 ///
-/// Serializes as `{"main":true}`, `{"agent":<id>}`, or `{"program":<id>}`. Rejects `{"main":false}`
-/// or mixed fields at parse time.
+/// Serializes as `{"main": true}`, `{"agent": id}`, or `{"program": id}`. Rejects
+/// `{"main": false}` and objects with zero or more than one field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Subject {
     Main,
@@ -76,11 +76,13 @@ impl<'de> Deserialize<'de> for Subject {
         let raw = Raw::deserialize(deserializer)?;
         match (raw.main, raw.agent, raw.program) {
             (Some(true), None, None) => Ok(Subject::Main),
-            (Some(false), None, None) => Err(serde::de::Error::custom("subject.main must be true")),
+            (Some(false), None, None) => Err(serde::de::Error::custom(
+                "subject.main must be true (use {\"main\": true} to target main)",
+            )),
             (None, Some(agent), None) => Ok(Subject::Agent { agent }),
             (None, None, Some(program)) => Ok(Subject::Program { program }),
             _ => Err(serde::de::Error::custom(
-                "subject must be exactly one of {main: true}, {agent: id}, or {program: id}",
+                "subject must be exactly one of {\"main\": true}, {\"agent\": id}, or {\"program\": id}",
             )),
         }
     }
@@ -119,28 +121,35 @@ pub struct ExpectedStop {
     rename_all_fields = "camelCase"
 )]
 pub enum Command {
-    /// The first message. Preflights `protocol`, `conversation`, `after`, and every cursor in
-    /// `resumeWork` before mutating state, calling `stop_others`, or running any tasks.
+    /// The first message on a connection. Checks `protocol`, `conversation`, `after`, and every
+    /// cursor in `resumeWork` before changing the session, stopping other root families, or
+    /// starting tasks.
     Open {
         protocol: u32,
-        /// The last position that the client stored for main. None replays main from its start.
+        /// Last `Position.after` stored by the client for `main`. Omit to replay `main` from its
+        /// start.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<EntryId>,
-        /// The root conversation from `Message::Opened`. None opens the initial root (1).
+        /// Root conversation ID from an earlier `Message::Opened`. Omit to open the initial root
+        /// (`1`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<ConversationId>,
-        /// Opens a new root conversation forked from `after`.
+        /// Starts a new root conversation forked at `after`. Requires `after` and an empty
+        /// `resumeWork`.
         #[serde(default)]
         fork: bool,
         setup: Setup,
-        /// Bound attn identity for `main` (root conversation).
+        /// External host identity (`session` and optional `anchor`) for `main`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         main_actor: Option<MainActor>,
-        /// Stored cursors for subagents and programs under the opened root.
+        /// Stored `Position.after` cursors for subagents and programs under the opened root.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         resume_work: Vec<Cursor>,
     },
-    /// Binds or refuses a spawned subagent awaiting external attn identity binding.
+    /// Binds or refuses a spawned subagent waiting for host session identity (`phase: "binding"`).
+    ///
+    /// Pass either a non-empty `session` (with optional `anchor`) or a non-empty `refusal`, never
+    /// both. `request` must match `Work.bindRequest` from `Message::Family`.
     Bind {
         root: ConversationId,
         agent: ConversationId,
@@ -152,7 +161,12 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         refusal: Option<String>,
     },
-    /// Explicit target-addressed command for `main`, a subagent, or a program.
+    /// Target-addressed command for `main`, a subagent, or a program.
+    ///
+    /// Every mutating operation commits its effect and `Message::Receipt` atomically under
+    /// `(root, subject, request)`. Replaying the same `(root, subject, request)` with the same
+    /// operation returns the stored receipt without repeating the effect. Reusing `request` for a
+    /// different operation is rejected.
     Work {
         root: ConversationId,
         subject: Subject,
@@ -166,53 +180,64 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Operation {
-    /// Sends a message to a conversation (`main` or `agent`).
+    /// Sends a message to `main` or a bound, active subagent.
     Submit {
         content: Vec<Part>,
         #[serde(default)]
         mode: Mode,
     },
-    /// Takes back a queued message by its original `request` ID.
+    /// Takes back a queued message or compaction request on `main` or a subagent by its original
+    /// `request` ID.
     Withdraw { original_request: String },
-    /// Replaces a conversation's setup from its next model call (or next subagent turn).
+    /// Replaces a conversation's setup starting from its next model call (or next turn for a
+    /// subagent).
     Configure { setup: Setup },
-    /// Requests a manual compaction of a conversation.
+    /// Requests manual compaction of `main` or a bound, active subagent.
     Compact {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instructions: Option<String>,
     },
-    /// Asks the model something beside a conversation without storing it.
+    /// Asks the model a question beside `main` or a bound, active subagent without storing it or
+    /// running tools.
     AskBeside { question: String },
-    /// Starts a run without a new message after a failed run.
+    /// Starts a new run without a new message on `main` or a bound, active subagent when it is
+    /// idle (for example, after a failed run).
     Continue,
-    /// Decides a waiting tool call (`status == asking`) owned by the exact target subject.
-    /// `call` is the generation-qualified item ID (`"{generation}/{call}"`) reported in `HoldRef.call`.
+    /// Allows or refuses a waiting tool call (`status: "asking"`) owned by `subject`.
+    /// `call` and `task` come from `HoldRef` in `Message::Family` (`call` is `"{generation}/{call}"`).
     Decide {
         call: String,
         task: TaskId,
         #[serde(flatten)]
         decision: Decision,
     },
-    /// Stops a conversation's turn or a single program, optionally matching `expectedRun`.
+    /// Stops a conversation's active turn (and its foreground programs, withdrawing queued work)
+    /// or stops a single program. When `expectedRun` is set, rejects if the live run or program ID
+    /// no longer matches.
     Stop {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_run: Option<TaskId>,
     },
     /// Moves a foreground program (`Subject::Program`) into the background.
     Move,
-    /// Archives a subagent (`Subject::Agent`), stopping its active turn and withdrawing queued work.
+    /// Archives a subagent (`Subject::Agent`), stopping its active turn, withdrawing queued work,
+    /// and freeing its name.
     Archive,
-    /// Restores an archived subagent (`Subject::Agent`), optionally assigning a free name.
+    /// Restores an archived subagent (`Subject::Agent`), optionally assigning a new free name.
     Restore {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    /// Previews exact live programs, runs, and additional senders affected by a stop.
+    /// Previews the exact live programs, subagent turns, and additional senders affected by
+    /// stopping `subject`. Set `scope: "family"` (only on `main`) to preview stopping the whole
+    /// root family.
     PreviewStop {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scope: Option<PreviewScope>,
     },
-    /// Atomically stops the primary target and confirmed agent operations from a fresh preview.
+    /// Atomically verifies `expected` live runs, stops `subject` (or the whole family when
+    /// `scope: "family"` on `main`), and stops the confirmed agent operations in `selected` from a
+    /// fresh `previewStop`. Returns any withdrawn queued messages in `Receipt.value.withdrawn`.
     StopGroup {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scope: Option<PreviewScope>,
@@ -269,7 +294,8 @@ pub struct Work {
     pub holds: Vec<HoldRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Present when `phase == WorkPhase::Binding`; echoes the expected `Bind.request` token.
+    /// Present when `phase` is `WorkPhase::Binding`. Pass this exact token as
+    /// `Command::Bind.request`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_request: Option<String>,
 }
@@ -346,7 +372,7 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         removed: Vec<Subject>,
     },
-    /// Confirmation that a `Command::Bind` decision was applied (or idempotently replayed).
+    /// Confirms that `Command::Bind` applied (or idempotently matched an earlier bind or refusal).
     Bound {
         root: ConversationId,
         agent: ConversationId,
@@ -362,7 +388,8 @@ pub enum Message {
         subject: Subject,
         frame: Frame,
     },
-    /// Durable receipt for one `Command::Work` (or rejected `Command::Bind`).
+    /// Result of one `Command::Work`, or a rejection of `Command::Bind`. For mutating commands,
+    /// the receipt is stored atomically with the effect.
     Receipt {
         root: ConversationId,
         subject: Subject,
@@ -375,7 +402,8 @@ pub enum Message {
     },
     /// Diagnostic telemetry event. Holds no conversation text.
     Event { event: Event },
-    /// Connection-level refusal (handshake/protocol error or malformed JSON line).
+    /// Connection-level refusal (failed `Open`, malformed JSON line, or a second `Open`). A
+    /// failed `Open` ends the connection. Other refusals leave it open.
     Refused { why: String },
 }
 

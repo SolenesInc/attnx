@@ -455,7 +455,7 @@ impl Conversation {
                     .is_some()
                 {
                     return Err(SessionError::Rejected(format!(
-                        "conversation {} is an owned subagent and cannot be opened as root",
+                        "Conversation {} is a subagent and cannot be opened as the main conversation. Open its root conversation instead.",
                         self.id
                     )));
                 }

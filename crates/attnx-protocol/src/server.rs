@@ -127,7 +127,7 @@ pub async fn serve(
                 Event::Line(None) => return Ok(()),
                 Event::Line(Some(line)) => match read(&line) {
                     Ok(Command::Open { .. }) => {
-                        refuse("the session is open already".into());
+                        refuse("This session is already open.".into());
                     }
                     Ok(Command::Bind {
                         root: cmd_root,
@@ -633,25 +633,31 @@ async fn open(
         resume_work,
     } = read(line)?
     else {
-        return rejected("the first message must be open");
+        return rejected("The first command must be open.");
     };
     if protocol != VERSION {
-        return rejected(format!("attnx speaks protocol {VERSION}, not {protocol}"));
+        return rejected(format!(
+            "This attnx speaks protocol {VERSION}, not protocol {protocol}. Update the client or attnx so both match."
+        ));
     }
 
     // Phase 1: Pure read-only preflight of root, main cursor, fork args, and EVERY resumeWork
     // cursor BEFORE any mutation (`fork`, `configure`, `stop_others`, or starting tasks).
     let mut root_chat = conversation.map_or_else(|| agent.root(), |id| agent.conversation(id));
     let root_id = root_chat.id();
-    let lost =
-        |conv: ConversationId, at: Option<EntryId>, subject: Option<Subject>, what: String| {
-            send(Message::Lost {
-                conversation: conv,
-                after: at,
-                subject,
-            });
-            rejected(format!("the session does not hold {what}"))
-        };
+    let lost = |conv: ConversationId,
+                at: Option<EntryId>,
+                subject: Option<Subject>,
+                what: String| {
+        send(Message::Lost {
+            conversation: conv,
+            after: at,
+            subject,
+        });
+        rejected(format!(
+            "This session does not contain {what}. Reopen from the start or check that this is the right session file."
+        ))
+    };
 
     let conv_rec = agent
         .session()
@@ -667,7 +673,7 @@ async fn open(
     };
     if conv_rec.owner.is_some() {
         return rejected(format!(
-            "conversation {root_id} is an owned subagent and cannot be opened as root"
+            "Conversation {root_id} is a subagent and cannot be opened as the main conversation. Open its root conversation instead."
         ));
     }
 
@@ -679,16 +685,18 @@ async fn open(
             root_id,
             Some(after),
             Some(Subject::Main),
-            format!("position {after}"),
+            format!("position {after} in conversation {root_id}"),
         );
     }
 
     if fork {
         if after.is_none() {
-            return rejected("a fork needs the position that it goes on from");
+            return rejected("Forking requires a saved position (after) to branch from.");
         }
         if !resume_work.is_empty() {
-            return rejected("a fork cannot carry prior subagent or program cursors");
+            return rejected(
+                "Forking starts a fresh branch and cannot include saved subagent or program positions (resumeWork).",
+            );
         }
     }
 
@@ -710,11 +718,20 @@ async fn open(
     } in resume_work
     {
         if !seen_subjects.insert(subject) {
-            return rejected("resumeWork contains a duplicate subject");
+            let label = match subject {
+                Subject::Main => "main".to_owned(),
+                Subject::Agent { agent: id } => format!("agent {id}"),
+                Subject::Program { program: pid } => format!("program {pid}"),
+            };
+            return rejected(format!(
+                "Saved positions (resumeWork) list {label} more than once."
+            ));
         }
         match subject {
             Subject::Main => {
-                return rejected("use Open.after for main instead of resumeWork");
+                return rejected(
+                    "Pass the main conversation's saved position in open.after instead of resumeWork.",
+                );
             }
             Subject::Agent { agent: id } => {
                 let exists = reg.agents.contains_key(&id)
@@ -728,7 +745,7 @@ async fn open(
                         id,
                         Some(cur),
                         Some(subject),
-                        format!("agent conversation {id} under root {root_id}"),
+                        format!("agent {id} under conversation {root_id}"),
                     );
                 }
                 let view = View::open(agent.conversation(id), Some(cur)).await?;
@@ -749,7 +766,7 @@ async fn open(
                         root_id,
                         Some(cur),
                         Some(subject),
-                        format!("program {pid} under root {root_id}"),
+                        format!("program {pid} under conversation {root_id}"),
                     );
                 };
                 if agent.root_of(info.conversation).await? != root_id {
@@ -757,7 +774,7 @@ async fn open(
                         info.conversation,
                         Some(cur),
                         Some(subject),
-                        format!("program {pid} under root {root_id}"),
+                        format!("program {pid} under conversation {root_id}"),
                     );
                 }
                 let view = ProgramView::open(
@@ -888,8 +905,8 @@ async fn handle_bind(
             request,
             accepted: false,
             reason: Some(format!(
-                "wrong root conversation: opened {}, got {}",
-                state.root, cmd_root
+                "This command targets conversation {cmd_root}, but conversation {} is open.",
+                state.root
             )),
             value: None,
         });
@@ -909,10 +926,9 @@ async fn handle_bind(
                 subject,
                 request,
                 accepted: false,
-                reason: Some(
-                    "bind requires either a non-empty session or a non-empty refusal, not both"
-                        .into(),
-                ),
+                reason: Some(format!(
+                    "Binding agent {agent_id} requires either a non-empty session or a non-empty refusal, not both."
+                )),
                 value: None,
             });
             return Ok(());
@@ -990,8 +1006,8 @@ async fn handle_work<'a>(
 
     if cmd_root != state.root {
         reject(format!(
-            "wrong root conversation: opened {}, got {}",
-            state.root, cmd_root
+            "This command targets conversation {cmd_root}, but conversation {} is open.",
+            state.root
         ));
         return Ok(None);
     }
@@ -1007,7 +1023,7 @@ async fn handle_work<'a>(
                 .unwrap_or_default();
             if !reg.agents.contains_key(&id) {
                 reject(format!(
-                    "agent {id} is not registered under root {}",
+                    "Agent {id} does not belong to conversation {}.",
                     state.root
                 ));
                 return Ok(None);
@@ -1016,12 +1032,12 @@ async fn handle_work<'a>(
         }
         Subject::Program { program: pid } => {
             let Some(info) = agent.program_task(pid).await? else {
-                reject(format!("program {pid} does not exist"));
+                reject(format!("Program {pid} was not found."));
                 return Ok(None);
             };
             if agent.root_of(info.conversation).await? != state.root {
                 reject(format!(
-                    "program {pid} does not belong to root {}",
+                    "Program {pid} does not belong to conversation {}.",
                     state.root
                 ));
                 return Ok(None);
@@ -1052,8 +1068,10 @@ async fn handle_work<'a>(
             return Ok(None);
         }
         Operation::AskBeside { question } => {
-            if matches!(subject, Subject::Program { .. }) {
-                reject("programs do not accept askBeside".into());
+            if let Subject::Program { program: pid } = subject {
+                reject(format!(
+                    "Program {pid} cannot answer side questions (askBeside). Send askBeside to main or an agent."
+                ));
                 return Ok(None);
             }
             if let Subject::Agent { agent: id } = subject {
@@ -1064,12 +1082,25 @@ async fn handle_work<'a>(
                     .unwrap_or_default();
                 if let Some(rec) = reg.agents.get(&id) {
                     if rec.archived {
-                        reject(format!("agent {id} is archived"));
+                        reject(format!(
+                            "Agent {id} is archived. Restore it before asking a side question."
+                        ));
                         return Ok(None);
                     }
-                    if !matches!(rec.binding, AgentBindingState::Bound { .. }) {
-                        reject(format!("agent {id} is not bound"));
-                        return Ok(None);
+                    match &rec.binding {
+                        AgentBindingState::Pending { .. } => {
+                            reject(format!(
+                                "Agent {id} is not ready yet (waiting to be bound). Try again once it starts."
+                            ));
+                            return Ok(None);
+                        }
+                        AgentBindingState::Refused { .. } => {
+                            reject(format!(
+                                "Agent {id} never started because host binding was refused."
+                            ));
+                            return Ok(None);
+                        }
+                        AgentBindingState::Bound { .. } => {}
                     }
                 }
             }
@@ -1101,8 +1132,10 @@ async fn handle_work<'a>(
 
     let action = match op {
         Operation::Submit { content, mode } => {
-            if target_program.is_some() {
-                reject("programs do not accept submit".into());
+            if let Some(pid) = target_program {
+                reject(format!(
+                    "Program {pid} cannot accept messages (submit). Send messages to main or an agent."
+                ));
                 return Ok(None);
             }
             WorkAction::Submit {
@@ -1115,8 +1148,8 @@ async fn handle_work<'a>(
             }
         }
         Operation::Withdraw { original_request } => {
-            if target_program.is_some() {
-                reject("programs do not accept withdraw".into());
+            if let Some(pid) = target_program {
+                reject(format!("Program {pid} has no queued messages to withdraw."));
                 return Ok(None);
             }
             WorkAction::Withdraw {
@@ -1125,8 +1158,10 @@ async fn handle_work<'a>(
             }
         }
         Operation::Configure { setup } => {
-            if target_program.is_some() {
-                reject("programs do not accept configure".into());
+            if let Some(pid) = target_program {
+                reject(format!(
+                    "Program {pid} cannot be reconfigured (configure). Configure main or an agent instead."
+                ));
                 return Ok(None);
             }
             let is_every = setup.free_tools.iter().any(|tool| tool == EVERY_TOOL);
@@ -1140,8 +1175,10 @@ async fn handle_work<'a>(
             }
         }
         Operation::Compact { instructions } => {
-            if target_program.is_some() {
-                reject("programs do not accept compact".into());
+            if let Some(pid) = target_program {
+                reject(format!(
+                    "Program {pid} cannot be compacted (compact). Compact main or an agent instead."
+                ));
                 return Ok(None);
             }
             WorkAction::Compact {
@@ -1153,8 +1190,10 @@ async fn handle_work<'a>(
             }
         }
         Operation::Continue => {
-            if target_program.is_some() {
-                reject("programs do not accept continue".into());
+            if let Some(pid) = target_program {
+                reject(format!(
+                    "Program {pid} cannot be continued (continue). Continue main or an agent instead."
+                ));
                 return Ok(None);
             }
             WorkAction::Continue {
@@ -1185,7 +1224,10 @@ async fn handle_work<'a>(
         },
         Operation::Move => {
             let Some(pid) = target_program else {
-                reject("move requires a program subject".into());
+                reject(
+                    "Only a running program can be moved to the background (move requires a program subject)."
+                        .into(),
+                );
                 return Ok(None);
             };
             WorkAction::MoveProgram {
@@ -1195,14 +1237,18 @@ async fn handle_work<'a>(
         }
         Operation::Archive => {
             let Subject::Agent { agent: id } = subject else {
-                reject("archive requires an agent subject".into());
+                reject(
+                    "Only a subagent can be archived (archive requires an agent subject).".into(),
+                );
                 return Ok(None);
             };
             WorkAction::ArchiveAgent { target: id }
         }
         Operation::Restore { name } => {
             let Subject::Agent { agent: id } = subject else {
-                reject("restore requires an agent subject".into());
+                reject(
+                    "Only a subagent can be restored (restore requires an agent subject).".into(),
+                );
                 return Ok(None);
             };
             WorkAction::RestoreAgent { target: id, name }
@@ -1236,7 +1282,7 @@ async fn handle_work<'a>(
                     Subject::Agent { agent: id } => {
                         if !reg.agents.contains_key(&id) {
                             reject(format!(
-                                "expected agent {id} is not registered under root {}",
+                                "Nothing was stopped because expected agent {id} does not belong to conversation {}.",
                                 state.root
                             ));
                             return Ok(None);
@@ -1251,12 +1297,14 @@ async fn handle_work<'a>(
                             if entry.run.is_none() {
                                 continue;
                             }
-                            reject(format!("expected program {pid} does not exist"));
+                            reject(format!(
+                                "Nothing was stopped because expected program {pid} was not found."
+                            ));
                             return Ok(None);
                         };
                         if agent.root_of(info.conversation).await? != state.root {
                             reject(format!(
-                                "expected program {pid} does not belong to root {}",
+                                "Nothing was stopped because expected program {pid} does not belong to conversation {}.",
                                 state.root
                             ));
                             return Ok(None);
@@ -1329,15 +1377,17 @@ fn resolve_stop_scope(
             conversation: target_conv,
             program,
         }),
-        (Subject::Program { .. }, Some(PreviewScope::Family)) => {
-            Err("family stop scope requires the main subject".into())
-        }
+        (Subject::Program { .. }, Some(PreviewScope::Family)) => Err(
+            "Stopping the whole conversation family (scope: family) must target the main conversation."
+                .into(),
+        ),
         (Subject::Agent { agent }, None | Some(PreviewScope::Turn)) => Ok(StopScope::Turn {
             conversation: agent,
         }),
-        (Subject::Agent { .. }, Some(PreviewScope::Family)) => {
-            Err("family stop scope requires the main subject".into())
-        }
+        (Subject::Agent { .. }, Some(PreviewScope::Family)) => Err(
+            "Stopping the whole conversation family (scope: family) must target the main conversation."
+                .into(),
+        ),
         (Subject::Main, None | Some(PreviewScope::Turn)) => {
             Ok(StopScope::Turn { conversation: root })
         }
@@ -1629,7 +1679,7 @@ fn origin_of(rec: &AgentRecord) -> Option<WorkOrigin> {
 }
 
 fn read(line: &str) -> Result<Command, SessionError> {
-    serde_json::from_str(line).or_else(|error| rejected(format!("this is no command: {error}")))
+    serde_json::from_str(line).or_else(|error| rejected(format!("Could not read command: {error}")))
 }
 
 fn rejected<T>(why: impl Into<String>) -> Result<T, SessionError> {

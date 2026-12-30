@@ -128,9 +128,10 @@ export ATTNX_MCP_SERVERS='{
 
 The model knows the tool `find` of the first one as `mcp__notes__find`. attnx waits up to 30 seconds
 for the servers, says which of them do not work, and goes on without those. Neither a server nor a
-command gets to see this variable or the keys of the models. Adding `"attn": true` to a server entry
-marks attn's own MCP server so attnx attaches per-call `_meta["attn/actor"]` (`root`, `conversation`,
-`session`, and optional `anchor`) for `main` and bound subagents; unrelated servers never receive it.
+command gets to see this variable or the keys of the models. Add `"attn": true` to attn's own MCP
+server entry so attnx sends `_meta["attn/actor"]` (`root`, `conversation`, `session`, and optional
+`anchor`) on each tool call from `main` (when `mainActor` is set on `open`) and from bound
+subagents. Servers without `"attn": true` never receive it.
 
 ## Use it from another program
 
@@ -157,29 +158,94 @@ and gets, among others:
 {"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "text", "id": "13.0", "at": 9, "text": " 3 files."}}}
 ```
 
-Every command (`bind` or `work`) and every stream frame is explicitly addressed to a `root`
-conversation and a `subject`: `{"main": true}`, `{"agent": id}`, or `{"program": id}`. `family`
-gives a consistent snapshot (`full: true`) and incremental deltas (`full: false`) of live work items,
-their `phase`, `run`, `holds` (`call` and `task`), and `bindRequest` for subagents awaiting `bind`.
-Each mutating `work` command commits its effect and its `receipt` atomically, so replaying the same
-`(root, subject, request)` after a disconnect returns the cached receipt without re-running the
-effect, while reusing a `request` with a different operation is rejected.
+Every command (`bind` or `work`) and every `stream` frame names a `root` conversation and a
+`subject`: `{"main": true}`, `{"agent": id}`, or `{"program": id}`. `opened` gives the open root
+`conversation` and `models`. Next comes a `family` snapshot (`full: true`, `revision: 1`) listing
+every live or registered work item with its `phase`, `run`, active `holds` (`call` and `task`), and
+`bindRequest`, followed by incremental `family` deltas (`full: false`) as state changes.
 
-A tool that is not in `freeTools` waits for `decide` addressed to the exact owning `subject`, `call`,
-and `task`. Movable code-mode programs stream their own nested calls on `{"program": id}` with an
-independent `position` cursor, without leaking into the parent conversation stream. Subagents spawn
-with deferred identity binding (`phase: "binding"`) and wait for `bind` (with a `session` and
-optional `anchor`, or a `refusal`) before running. Under `attnx serve`, bash sets or clears
-`ATTN_TERMINAL_ID` per call from the calling actor's `anchor` and strips `ATTN_SESSION_ID`.
+### Reopen and recover from a loss
 
-After a crash or clean close, the program starts attnx again, opens the root conversation with `after`
-and any non-main cursors in `resumeWork`, and resends any command whose receipt it missed. `open`
-preflights `protocol`, `conversation`, `after`, and every cursor in `resumeWork` before mutating the
-session, stopping other roots, or driving tasks; when a conversation or cursor is missing, attnx
-sends `lost` and `refused` and ends without modifying storage.
+Each subject emits `position` frames (`after`) as entries commit. Store `conversation` from `opened`
+and the latest `after` for `main` and for each subagent or program you track. After a crash or clean
+close, start attnx again and send `open` with `conversation`, `after` (for `main`), and `resumeWork`
+(an array of `{"subject": ..., "after": ...}` cursors for subagents and programs).
 
-A program can let a person go back to an earlier message and go on from there. It starts attnx again on
-the same file, and opens the session with `fork` at the last `position` that came before that message:
+`open` checks `protocol`, `conversation`, `after`, and every cursor in `resumeWork` before changing
+the session, stopping other roots, or driving tasks. If the file does not contain that conversation
+or one of those positions (for example, the file was replaced or belongs to another session), attnx
+sends `lost` (naming the missing `conversation`, `after`, and `subject`) followed by `refused`, and
+exits without changing storage. Do not treat that file as the old session: open the right file, or
+reopen without the missing cursors if you intend to replay what this file holds from its start.
+
+### Receipts and retries
+
+Every mutating `work` command (`submit`, `withdraw`, `configure`, `compact`, `continue`, `decide`,
+`stop`, `move`, `archive`, `restore`, and `stopGroup`) commits its effect and its `receipt` in one
+atomic transaction keyed by `(root, subject, request)`. If the connection drops before a `receipt`
+arrives, reopen and resend the exact same command with the same `(root, subject, request)`. If the
+command already committed, attnx returns the stored `receipt` without repeating the effect (and
+re-emits `submission` state for `submit`, `compact`, and `withdraw`). If it had not committed, attnx
+runs it now. Never reuse a `request` ID for a different operation on the same `(root, subject)`:
+attnx rejects the conflict without changing the stored receipt.
+
+### Bind subagents
+
+Under `attnx serve`, newly spawned subagents start with deferred identity binding. They appear in
+`family` with `phase: "binding"` and a `bindRequest` token, and wait before running. Reply with
+`bind`, passing either a non-empty `session` (with optional `anchor`) or a non-empty `refusal`,
+never both:
+
+```json
+{"type": "bind", "root": 1, "agent": 9, "request": "<bindRequest>", "session": "s-sub", "anchor": "t-sub"}
+```
+
+An accepted `bind` replies with `bound` (replaying the exact same `bind` after a disconnect is
+idempotent and also replies with `bound`). An invalid or conflicting `bind` replies with a rejected
+`receipt`. Under `attnx serve`, each `bash` call strips inherited `ATTN_SESSION_ID` and sets
+`ATTN_TERMINAL_ID` to the calling actor's `anchor` (or strips `ATTN_TERMINAL_ID` when the actor has
+no `anchor`).
+
+### Decide tool calls and move programs
+
+Any tool not listed in `freeTools` (unless `freeTools` contains `"*"`) pauses in `status: "asking"`.
+`family` lists active approvals on each item's `holds` array as `{"call": "...", "task": ...}`,
+where `call` matches the item ID in `stream`. Send `work` with `op: "decide"`, addressed to the
+exact owning `subject`, with `call`, `task`, and either `"decision": "allow"` or
+`"decision": "refuse", "words": "..."`. Addressing the wrong subject or an already-decided call is
+rejected without changing other holds.
+
+Code-mode programs stream their nested calls on `{"program": id}` with their own `position` cursor,
+separate from the parent conversation stream. Send `op: "move"` on `{"program": id}` to move a
+foreground program into the background. Its nested calls and approval holds stay live on
+`{"program": id}` even after the parent turn ends or stops.
+
+### Stop work
+
+- Single target: send `op: "stop"` on `main` or `{"agent": id}` to stop that conversation's active
+  turn and foreground programs and withdraw its queued messages (`receipt.value.withdrawn` lists the
+  withdrawn request IDs). Background commands and background programs keep running. Send
+  `op: "stop"` on `{"program": id}` to stop only that program and its nested calls (never
+  subagents). Pass optional `expectedRun` (the item's `run` from `family`) so a stale stop is
+  rejected instead of stopping a newer turn.
+- Multiple targets or whole family: send `op: "previewStop"` first (`scope: "turn"` by default, or
+  `scope: "family"` on `main` only). Its `receipt.value` lists the live `programs` and child
+  `agents` (each with its `operation` and any `otherSenders` sharing an active turn). Then send
+  `op: "stopGroup"` with `scope`, `expected` (`[{"subject": ..., "run": ...}]` checked atomically
+  before mutating), and `selected` (confirmed `{"conversation": ..., "operation": ...,
+  "allowShared": ...}` items from the preview). `scope: "family"` stops background commands and
+  background programs too. `stopGroup` never archives agents. Its `receipt.value` reports
+  `stoppedPrimary`, `stoppedAgents`, `skipped`, and any `withdrawn` queued user and compact
+  submissions per conversation.
+- Archiving: send `op: "archive"` on `{"agent": id}` to stop the subagent's active turn, withdraw
+  its queued work, and free its name. Send `op: "restore"` (with optional `name`) to make it
+  writable again.
+
+### Forking, side questions, usage, compaction, and background work
+
+A program can let a person go back to an earlier message and go on from there. Start attnx again on
+the same file and open the session with `fork: true` at the last `position` before that message
+(with an empty `resumeWork`):
 
 ```json
 {"type": "open", "protocol": 2, "conversation": 1, "after": 12, "fork": true, "setup": {"cwd": "/work", "model": {"provider": "openai", "model": "gpt-6-luna"}, "freeTools": ["read"]}}
@@ -187,27 +253,31 @@ the same file, and opens the session with `fork` at the last `position` that cam
 
 No position comes before the first message of a session. To go back to that one, start a new session.
 
-A fork starts a new conversation in the file. The model knows what came before the position and nothing of
-what came after it, and the provider's cache still has the part that stays. `opened` gives the
-`conversation` that is open now. The program stores it, and names it each time it opens the session. The
-earlier conversation stays whole, so the program can go back to it by naming that one, without `fork`. Only
-one root conversation family works at a time: opening one stops the work of the others, also their commands in the
-background. The model hears in each conversation which of its commands no longer run.
+A fork starts a new root conversation in the file. The model knows what came before the position and
+nothing of what came after it, and the provider's cache still serves the part that stays. `opened`
+gives the new `conversation` ID. Store it and pass it on later `open` calls. The earlier
+conversation stays whole, so you can return to it by naming its `conversation` without `fork`. Only
+one root family works at a time: opening a root stops the work of other roots, including their
+background commands and programs. The model hears in each stopped conversation that its background
+calls no longer run.
 
-`askBeside` (a `work` op with `question` on `main` or a bound `agent`) asks the model something that stays out of the conversation.
-The model knows everything up to there, but no tool runs, and attnx stores neither the question nor the
-answer. The stream frame `beside` has the same `request` and a `status`: `answered` with the `text`, or `failed`
-with `why`. Its `usage` has the tokens of every model call for it, which no run or `usageRecord` counts.
+`askBeside` (a `work` op with `question` on `main` or a bound, active `agent`) asks the model
+something that stays out of the conversation. It returns an immediate `receipt` (`accepted: true`),
+then later emits a `beside` stream frame with the same `request` and `status`: `answered` with
+`text`, or `failed` with `why`. The model sees everything up to that point, no tool runs, and attnx
+stores neither the question nor the answer (a crash forgets it). Its `usage` has the tokens of every
+model call for it, which no run or `usageRecord` counts.
 
-Durable model call attempts (generations, retries, compactions, and ahead summaries) commit a
+Each settled durable model call attempt (generation, retry, compaction, and ahead summary) commits a
 `usageRecord` stream frame keyed by its committed entry `id`, so clients can deduplicate attempt
 costs across reconnects without relying on ephemeral `modelCalled` telemetry events.
 
 `opened.models` includes both OpenCode lists after the others only when `OPENCODE_API_KEY` is set.
-Both `usageRecord` frames (under `billing`) and `modelCalled` events (at top level) give the `payer`: `plan` for ChatGPT, `key` for a direct API key, or `go`,
-`go-plus`, `balance`, `byok` or `free` as reported by OpenCode. An unknown payer is `other`.
-`listCost` is the list price of this call and `cost` the charge, both in US dollars. OpenCode can
-estimate `cost` for `byok`. A zero charge on Go is `0`. An unknown amount is absent.
+Both `usageRecord` frames (under `billing`) and `modelCalled` events (at top level) give the
+`payer`: `plan` for ChatGPT, `key` for a direct API key, or `go`, `go-plus`, `balance`, `byok` or
+`free` as reported by OpenCode. An unknown payer is `other`. `listCost` is the list price of this
+call and `cost` the charge, both in US dollars. OpenCode can estimate `cost` for `byok`. A zero
+charge on Go is `0`. An unknown amount is absent.
 
 On an `end` item, a refused key still gives `end: "signedOut"`, and a model error `end: "modelError"`.
 Look for `failure.kind` to tell `keyRefused`, `limit`, `noCredit`, `notOffered` and `unavailable` apart.
@@ -216,19 +286,17 @@ not be reached or gave no whole answer, so the same message can work later. `det
 provider's words. A later attnx can send other kinds, and an error can have none.
 
 When a conversation takes up more than the `compactAt` tokens of its model, a summary takes the place of
-its older part before the model is asked again. The program can ask for that earlier with `compact`, which
-has a `request` as a message has. The list then has an item of the kind `compaction`, and keeps all that
-came before it. attnx writes the summary beside the run, some time before the conversation needs it, and
-nothing shows that. The `usage` of an `end` item leaves out a summary that ended after the run, while its
+its older part before the model is asked again. Request that earlier with `op: "compact"` (with
+optional `instructions`). The list then gets a `compaction` item and keeps all that came before it.
+attnx writes the summary beside the run some time before the conversation needs it, without showing
+that work. The `usage` of an `end` item leaves out a summary that ended after the run, while its
 durable `usageRecord` frame and `modelCalled` event arrive all the same.
 
-A call of `bash` with `background` is done at once, and its command goes on. The stream frame `background` has
-the IDs of the calls that do so, and comes whenever they change. When the command ends, the model hears
-of it: the list gets an item of the kind `background`, and a run starts if none goes on. `stop` does not
-stop background commands; `previewStop` and `stopGroup` preview and stop movable programs and confirmed
-child agent turns atomically (with `scope: "family"` also stopping background commands), returning any
-withdrawn queued user and compact submissions per conversation. Background work ends when attnx does,
-so the program keeps attnx for as long as there is any.
+A call of `bash` with `background: true` returns at once and keeps running. The `background` stream
+frame lists the item IDs of active background calls whenever they change. When a background command
+ends, the model hears of it: the stream gets a `background` item, and a run starts if none is
+running. Background commands and programs end when attnx exits, so keep attnx running while any
+background work is active.
 [wire.rs](crates/attnx-protocol/src/wire.rs) has every command and message.
 
 ## What works today

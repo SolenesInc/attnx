@@ -238,13 +238,13 @@ pub(crate) fn background_receipt(
         .unwrap_or_default();
     let text = if moved {
         format!(
-            "Program moved to the background as {host}{label}. You will receive one message when \
-             it finishes."
+            "Program moved to the background as {host}{label}. It is still running, and one \
+             message arrives when it finishes. Keep working or end your turn."
         )
     } else {
         format!(
-            "Program started in the background as {host}{label}. You will receive one message \
-             when it finishes."
+            "Program started in the background as {host}{label}. One message arrives when it \
+             finishes. Keep working or end your turn."
         )
     };
     ToolOutput {
@@ -306,9 +306,9 @@ pub(crate) async fn apply_store_updates(
         None => Ok(()),
     };
     if let Err(why) = applied {
-        output
-            .notes
-            .push(format!("Could not save stored values: {why}"));
+        output.notes.push(format!(
+            "Could not save stored values: {why} No stored values changed."
+        ));
         output.is_error = true;
         *end = ToolCallEnd::Failed;
     }
@@ -348,16 +348,18 @@ fn record_store_conflict(
     };
     let summary = match conflicts.as_slice() {
         [only] => format!(
-            "Could not save stored values: Key {:?} changed while this program ran. No stored \
-             values changed.\n{}",
+            "Could not save stored values because key {:?} changed while this program ran. None \
+             of this program's store updates were saved. The program's output was kept. Inspect \
+             the conflict below and save your update from a fresh program.\n{}",
             only.key,
             serde_json::to_string(note_payload).expect("conflict payload serializes")
         ),
         many => {
             let names: Vec<String> = many.iter().map(|c| format!("{:?}", c.key)).collect();
             format!(
-                "Could not save stored values: Keys {} changed while this program ran. No stored \
-                 values changed.\n{}",
+                "Could not save stored values because keys {} changed while this program ran. \
+                 None of this program's store updates were saved. The program's output was kept. \
+                 Inspect the conflicts below and save your updates from a fresh program.\n{}",
                 names.join(", "),
                 serde_json::to_string(note_payload).expect("conflict payload serializes")
             )
@@ -577,8 +579,8 @@ pub(crate) async fn tell_program_stopped(
     let mut parts = Vec::new();
     let mut text = format!(
         "This message comes from attnx, not from the user. The call of {name} that ran in the \
-         background as {id}{label} was stopped, and no other message comes about it. It may have \
-         done a part of its work."
+         background as {id}{label} was stopped, and no other message will come about it. Calls it \
+         already made are not undone, and none of its store updates were saved."
     );
     if let Some(mut tail) = output {
         tail.cut();
