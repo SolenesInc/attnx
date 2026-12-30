@@ -590,12 +590,18 @@ fn open_preflight_rejects_invalid_root_and_cursors_without_mutating() {
             );
         }
         assert!(p.root.is_none());
+        p.refused[0].clone()
     };
 
     // a) Owned subagent as root is refused without mutating.
-    check_preflight_refusal(
+    let owned_refusal = check_preflight_refusal(
         json!({"type": "open", "protocol": VERSION, "conversation": agent_id, "setup": setup_json(&["*"], None)}),
         false,
+    );
+    assert!(
+        owned_refusal.contains("helper agent and cannot be opened as the main conversation")
+            && !owned_refusal.to_ascii_lowercase().contains("subagent"),
+        "unexpected owned-agent open refusal: {owned_refusal}"
     );
     // b) Nonexistent conversation is refused with Lost.
     check_preflight_refusal(
@@ -607,10 +613,30 @@ fn open_preflight_rejects_invalid_root_and_cursors_without_mutating() {
         json!({"type": "open", "protocol": VERSION, "conversation": root, "after": 999999, "setup": setup_json(&["*"], None)}),
         true,
     );
-    // d) `fork: true` without `after` is refused.
+    // d) `fork: true` without `after` is refused, and `fork: true` with `resumeWork` is refused.
     check_preflight_refusal(
         json!({"type": "open", "protocol": VERSION, "conversation": root, "fork": true, "setup": setup_json(&["*"], None)}),
         false,
+    );
+    let fork_resume_refusal = check_preflight_refusal(
+        json!({
+            "type": "open",
+            "protocol": VERSION,
+            "conversation": root,
+            "after": main_pos,
+            "fork": true,
+            "resumeWork": [{"subject": {"agent": agent_id}}],
+            "setup": setup_json(&["*"], None),
+        }),
+        false,
+    );
+    assert!(
+        fork_resume_refusal
+            .contains("cannot include saved agent or program positions (resumeWork)")
+            && !fork_resume_refusal
+                .to_ascii_lowercase()
+                .contains("subagent"),
+        "unexpected fork+resumeWork refusal: {fork_resume_refusal}"
     );
     // e) Parent's `main_pos` passed as subagent's cursor in `resumeWork` is refused with Lost (`views.txt`).
     check_preflight_refusal(
@@ -2162,6 +2188,36 @@ fn forked_subagent_does_not_replay_parent_usage_and_archive_restore_use_numeric_
     assert_eq!(rest_val["parent"], json!(root.0));
     assert_eq!(rest_val["name"], json!("forked-back"));
     assert_eq!(rest_val["archived"], json!(false));
+
+    // Archive and Restore on `main` are refused with helper-agent wording.
+    rig.work(root, Subject::Main, "arch-main", json!({"op": "archive"}));
+    match rig.client.borrow().receipt("arch-main").unwrap() {
+        Message::Receipt {
+            accepted: false,
+            reason: Some(reason),
+            ..
+        } => {
+            assert_eq!(
+                reason,
+                "Only a helper agent can be archived (archive requires an agent subject)."
+            );
+        }
+        other => panic!("expected rejected archive receipt on main: {other:?}"),
+    }
+    rig.work(root, Subject::Main, "rest-main", json!({"op": "restore"}));
+    match rig.client.borrow().receipt("rest-main").unwrap() {
+        Message::Receipt {
+            accepted: false,
+            reason: Some(reason),
+            ..
+        } => {
+            assert_eq!(
+                reason,
+                "Only a helper agent can be restored (restore requires an agent subject)."
+            );
+        }
+        other => panic!("expected rejected restore receipt on main: {other:?}"),
+    }
 }
 
 /// R1 (case 1): A quick program with nested calls that starts and finishes between `Watch<Live>`

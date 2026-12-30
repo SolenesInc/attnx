@@ -131,7 +131,7 @@ for the servers, says which of them do not work, and goes on without those. Neit
 command gets to see this variable or the keys of the models. Add `"attn": true` to attn's own MCP
 server entry so attnx sends `_meta["attn/actor"]` (`root`, `conversation`, `session`, and optional
 `anchor`) on each tool call from `main` (when `mainActor` is set on `open`) and from bound
-subagents. Servers without `"attn": true` never receive it.
+agents. Servers without `"attn": true` never receive it.
 
 ## Use it from another program
 
@@ -168,11 +168,11 @@ every live or registered work item with its `phase`, `run`, active `holds` (`cal
 
 Each subject emits `position` frames (`after`) as entries commit. Store `conversation` from `opened`,
 each program named in `family` until its stream ends and it is removed, and the latest `after` for
-`main` and for each subagent or program you track. After a crash or clean close, start attnx again
+`main` and for each agent or program you track. After a crash or clean close, start attnx again
 and send `open` with `conversation`, `after` (for `main`), and `resumeWork` (an array of
-`{"subject": ..., "after": ...}` cursors for subagents and programs). Omit `after` in a `resumeWork`
+`{"subject": ..., "after": ...}` cursors for agents and programs). Omit `after` in a `resumeWork`
 entry to replay that subject from its start — for example, when you heard about a program in
-`family` before storing its first `position`. Any registered subagent omitted from `resumeWork` is
+`family` before storing its first `position`. Any registered agent omitted from `resumeWork` is
 replayed from its start as well, archived or not (refused spawns have no stream).
 
 `open` checks `protocol`, `conversation`, `after`, and every cursor in `resumeWork` before changing
@@ -193,9 +193,9 @@ re-emits `submission` state for `submit`, `compact`, and `withdraw`). If it had 
 runs it now. Never reuse a `request` ID for a different operation on the same `(root, subject)`:
 attnx rejects the conflict without changing the stored receipt.
 
-### Bind subagents
+### Bind agents
 
-Under `attnx serve`, newly spawned subagents start with deferred identity binding. They appear in
+Under `attnx serve`, newly spawned agents start with deferred identity binding. They appear in
 `family` with `phase: "binding"` and a `bindRequest` token, and wait before running. Reply with
 `bind`, passing either a non-empty `session` (with optional `anchor`) or a non-empty `refusal`,
 never both:
@@ -230,7 +230,7 @@ foreground program into the background. Its nested calls and approval holds stay
   turn and foreground programs and withdraw its queued messages (`receipt.value.withdrawn` lists the
   withdrawn request IDs). Background commands and background programs keep running. Send
   `op: "stop"` on `{"program": id}` to stop only that program and its nested calls (never
-  subagents). Pass optional `expectedRun` (the item's `run` from `family`) so a stale stop is
+  agents). Pass optional `expectedRun` (the item's `run` from `family`) so a stale stop is
   rejected instead of stopping a newer turn.
 - Multiple targets or whole family: send `op: "previewStop"` first (`scope: "turn"` by default, or
   `scope: "family"` on `main` only). Its `receipt.value` lists the live `programs` and child
@@ -240,7 +240,7 @@ foreground program into the background. Its nested calls and approval holds stay
   "allowShared": ...}` items from the preview). `scope: "family"` stops background commands and
   background programs too. `stopGroup` never archives agents. Its `receipt.value` reports
   `stoppedPrimary`, `stoppedAgents`, `skipped`, and any `withdrawn` request IDs per conversation.
-- Archiving: send `op: "archive"` on `{"agent": id}` to stop the subagent's active turn, withdraw
+- Archiving: send `op: "archive"` on `{"agent": id}` to stop the agent's active turn, withdraw
   its queued work, and free its name. Send `op: "restore"` (with optional `name`) to make it
   writable again.
 

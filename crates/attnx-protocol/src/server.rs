@@ -753,7 +753,7 @@ async fn open(
     };
     if conv_rec.owner.is_some() {
         return rejected(format!(
-            "Conversation {root_id} is a subagent and cannot be opened as the main conversation. Open its root conversation instead."
+            "Conversation {root_id} is a helper agent and cannot be opened as the main conversation. Open its root conversation instead."
         ));
     }
 
@@ -775,7 +775,7 @@ async fn open(
         }
         if !resume_work.is_empty() {
             return rejected(
-                "Forking starts a fresh branch and cannot include saved subagent or program positions (resumeWork).",
+                "Forking starts a fresh branch and cannot include saved agent or program positions (resumeWork).",
             );
         }
     }
@@ -1320,7 +1320,8 @@ async fn handle_work<'a>(
         Operation::Archive => {
             let Subject::Agent { agent: id } = subject else {
                 reject(
-                    "Only a subagent can be archived (archive requires an agent subject).".into(),
+                    "Only a helper agent can be archived (archive requires an agent subject)."
+                        .into(),
                 );
                 return Ok(None);
             };
@@ -1329,7 +1330,8 @@ async fn handle_work<'a>(
         Operation::Restore { name } => {
             let Subject::Agent { agent: id } = subject else {
                 reject(
-                    "Only a subagent can be restored (restore requires an agent subject).".into(),
+                    "Only a helper agent can be restored (restore requires an agent subject)."
+                        .into(),
                 );
                 return Ok(None);
             };

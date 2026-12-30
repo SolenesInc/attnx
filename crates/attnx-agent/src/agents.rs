@@ -1313,13 +1313,13 @@ fn format_carrier_message(input: &CarrierInput, has_agent_tool: bool) -> String 
         };
         let intro = if has_agent_tool {
             format!(
-                "You are now subagent {:?}, started by {:?}. {return_note} \
+                "You are now agent {:?}, started by {:?}. {return_note} \
                  You can also send one-way messages to \"parent\" with the `agent` tool.",
                 input.name, input.from_name
             )
         } else {
             format!(
-                "You are now subagent {:?}, started by {:?}. {return_note}",
+                "You are now agent {:?}, started by {:?}. {return_note}",
                 input.name, input.from_name
             )
         };
@@ -2356,7 +2356,7 @@ impl Tool for AgentTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: AGENT_TOOL.into(),
-            description: "Start, message, inspect, update, and stop subagents in this session. \
+            description: "Start, message, inspect, update, and stop agents in this session. \
                  Call directly or as `await tools.agent(...)` in code mode (returns the parsed \
                  object).\n\n\
                  Agents share this folder and its files, so keep concurrent edits on separate \

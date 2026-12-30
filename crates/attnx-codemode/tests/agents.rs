@@ -1908,7 +1908,7 @@ fn fork_retirement_rejects_owned_root_and_retires_old_family_without_waking() {
         .unwrap_err();
     assert!(
         err.to_string()
-            .contains("subagent and cannot be opened as the main conversation"),
+            .contains("helper agent and cannot be opened as the main conversation"),
         "{err}"
     );
 
@@ -3463,8 +3463,10 @@ fn r6_new_agent_intro_and_sender_labels_on_carrier_messages() {
         "spawned child first message must label sender `[from agent: main]`: {first}"
     );
     assert!(
-        first.contains("Scout") && first.contains("main") && first.contains("parent"),
-        "spawned child with `agent` tool must be told its name, starter, and \"parent\": {first}"
+        first.contains("You are now agent \"Scout\", started by \"main\".")
+            && first.contains("parent")
+            && !first.to_ascii_lowercase().contains("subagent"),
+        "spawned child with `agent` tool must be introduced as an agent with its name, starter, and \"parent\": {first}"
     );
 
     // 2. Sibling message carries `[from agent: Alpha]` and does NOT repeat the first-message intro.
@@ -3486,12 +3488,21 @@ fn r6_new_agent_intro_and_sender_labels_on_carrier_messages() {
         .find(|l| l.starts_with("user "))
         .expect("Leaf should have first user message");
     assert!(
-        leaf_first.contains("[from agent: main]") && leaf_first.contains("Leaf"),
-        "Leaf first message must label sender and name Leaf: {leaf_first}"
+        leaf_first.contains("[from agent: main]")
+            && leaf_first.contains("You are now agent \"Leaf\", started by \"main\".")
+            && !leaf_first.to_ascii_lowercase().contains("subagent"),
+        "Leaf first message must label sender and introduce Leaf as an agent: {leaf_first}"
     );
     assert!(
         !leaf_first.contains("\"parent\""),
         "Leaf without `agent` tool must not be told it can send to \"parent\": {leaf_first}"
+    );
+
+    let tool_desc = AgentTool.spec().description;
+    assert!(
+        tool_desc.starts_with("Start, message, inspect, update, and stop agents in this session.")
+            && !tool_desc.to_ascii_lowercase().contains("subagent"),
+        "agent tool description must call spawned agents \"agents\": {tool_desc}"
     );
 
     // 4. R8: Spawned child WITH a reply `schema` is told to return its answer via the `reply` tool,
