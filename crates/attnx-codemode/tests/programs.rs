@@ -992,8 +992,9 @@ fn stop_preview_and_group_stop_preserve_personal_turns_require_shared_confirmati
                         "background": true,
                         "description": "recursive tree"
                     }),
-                )
-                .and_call(
+                ),
+                Turn::say("main launched tree"),
+                Turn::call(
                     "sBeta",
                     "agent",
                     json!({ "name": "Beta", "task": "[actor:Beta] ping alpha" }),
@@ -1036,6 +1037,7 @@ fn stop_preview_and_group_stop_preserve_personal_turns_require_shared_confirmati
     ]);
     lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "agent".into()]));
     lab.say("launch tree");
+    lab.say("spawn beta");
 
     let host = lab.live(lab.chat().id()).programs[0].task;
     let agents = lab.agents(false);
@@ -2157,8 +2159,9 @@ fn confirmed_shared_turn_stop_notifies_other_senders_and_archived_parent_gets_pa
                         "code": r#"return await tools.agent({ name: "Worker", task: "[actor:Worker] from prog", wait: true })"#,
                         "background": true
                     }),
-                )
-                .and_call(
+                ),
+                Turn::say("main launched worker"),
+                Turn::call(
                     "sBeta",
                     "agent",
                     json!({ "name": "Beta", "task": "[actor:Beta] also ask worker" }),
@@ -2190,6 +2193,7 @@ fn confirmed_shared_turn_stop_notifies_other_senders_and_archived_parent_gets_pa
     ]);
     lab.configure(|s| s.free_tools = Some(vec!["codemode".into(), "agent".into()]));
     lab.say("start shared");
+    lab.say("spawn beta");
     let host = lab.live(lab.chat().id()).programs[0].task;
     let agents = lab.agents(false);
     let worker = id_of(agents.iter().find(|a| a.name == "Worker").unwrap());
