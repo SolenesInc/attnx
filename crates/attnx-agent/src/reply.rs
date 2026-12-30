@@ -24,7 +24,10 @@ impl jsonschema::Retrieve for NoExternalRefs {
         &self,
         uri: &jsonschema::Uri<String>,
     ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        Err(format!("External schema reference {uri} is not allowed.").into())
+        Err(format!(
+            "external `$ref` `{uri}` is not allowed. Inline the definition or put it under `$defs`"
+        )
+        .into())
     }
 }
 

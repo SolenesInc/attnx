@@ -1257,27 +1257,24 @@ fn format_carrier_message(input: &CarrierInput, has_agent_tool: bool) -> String 
     if input.first {
         let has_schema = input.waits.as_ref().is_some_and(|w| w.reply);
         let return_note = if has_schema {
-            format!(
-                "Return your final answer to {} by calling the `reply` tool with the requested JSON shape.",
-                input.from_name
-            )
+            "For this task, return your final answer by calling the `reply` tool. Plain text alone is not returned."
         } else {
-            format!("Your final message goes back to {}.", input.from_name)
+            "Your final message goes back to the agent that messaged you."
         };
         let intro = if has_agent_tool {
             format!(
-                "You are subagent {:?}, started by {}. {return_note} \
-                 You can also send updates or questions to \"parent\" with the `agent` tool.",
+                "You are now subagent {:?}, started by {:?}. {return_note} \
+                 You can also send one-way messages to \"parent\" with the `agent` tool.",
                 input.name, input.from_name
             )
         } else {
             format!(
-                "You are subagent {:?}, started by {}. {return_note}",
+                "You are now subagent {:?}, started by {:?}. {return_note}",
                 input.name, input.from_name
             )
         };
         format!(
-            "[from agent: {}]\n{intro}\n\n{}",
+            "{intro}\n\n[from agent: {}]\n{}",
             input.from_name, input.text
         )
     } else {
@@ -3608,7 +3605,7 @@ fn resolve_managed_child(
             };
             if matches!(rec.binding, AgentBindingState::Refused { .. }) {
                 return Err(ToolError::Failed(format!(
-                    "Agent {id:?} failed host binding and cannot be managed. Spawn a new agent instead."
+                    "Agent {id:?} failed host binding and never started, so it cannot be updated or stopped."
                 )));
             }
             if rec.parent != sender {
