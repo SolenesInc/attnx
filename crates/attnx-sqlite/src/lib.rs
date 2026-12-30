@@ -9,9 +9,9 @@ use std::time::Duration;
 use attnx_kernel::{
     Batch, Call, ConversationId, ConversationQuery, ConversationRecord, Cursor, DocumentAddress,
     DocumentId, DocumentQuery, DocumentRecord, EntryId, EntryQuery, EntryRecord, MAX_NUMBER, Page,
-    Point, RawId, Records, SQLITE_SCHEMA_VERSION, Sql, SqlValue, SqliteStorage, Storage,
-    StorageError, Stored, StoredDocument, StoredEntry, SubmissionId, SubmissionQuery,
-    SubmissionRecord, TaskId, TaskQuery, TaskRecord,
+    Point, PruneOutcome, PruneRequest, RawId, Records, SQLITE_SCHEMA_VERSION, Sql, SqlValue,
+    SqliteStorage, Storage, StorageError, Stored, StoredDocument, StoredEntry, SubmissionId,
+    SubmissionQuery, SubmissionRecord, TaskId, TaskQuery, TaskRecord,
 };
 use futures::FutureExt;
 use futures::channel::oneshot;
@@ -57,17 +57,23 @@ pub struct Sqlite {
 }
 
 struct WriterHandle {
-    tx: mpsc::Sender<CommitCmd>,
+    tx: mpsc::Sender<WriterCmd>,
     thread: JoinHandle<Result<(), StorageError>>,
     // Dropped last (after both SQLite connections close) to release the OS advisory lock without
     // unlinking the `.lock` file.
     _lock: std::fs::File,
 }
 
-struct CommitCmd {
-    batches: Vec<Batch>,
-    minted: u64,
-    reply: oneshot::Sender<Result<(Stored, u64), StorageError>>,
+enum WriterCmd {
+    Commit {
+        batches: Vec<Batch>,
+        minted: u64,
+        reply: oneshot::Sender<Result<(Stored, u64), StorageError>>,
+    },
+    Prune {
+        request: PruneRequest,
+        reply: oneshot::Sender<Result<PruneOutcome, StorageError>>,
+    },
 }
 
 impl Sqlite {
@@ -75,7 +81,7 @@ impl Sqlite {
         let lock = acquire_lock(path)?;
         let db_path = path.to_path_buf();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<u64, StorageError>>(1);
-        let (writer_tx, writer_rx) = mpsc::channel::<CommitCmd>();
+        let (writer_tx, writer_rx) = mpsc::channel::<WriterCmd>();
         let writer_thread = thread::Builder::new()
             .name("attnx-sqlite-writer".into())
             .spawn(move || run_writer(db_path, ready_tx, writer_rx))
@@ -154,7 +160,7 @@ fn acquire_lock(path: &Path) -> Result<std::fs::File, StorageError> {
 fn run_writer(
     path: PathBuf,
     ready: mpsc::SyncSender<Result<u64, StorageError>>,
-    commands: mpsc::Receiver<CommitCmd>,
+    commands: mpsc::Receiver<WriterCmd>,
 ) -> Result<(), StorageError> {
     let (file, storage) = match open_writer_storage(&path) {
         Ok(opened) => opened,
@@ -169,14 +175,21 @@ fn run_writer(
         return Ok(());
     }
 
-    while let Ok(CommitCmd {
-        batches,
-        minted,
-        reply,
-    }) = commands.recv()
-    {
-        let outcome = storage.commit_sync(&batches, minted);
-        let _ = reply.send(outcome);
+    while let Ok(cmd) = commands.recv() {
+        match cmd {
+            WriterCmd::Commit {
+                batches,
+                minted,
+                reply,
+            } => {
+                let outcome = storage.commit_sync(&batches, minted);
+                let _ = reply.send(outcome);
+            }
+            WriterCmd::Prune { request, reply } => {
+                let outcome = storage.prune_sync(&request);
+                let _ = reply.send(outcome);
+            }
+        }
     }
 
     // Channel closed: flush WAL cleanly and drop the writer connection before exiting.
@@ -300,7 +313,7 @@ impl Storage for Sqlite {
             };
             let (reply_tx, reply_rx) = oneshot::channel();
             writer_tx
-                .send(CommitCmd {
+                .send(WriterCmd::Commit {
                     batches: batches.to_vec(),
                     minted,
                     reply: reply_tx,
@@ -311,6 +324,29 @@ impl Storage for Sqlite {
                 .map_err(|_| StorageError::Failed("the SQLite writer thread stopped".into()))??;
             self.next_id.set(self.next_id.get().max(next_id));
             Ok(stored)
+        }
+        .boxed_local()
+    }
+
+    fn prune<'a>(&'a self, request: &'a PruneRequest) -> Call<'a, PruneOutcome> {
+        async move {
+            let writer_tx = {
+                let borrow = self.writer.borrow();
+                let writer = borrow
+                    .as_ref()
+                    .ok_or_else(|| StorageError::Failed("the storage is closed".into()))?;
+                writer.tx.clone()
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            writer_tx
+                .send(WriterCmd::Prune {
+                    request: request.clone(),
+                    reply: reply_tx,
+                })
+                .map_err(|_| StorageError::Failed("the SQLite writer thread stopped".into()))?;
+            reply_rx
+                .await
+                .map_err(|_| StorageError::Failed("the SQLite writer thread stopped".into()))?
         }
         .boxed_local()
     }
@@ -469,6 +505,10 @@ impl Sql for SharedFile {
     fn sync(&self) -> LocalBoxFuture<'_, Result<(), StorageError>> {
         self.0.sync()
     }
+
+    fn reclaim(&self) -> Result<(), StorageError> {
+        self.0.reclaim()
+    }
 }
 
 struct ReadOnlyFile(Connection);
@@ -559,6 +599,38 @@ impl Sql for File {
 
     fn sync(&self) -> LocalBoxFuture<'_, Result<(), StorageError>> {
         ready(Ok(())).boxed_local()
+    }
+
+    fn reclaim(&self) -> Result<(), StorageError> {
+        let mode: i64 = self
+            .0
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .map_err(map_sqlite_error)?;
+        if mode == 2 {
+            // Step every row of `PRAGMA incremental_vacuum(256)` until all free pages are
+            // returned (`execute_batch` without stepping only frees 1 page).
+            let mut last_free = i64::MAX;
+            loop {
+                let free: i64 = self
+                    .0
+                    .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+                    .map_err(map_sqlite_error)?;
+                if free <= 0 || free >= last_free {
+                    break;
+                }
+                last_free = free;
+                let mut stmt = self
+                    .0
+                    .prepare("PRAGMA incremental_vacuum(256)")
+                    .map_err(map_sqlite_error)?;
+                let mut rows = stmt.query([]).map_err(map_sqlite_error)?;
+                while rows.next().map_err(map_sqlite_error)?.is_some() {}
+            }
+        }
+        self.0
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(map_sqlite_error)?;
+        Ok(())
     }
 }
 

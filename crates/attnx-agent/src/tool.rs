@@ -982,7 +982,7 @@ impl ToolTask {
         };
         let allowed_tools =
             agents::effective_tools_for_session(run.session(), &self.0, run.conversation()).await?;
-        let actor = agents::actor_for_session(run.session(), &self.0, run.conversation()).await?;
+        let actor = agents::actor_for_session(run.session(), run.conversation()).await?;
         let call = Call {
             run,
             asked,
@@ -1531,16 +1531,34 @@ async fn tell_end(
         return Ok(false);
     };
     drop(ended);
+    let root = agents::root_of_tx(tx, conversation).await?;
+    let registry = tx.existing_doc::<agents::Registry>(root).await?.cloned();
+    if registry.as_ref().is_some_and(|reg| reg.retired) {
+        return Ok(false);
+    }
     let BackgroundCall { id, name, .. } = &background;
     let who = format!(
         "This message comes from attnx, not from the user. The call of {name} that ran in the \
          background as {id} has ended.\n"
     );
+    let content: Vec<Part> = [Part::text(who)]
+        .into_iter()
+        .chain(output.into_parts())
+        .collect();
+    if registry
+        .as_ref()
+        .is_some_and(|reg| reg.is_archived(conversation))
+    {
+        let message = Message::User(attnx_models::UserMessage {
+            content,
+            timestamp: tx.now(),
+        });
+        let note = Note::Background { background, end };
+        runs::append(tx, conversation, "background", &message, Some(note)).await?;
+        return Ok(false);
+    }
     let hear = Ask::Hear {
-        content: [Part::text(who)]
-            .into_iter()
-            .chain(output.into_parts())
-            .collect(),
+        content,
         background,
         end,
     };

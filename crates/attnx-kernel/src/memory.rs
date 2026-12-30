@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 
 use futures::FutureExt;
@@ -13,12 +13,12 @@ use crate::ids::{
 };
 use crate::records::{
     ConversationRecord, DocumentAddress, DocumentRecord, EntryRecord, Point, Scope,
-    SubmissionRecord, TaskRecord,
+    SubmissionRecord, TaskRecord, TaskState,
 };
 use crate::storage::{
-    Call, ConversationQuery, Cursor, DocumentQuery, EntryQuery, Page, Records, ScanOrder,
-    ScanStart, Storage, StorageError, Stored, StoredDocument, StoredEntry, SubmissionQuery,
-    TaskQuery,
+    Call, ConversationQuery, Cursor, DocumentQuery, EntryQuery, Page, PruneOutcome, PruneRequest,
+    Records, ScanOrder, ScanStart, Storage, StorageError, Stored, StoredDocument, StoredEntry,
+    SubmissionQuery, TaskQuery,
 };
 
 /// Keeps a session in memory. Nothing survives it.
@@ -30,6 +30,7 @@ struct State {
     next_seq: u64,
     check: CheckState,
     conversations: BTreeMap<ConversationId, ConversationRecord>,
+    prunable: BTreeSet<ConversationId>,
     entries: BTreeMap<EntryId, StoredEntry>,
     entries_of: HashMap<ConversationId, BTreeSet<EntryId>>,
     tasks: BTreeMap<TaskId, TaskRecord>,
@@ -48,6 +49,7 @@ impl Default for MemoryStorage {
             next_seq: 1,
             check: CheckState::default(),
             conversations: BTreeMap::new(),
+            prunable: BTreeSet::new(),
             entries: BTreeMap::new(),
             entries_of: HashMap::new(),
             tasks: BTreeMap::new(),
@@ -95,6 +97,10 @@ impl Storage for MemoryStorage {
             Ok(stored)
         });
         ready(stored).boxed_local()
+    }
+
+    fn prune<'a>(&'a self, request: &'a PruneRequest) -> Call<'a, PruneOutcome> {
+        ready(self.with(|state| Ok(state.prune(request)))).boxed_local()
     }
 
     fn mint_id(&self) -> Call<'_, RawId> {
@@ -323,6 +329,160 @@ struct Segment {
 }
 
 impl State {
+    fn prune(&mut self, request: &PruneRequest) -> PruneOutcome {
+        let mut outcome = PruneOutcome::default();
+
+        let mut seen_docs = BTreeSet::new();
+        for &doc_id in &request.documents {
+            if seen_docs.insert(doc_id) && self.delete_document(doc_id) {
+                outcome.deleted_documents.push(doc_id);
+            }
+        }
+
+        let mut marked = Vec::new();
+        let mut seen_convs = BTreeSet::new();
+        for &id in &request.conversations {
+            if !seen_convs.insert(id) {
+                continue;
+            }
+            if !self.conversations.contains_key(&id) || self.has_live_tasks(id) {
+                continue;
+            }
+            self.prunable.insert(id);
+            marked.push(id);
+        }
+
+        let mut queue: VecDeque<ConversationId> = marked.iter().copied().collect();
+        while let Some(id) = queue.pop_front() {
+            if !self.prunable.contains(&id)
+                || !self.conversations.contains_key(&id)
+                || self.has_live_tasks(id)
+                || self.has_child_conversation(id)
+            {
+                continue;
+            }
+            let (parent_id, owner_id) = {
+                let record = &self.conversations[&id];
+                (
+                    record.parent.map(|p| p.conversation_id),
+                    record.owner.map(|o| o.conversation_id),
+                )
+            };
+            self.delete_conversation(id);
+            outcome.deleted_conversations.push(id);
+            if let Some(parent_id) = parent_id {
+                queue.push_back(parent_id);
+            }
+            if let Some(owner_id) = owner_id
+                && Some(owner_id) != parent_id
+            {
+                queue.push_back(owner_id);
+            }
+        }
+
+        for id in marked {
+            if self.conversations.contains_key(&id) && self.prunable.contains(&id) {
+                outcome.deferred_conversations.push(id);
+            }
+        }
+
+        outcome
+    }
+
+    fn has_live_tasks(&self, id: ConversationId) -> bool {
+        self.tasks.values().any(|task| {
+            task.conversation_id == id && !matches!(task.state, TaskState::Terminal { .. })
+        })
+    }
+
+    fn has_child_conversation(&self, id: ConversationId) -> bool {
+        self.conversations.values().any(|record| {
+            record.parent.is_some_and(|p| p.conversation_id == id)
+                || record.owner.is_some_and(|o| o.conversation_id == id)
+        })
+    }
+
+    fn delete_document(&mut self, id: DocumentId) -> bool {
+        let Some(record) = self.check.documents.remove(&id) else {
+            return false;
+        };
+        let address = record.document.address();
+        let scope = record.document.lifetime.scope();
+        self.check.versions.remove(&id);
+        if self.check.current.get(&address) == Some(&id) {
+            self.check.current.remove(&address);
+        }
+        self.check.claimed.remove(&id.into());
+        self.contents.remove(&id);
+        if let Some(ids) = self.documents_in.get_mut(&scope) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.documents_in.remove(&scope);
+            }
+        }
+        if let Some(lives) = self.lives.get_mut(&address) {
+            lives.retain(|&doc_id| doc_id != id);
+            if lives.is_empty() {
+                self.lives.remove(&address);
+            }
+        }
+        true
+    }
+
+    fn delete_conversation(&mut self, id: ConversationId) {
+        self.conversations.remove(&id);
+        self.prunable.remove(&id);
+        self.check.claimed.remove(&id.into());
+
+        if let Some(entry_ids) = self.entries_of.remove(&id) {
+            for entry_id in entry_ids {
+                self.entries.remove(&entry_id);
+                self.check.claimed.remove(&entry_id.into());
+            }
+        }
+
+        let task_ids: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter(|(_, task)| task.conversation_id == id)
+            .map(|(&task_id, _)| task_id)
+            .collect();
+        for task_id in task_ids {
+            let scope = Scope::Task { task_id };
+            if let Some(doc_ids) = self.documents_in.get(&scope).cloned() {
+                for doc_id in doc_ids {
+                    self.delete_document(doc_id);
+                }
+            }
+            self.tasks.remove(&task_id);
+            self.check.claimed.remove(&task_id.into());
+        }
+
+        let sub_ids: Vec<SubmissionId> = self
+            .submissions
+            .iter()
+            .filter(|(_, sub)| sub.conversation_id == id)
+            .map(|(&sub_id, _)| sub_id)
+            .collect();
+        for sub_id in sub_ids {
+            if let Some(sub) = self.submissions.remove(&sub_id)
+                && let Some(req) = sub.request_id
+            {
+                self.requests.remove(&(id, req));
+            }
+            self.check.claimed.remove(&sub_id.into());
+        }
+
+        let conv_scope = Scope::Conversation {
+            conversation_id: id,
+        };
+        if let Some(doc_ids) = self.documents_in.get(&conv_scope).cloned() {
+            for doc_id in doc_ids {
+                self.delete_document(doc_id);
+            }
+        }
+    }
+
     fn commit(&mut self, batch: &Batch) -> Result<Seq, Refusal> {
         let mut actions = actions(batch)?;
         self.check.check(batch, &actions)?;

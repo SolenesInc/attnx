@@ -1,16 +1,17 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use attnx_kernel::{
     Clock, ContinueProgress, ConversationId, Delivery, EntryId, EntryRecord, NewSubmission,
-    ROOT_CONVERSATION, Runner, Session, SessionError, Storage, SubmissionId, SubmissionProgress,
-    SubmissionRecord, TaskId, Tasks, Tx, Watch,
+    PruneRequest, ROOT_CONVERSATION, Runner, Session, SessionError, Storage, SubmissionId,
+    SubmissionProgress, SubmissionRecord, TaskId, Tasks, Tx, Watch,
 };
 use attnx_models::Part;
 use attnx_telemetry::{Event, ToolCallEnd};
 
 use crate::agents::{
-    self, AgentAnswer, AgentSummary, Anchor, BindDecision, BindOutcome, Carrier, MainActor,
-    PendingBinding, Registry,
+    self, AgentAnswer, AgentSummary, Anchor, BindDecision, BindOutcome, Carrier, CarriersDoc,
+    MainActor, PendingBinding, Registry,
 };
 use crate::ahead::Summary;
 use crate::beside::{self, Beside};
@@ -22,7 +23,9 @@ use crate::documents::{
 use crate::generation::Generation;
 use crate::host::{Host, Offer, Skill};
 use crate::program::{self, MoveOutcome, StopPreview, StopResult, StopScope, StopSelection};
-use crate::receipts::{self, WorkAction, WorkOutcome, WorkReceipt};
+use crate::receipts::{
+    self, RECEIPT_RETENTION_MS, WorkAction, WorkOutcome, WorkReceipt, aged_receipt_documents,
+};
 use crate::runs;
 use crate::tool::{NestedCall, ProgramTaskInfo, ToolTask};
 
@@ -78,6 +81,18 @@ pub struct Compact {
     pub request_id: Option<String>,
 }
 
+/// Result of pruning closed conversations and aged command receipts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// Conversations permanently deleted (including newly leafless `prunable` ancestors).
+    pub deleted: Vec<ConversationId>,
+    /// Closed conversations marked `prunable` and kept whole while a forked or owned descendant
+    /// still depends on them.
+    pub deferred: Vec<ConversationId>,
+    /// Aged command receipt documents removed from storage.
+    pub pruned_receipts: usize,
+}
+
 impl Agent {
     /// Opens the session in the storage, or starts a new one in it. Nothing runs until the
     /// `runner` is driven. It then goes on with what the last process left.
@@ -125,9 +140,28 @@ impl Agent {
         Some(ModelRef { provider, model })
     }
 
-    /// The conversation that every session has.
+    /// The conversation that every session starts with.
     pub fn root(&self) -> Conversation {
         self.conversation(ROOT_CONVERSATION)
+    }
+
+    /// Creates a new independent root conversation in this session without stopping other roots.
+    pub async fn create_root(&self) -> Result<Conversation, SessionError> {
+        let id = self
+            .session
+            .commit(async |tx| tx.create_conversation(None).await)
+            .await?;
+        Ok(self.conversation(id))
+    }
+
+    /// Creates a new independent root conversation forked from `from` at `at` without stopping
+    /// other roots.
+    pub async fn fork_root(
+        &self,
+        from: ConversationId,
+        at: EntryId,
+    ) -> Result<Conversation, SessionError> {
+        self.conversation(from).fork(at).await
     }
 
     pub fn conversation(&self, id: ConversationId) -> Conversation {
@@ -197,14 +231,109 @@ impl Agent {
         agents::sweep_orphan_anchors(&self.session).await
     }
 
-    /// Sets or clears the bound attn actor identity for `main` on `root`.
-    pub fn set_main_actor(&self, root: ConversationId, actor: Option<MainActor>) {
-        self.host.set_main_actor(root, actor);
+    /// Persists or clears the bound attn actor identity for `conversation`.
+    pub async fn set_main_actor(
+        &self,
+        conversation: ConversationId,
+        actor: Option<MainActor>,
+    ) -> Result<(), SessionError> {
+        agents::set_main_actor(&self.session, conversation, actor).await
     }
 
-    /// Returns the bound attn actor identity for `main` on `root`, if set.
-    pub fn main_actor(&self, root: ConversationId) -> Option<MainActor> {
-        self.host.main_actor(root)
+    /// Returns the persisted attn actor identity for `conversation`, if set.
+    pub async fn main_actor(
+        &self,
+        conversation: ConversationId,
+    ) -> Result<Option<MainActor>, SessionError> {
+        agents::main_actor(&self.session, conversation).await
+    }
+
+    /// Deletes closed leaf conversations completely, marks closed ancestors that still have a
+    /// live forked or owned descendant as `prunable` (deleting them once their last descendant
+    /// goes), prunes aged command receipts, and reclaims disk space.
+    pub async fn prune(
+        &self,
+        conversations: &[ConversationId],
+    ) -> Result<PruneReport, SessionError> {
+        let mut eligible = Vec::with_capacity(conversations.len());
+        let mut owner_roots: BTreeMap<ConversationId, ConversationId> = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+
+        for &id in conversations {
+            if !seen.insert(id) {
+                continue;
+            }
+            let has_pending_carriers = self
+                .session
+                .snapshot::<CarriersDoc>(id)
+                .await?
+                .is_some_and(|doc| !doc.pending.is_empty());
+            if has_pending_carriers {
+                continue;
+            }
+            eligible.push(id);
+
+            // Record pre-deletion root for `id` and any ancestors that could cascade-delete.
+            let mut cursor = Some(id);
+            let mut walked = BTreeSet::new();
+            while let Some(conv_id) = cursor
+                && walked.insert(conv_id)
+            {
+                let Some(record) = self
+                    .session
+                    .read(move |records| records.conversation(conv_id))
+                    .await?
+                else {
+                    break;
+                };
+                if record.owner.is_some() {
+                    let root = agents::root_of_session(&self.session, conv_id).await?;
+                    owner_roots.insert(conv_id, root);
+                }
+                cursor = record
+                    .parent
+                    .map(|p| p.conversation_id)
+                    .or_else(|| record.owner.map(|o| o.conversation_id));
+            }
+        }
+
+        let aged_receipts = aged_receipt_documents(&self.session, RECEIPT_RETENTION_MS).await?;
+        let outcome = self
+            .session
+            .prune(PruneRequest {
+                conversations: eligible,
+                documents: aged_receipts,
+            })
+            .await?;
+
+        let deleted_set: BTreeSet<ConversationId> =
+            outcome.deleted_conversations.iter().copied().collect();
+        let roots_to_clean: BTreeSet<ConversationId> = outcome
+            .deleted_conversations
+            .iter()
+            .filter_map(|id| owner_roots.get(id).copied())
+            .filter(|root| !deleted_set.contains(root))
+            .collect();
+        if !roots_to_clean.is_empty() {
+            self.session
+                .commit(async |tx| {
+                    for root in &roots_to_clean {
+                        if tx.conversation(*root).await?.is_some()
+                            && let Some(reg) = tx.existing_doc::<Registry>(*root).await?
+                        {
+                            reg.agents.retain(|id, _| !deleted_set.contains(id));
+                        }
+                    }
+                    Ok::<_, SessionError>(())
+                })
+                .await?;
+        }
+
+        Ok(PruneReport {
+            deleted: outcome.deleted_conversations,
+            deferred: outcome.deferred_conversations,
+            pruned_receipts: outcome.deleted_documents.len(),
+        })
     }
 
     /// Reads durable metadata of a `ToolInput::Program` task, even after it finishes.
@@ -309,6 +438,17 @@ impl Conversation {
     ) -> Result<SubmissionId, SessionError> {
         let mut started = false;
         let id = self.session().commit(async |tx| {
+            let root = agents::root_of_tx(tx, self.id).await?;
+            if tx
+                .existing_doc::<Registry>(root)
+                .await?
+                .is_some_and(|reg| reg.is_archived(self.id))
+            {
+                return Err(SessionError::Rejected(format!(
+                    "Agent {} is archived. Restore it before sending new work.",
+                    self.id
+                )));
+            }
             if let Some(request) = &request_id
                 && let Some(earlier) = tx.submission_by_request(self.id, request).await?
             {
@@ -327,6 +467,17 @@ impl Conversation {
     /// turn it is join it.
     pub async fn go_on(&self) -> Result<SubmissionId, SessionError> {
         let id = self.session().commit(async |tx| {
+            let root = agents::root_of_tx(tx, self.id).await?;
+            if tx
+                .existing_doc::<Registry>(root)
+                .await?
+                .is_some_and(|reg| reg.is_archived(self.id))
+            {
+                return Err(SessionError::Rejected(format!(
+                    "Agent {} is archived. Restore it before sending new work.",
+                    self.id
+                )));
+            }
             if runs::is_busy(tx, self.id).await? {
                 let busy = format!("conversation {} works already", self.id);
                 return Err(SessionError::Rejected(busy));

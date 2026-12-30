@@ -33,13 +33,28 @@ pub const AGENT_TOOL: &str = "agent";
 const MAX_NAME_LEN: usize = 200;
 const SCAN_PAGE: usize = 64;
 
-/// Host identity (`session` and optional `anchor`) supplied for `main` when opening a session.
+/// Host identity (`session` and optional `anchor`) persisted durably per conversation.
+/// Not copied on fork so a new fork never inherits another conversation's attn identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MainActor {
     pub session: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
+}
+
+impl Document for MainActor {
+    const KIND: &'static str = "actor";
+    const VERSION: u32 = 1;
+    type Of = ConversationId;
+
+    fn place(of: ConversationId) -> Place {
+        Place::conversation(of, History::Latest(LatestFork::Initial))
+    }
+
+    fn checkpoint(&self, _: &[Op], _: usize) -> bool {
+        true
+    }
 }
 
 /// Resolved per-call host identity (attached as `_meta["attn/actor"]` for MCP servers marked
@@ -133,6 +148,8 @@ pub struct Registry {
     #[serde(default)]
     pub retired: bool,
     #[serde(default)]
+    pub root_archived: bool,
+    #[serde(default)]
     pub agents: BTreeMap<ConversationId, AgentRecord>,
 }
 
@@ -181,6 +198,14 @@ pub struct AgentRecord {
 }
 
 impl Registry {
+    /// Whether `id` (either this tree's root or a registered agent in this tree) is archived.
+    pub fn is_archived(&self, id: ConversationId) -> bool {
+        match self.agents.get(&id) {
+            Some(record) => record.archived,
+            None => self.root_archived,
+        }
+    }
+
     /// Active (non-archived, non-refused) agent holding `name`, if any.
     pub(crate) fn active_named(&self, name: &str) -> Option<&AgentRecord> {
         self.agents.values().find(|record| {
@@ -971,11 +996,9 @@ impl Carrier {
             if registry.as_ref().is_some_and(|reg| reg.retired) {
                 return Ok::<_, SessionError>(Step::Done(None));
             }
-            let sender_archived = input.from != input.root
-                && registry
-                    .as_ref()
-                    .and_then(|reg| reg.agents.get(&input.from))
-                    .is_some_and(|agent| agent.archived);
+            let sender_archived = registry
+                .as_ref()
+                .is_some_and(|reg| reg.is_archived(input.from));
 
             let should_send = match &record.progress {
                 SubmissionProgress::Input(InputProgress::Done { answer, .. }) => {
@@ -1097,11 +1120,9 @@ impl Carrier {
             if stop.quiet {
                 return Ok(Step::Done(None));
             }
-            let sender_archived = input.from != input.root
-                && registry
-                    .as_ref()
-                    .and_then(|reg| reg.agents.get(&input.from))
-                    .is_some_and(|agent| agent.archived);
+            let sender_archived = registry
+                .as_ref()
+                .is_some_and(|reg| reg.is_archived(input.from));
             let stops = if stop.stop_count > 0 {
                 stop.stop_count
             } else {
@@ -1161,11 +1182,9 @@ impl Carrier {
             if registry.as_ref().is_some_and(|reg| reg.retired) {
                 return Ok::<_, SessionError>(Step::Done(None));
             }
-            let sender_archived = input.from != input.root
-                && registry
-                    .as_ref()
-                    .and_then(|reg| reg.agents.get(&input.from))
-                    .is_some_and(|agent| agent.archived);
+            let sender_archived = registry
+                .as_ref()
+                .is_some_and(|reg| reg.is_archived(input.from));
             started = deliver_to_sender(
                 tx,
                 input.from,
@@ -1474,24 +1493,40 @@ pub(crate) async fn root_of_session(
     }
 }
 
-/// Resolves the bound host actor identity for a tool call on `conversation`.
-///
-/// For a root conversation (`conversation == root`), uses `Host::main_actor(root)`.
-/// For a subagent (`conversation != root`), reads `Registry.agents[conversation].binding` and
-/// returns `None` unless bound with a `session` — never falling back to `main`.
-pub(crate) async fn actor_for_session(
+/// Persists or clears the durable host actor identity for `conversation`.
+pub(crate) async fn set_main_actor(
     session: &Session,
-    host: &Host,
     conversation: ConversationId,
-) -> Result<Option<CallActor>, SessionError> {
+    actor: Option<MainActor>,
+) -> Result<(), SessionError> {
+    session
+        .commit(async |tx| {
+            match actor {
+                Some(actor) => {
+                    let doc = tx.doc(conversation, || actor.clone()).await?;
+                    *doc = actor;
+                }
+                None => {
+                    tx.retire_doc::<MainActor>(conversation).await?;
+                }
+            }
+            Ok(())
+        })
+        .await
+}
+
+/// Reads the durable host actor identity for `conversation`, falling back to `Registry` binding
+/// metadata for bound agents created before durable `MainActor` documents existed.
+pub(crate) async fn main_actor(
+    session: &Session,
+    conversation: ConversationId,
+) -> Result<Option<MainActor>, SessionError> {
+    if let Some(actor) = session.snapshot::<MainActor>(conversation).await? {
+        return Ok(Some(actor));
+    }
     let root = root_of_session(session, conversation).await?;
     if conversation == root {
-        return Ok(host.main_actor(root).map(|main| CallActor {
-            root,
-            conversation,
-            session: main.session,
-            anchor: main.anchor,
-        }));
+        return Ok(None);
     }
     let Some(registry) = session.snapshot::<Registry>(root).await? else {
         return Ok(None);
@@ -1503,14 +1538,30 @@ pub(crate) async fn actor_for_session(
         AgentBindingState::Bound {
             session: Some(bound_session),
             anchor,
-        } => Ok(Some(CallActor {
-            root,
-            conversation,
+        } => Ok(Some(MainActor {
             session: bound_session.clone(),
             anchor: anchor.clone(),
         })),
         _ => Ok(None),
     }
+}
+
+/// Resolves the bound host actor identity for a tool call on `conversation` from durable storage.
+/// Never falls back from a child agent to its root conversation.
+pub(crate) async fn actor_for_session(
+    session: &Session,
+    conversation: ConversationId,
+) -> Result<Option<CallActor>, SessionError> {
+    let root = root_of_session(session, conversation).await?;
+    let Some(actor) = main_actor(session, conversation).await? else {
+        return Ok(None);
+    };
+    Ok(Some(CallActor {
+        root,
+        conversation,
+        session: actor.session,
+        anchor: actor.anchor,
+    }))
 }
 
 /// Computes the effective allowed tool names for `conversation` (excluding `reply`), intersecting
@@ -1738,6 +1789,14 @@ pub(crate) async fn bind_agent_in_tx(
                         session: session.clone(),
                         anchor: anchor.clone(),
                     };
+                    if let Some(bound_session) = session {
+                        let actor = MainActor {
+                            session: bound_session.clone(),
+                            anchor: anchor.clone(),
+                        };
+                        let doc = tx.doc(agent, || actor.clone()).await?;
+                        *doc = actor;
+                    }
                     // Signal only carriers still in `CarriersDoc.pending` (an agent archived
                     // during `Bind` already drained `CarriersDoc.pending` and must not run).
                     // Clear `launcher` on each entry once signalled so a later stop/archive
@@ -1976,9 +2035,41 @@ pub(crate) async fn list_all(
     Ok(out)
 }
 
-/// Archives `target` under `root`: stops its active turn, withdraws all queued items, settles any
-/// pre-queue carriers (reporting to all senders since a person called `archive_agent`), and releases
-/// its active name.
+async fn summarize_root_tx(
+    tx: &mut Tx<'_>,
+    host: &Host,
+    registry: &Registry,
+    root: ConversationId,
+) -> Result<AgentSummary, SessionError> {
+    let live = tx
+        .existing_doc::<Live>(root)
+        .await?
+        .cloned()
+        .unwrap_or_default();
+    let settings = tx
+        .existing_doc::<Settings>(root)
+        .await?
+        .cloned()
+        .unwrap_or_default();
+    let state = state_of_live(&live);
+    let tools = effective_tool_names(host, Some(registry), root);
+    Ok(AgentSummary {
+        id: root.0.to_string(),
+        name: "main".into(),
+        parent: root.0.to_string(),
+        program: None,
+        state,
+        archived: registry.root_archived,
+        model: settings.model.map(|m| m.to_string()).unwrap_or_default(),
+        effort: settings.effort,
+        tools,
+    })
+}
+
+/// Archives `target` under `root` (either `root` itself or a registered agent in its tree):
+/// stops its active turn and foreground programs, withdraws queued items (preserving passive
+/// notices in the log), settles any pre-queue carriers, and releases an agent's active name.
+/// Children and background work stay alive.
 pub(crate) async fn archive_agent(
     session: &Session,
     host: &Host,
@@ -1996,19 +2087,39 @@ pub(crate) async fn archive_agent_in_tx(
     root: ConversationId,
     target: ConversationId,
 ) -> Result<AgentSummary, SessionError> {
+    let Some(root_conv) = tx.conversation(root).await? else {
+        return Err(SessionError::Rejected(format!(
+            "Conversation {root} does not exist."
+        )));
+    };
+    if root_conv.owner.is_some() {
+        return Err(SessionError::Rejected(format!(
+            "Conversation {root} is not a root conversation."
+        )));
+    }
+    if tx.conversation(target).await?.is_none() || root_of_tx(tx, target).await? != root {
+        return Err(SessionError::Rejected(format!(
+            "Agent {target} does not belong to conversation {root}."
+        )));
+    }
     let reg = tx.doc(root, Registry::default).await?;
-    if !reg.agents.contains_key(&target) {
+    if target != root && !reg.agents.contains_key(&target) {
         return Err(SessionError::Rejected(format!(
             "Agent {target} does not belong to conversation {root}."
         )));
     }
     stop_target(tx, root, target, None, true).await?;
     let reg = tx.doc(root, Registry::default).await?.clone();
-    let rec = reg.agents[&target].clone();
-    summarize_record_tx(tx, host, &reg, &rec).await
+    if target == root {
+        summarize_root_tx(tx, host, &reg, root).await
+    } else {
+        let rec = reg.agents[&target].clone();
+        summarize_record_tx(tx, host, &reg, &rec).await
+    }
 }
 
-/// Restores an archived agent under `root`, optionally assigning a new free name.
+/// Restores an archived conversation under `root` (either `root` itself or a registered agent in
+/// its tree), optionally assigning a new free name for a registered agent.
 pub(crate) async fn restore_agent(
     session: &Session,
     host: &Host,
@@ -2028,7 +2139,32 @@ pub(crate) async fn restore_agent_in_tx(
     target: ConversationId,
     new_name: Option<String>,
 ) -> Result<AgentSummary, SessionError> {
+    let Some(root_conv) = tx.conversation(root).await? else {
+        return Err(SessionError::Rejected(format!(
+            "Conversation {root} does not exist."
+        )));
+    };
+    if root_conv.owner.is_some() {
+        return Err(SessionError::Rejected(format!(
+            "Conversation {root} is not a root conversation."
+        )));
+    }
+    if tx.conversation(target).await?.is_none() || root_of_tx(tx, target).await? != root {
+        return Err(SessionError::Rejected(format!(
+            "Agent {target} does not belong to conversation {root}."
+        )));
+    }
     let reg = tx.doc(root, Registry::default).await?;
+    if target == root {
+        if new_name.is_some() {
+            return Err(SessionError::Rejected(
+                "The root agent cannot be renamed on restore. Omit the name.".into(),
+            ));
+        }
+        reg.root_archived = false;
+        let reg_clone = reg.clone();
+        return summarize_root_tx(tx, host, &reg_clone, root).await;
+    }
     let Some(existing) = reg.agents.get(&target).cloned() else {
         return Err(SessionError::Rejected(format!(
             "Agent {target} does not belong to conversation {root}."
@@ -2264,7 +2400,9 @@ async fn stop_target(
     if archive {
         withdraw_all_queued(tx, target, "archived", stopper).await?;
         let reg = tx.doc(root, Registry::default).await?;
-        if let Some(rec) = reg.agents.get_mut(&target) {
+        if target == root {
+            reg.root_archived = true;
+        } else if let Some(rec) = reg.agents.get_mut(&target) {
             rec.archived = true;
         }
     } else {
@@ -3257,21 +3395,19 @@ async fn handle_send(
                     return Ok(Step::Stay);
                 }
                 let parent_id = rec.parent;
-                let (parent_name, parent_archived) = if parent_id == root {
-                    ("main".to_owned(), false)
+                let parent_name = if parent_id == root {
+                    "main".to_owned()
                 } else {
-                    let parent_rec = registry.agents.get(&parent_id);
-                    (
-                        parent_rec
-                            .map(|r| r.name.clone())
-                            .unwrap_or_else(|| parent_id.0.to_string()),
-                        parent_rec.is_some_and(|r| r.archived),
-                    )
+                    registry
+                        .agents
+                        .get(&parent_id)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| parent_id.0.to_string())
                 };
                 ResolvedSend::OneWay {
                     target: parent_id,
                     name: parent_name,
-                    archived: parent_archived,
+                    archived: registry.is_archived(parent_id),
                 }
             }
             Target::Name(name) if name == "main" => {
@@ -3286,7 +3422,7 @@ async fn handle_send(
                 ResolvedSend::OneWay {
                     target: root,
                     name: "main".to_owned(),
-                    archived: false,
+                    archived: registry.is_archived(root),
                 }
             }
             Target::ById(TargetId { id }) => {
@@ -3306,21 +3442,19 @@ async fn handle_send(
                         immediate = Some(Err(ToolError::Arguments(ONE_WAY_ONLY.into())));
                         return Ok(Step::Stay);
                     }
-                    let (tname, tarch) = if target_id == root {
-                        ("main".to_owned(), false)
+                    let tname = if target_id == root {
+                        "main".to_owned()
                     } else {
-                        let parent_rec = registry.agents.get(&target_id);
-                        (
-                            parent_rec
-                                .map(|r| r.name.clone())
-                                .unwrap_or_else(|| target_id.0.to_string()),
-                            parent_rec.is_some_and(|r| r.archived),
-                        )
+                        registry
+                            .agents
+                            .get(&target_id)
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| target_id.0.to_string())
                     };
                     ResolvedSend::OneWay {
                         target: target_id,
                         name: tname,
-                        archived: tarch,
+                        archived: registry.is_archived(target_id),
                     }
                 } else {
                     let Some(target) = registry.agents.get(&target_id).cloned() else {

@@ -1,5 +1,5 @@
 use std::cell::{Ref, RefCell, RefMut};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::Poll;
@@ -10,13 +10,13 @@ use serde_json::Value;
 
 use crate::batch::{Batch, Write};
 use crate::document::{self, Document, Draft};
-use crate::ids::{ConversationId, RawId, SubmissionId, TaskId};
+use crate::ids::{ConversationId, DocumentId, RawId, SubmissionId, TaskId};
 use crate::line::Line;
 use crate::records::{
     ConversationRecord, DocumentAddress, History, LatestFork, Lifetime, NewDocument, Point, Scope,
     SubmissionRecord, SubmissionStatus, TaskOutcome, TaskRecord, TaskState,
 };
-use crate::storage::{Call, Records, Storage, StorageError, Stored};
+use crate::storage::{Call, PruneOutcome, PruneRequest, Records, Storage, StorageError, Stored};
 use crate::transaction::{Staged, Tx};
 use crate::watch::Watch;
 use crate::work::{Live, Watcher, Watchers, Work};
@@ -342,6 +342,75 @@ impl Session {
         };
         session.stored(commit).await?;
         Ok(Some(record))
+    }
+
+    /// Deletes idle closed conversations (keeping ancestors whole while forked or owned
+    /// descendants still exist, and cascading upward once the last descendant goes), deletes
+    /// requested standalone documents, evicts affected cached documents, and reclaims storage.
+    pub async fn prune(&self, request: PruneRequest) -> Result<PruneOutcome, SessionError> {
+        let session = &*self.0;
+        session.check_open()?;
+        let _turn = session.line.turn().await;
+        session.all_stored().await?;
+
+        let mut eligible = Vec::with_capacity(request.conversations.len());
+        for id in request.conversations {
+            let has_live_inside = session
+                .work()
+                .live()
+                .values()
+                .any(|live| live.record.conversation_id == id || live.place.is_inside(id));
+            if has_live_inside {
+                continue;
+            }
+            let owner_live = session
+                .read(|records| records.conversation(id))
+                .await?
+                .and_then(|conv| conv.owner)
+                .is_some_and(|owner| session.work().live().contains_key(&owner.task_id));
+            if owner_live {
+                continue;
+            }
+            eligible.push(id);
+        }
+
+        let filtered = PruneRequest {
+            conversations: eligible,
+            documents: request.documents,
+        };
+        let outcome = session
+            .storage
+            .prune(&filtered)
+            .await
+            .map_err(|error| session.failed(error))?;
+
+        if !outcome.deleted_conversations.is_empty() || !outcome.deleted_documents.is_empty() {
+            let deleted_convs: BTreeSet<ConversationId> =
+                outcome.deleted_conversations.iter().copied().collect();
+            let deleted_docs: BTreeSet<DocumentId> =
+                outcome.deleted_documents.iter().copied().collect();
+            let mut memory = session.memory.borrow_mut();
+            let evicted: Vec<_> = memory
+                .documents
+                .extract_if(|address, known| {
+                    let conv_deleted = matches!(
+                        address.scope,
+                        Scope::Conversation { conversation_id }
+                            if deleted_convs.contains(&conversation_id)
+                    );
+                    let doc_deleted = known
+                        .life
+                        .as_ref()
+                        .is_some_and(|life| deleted_docs.contains(&life.document.id));
+                    conv_deleted || doc_deleted
+                })
+                .collect();
+            for (_, known) in evicted {
+                known.watchers.wake();
+            }
+        }
+
+        Ok(outcome)
     }
 
     /// Stores every commit asked for before, ends the session, and frees its storage, also after a

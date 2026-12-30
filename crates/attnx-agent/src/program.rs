@@ -504,7 +504,7 @@ pub(crate) async fn stop_program_in_tx(
 }
 
 /// Queues the terminal `Ask::Hear` report of a detached program with a stable completion ID, or
-/// appends a passive entry if the parent subagent is archived, or drops if the branch is retired.
+/// appends a passive entry if the parent conversation is archived, or drops if the branch is retired.
 pub(crate) async fn tell_program_end(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
@@ -532,11 +532,9 @@ pub(crate) async fn tell_program_end(
         .into_iter()
         .chain(output.into_parts())
         .collect();
-    let is_archived = conversation != root
-        && registry
-            .as_ref()
-            .and_then(|reg| reg.agents.get(&conversation))
-            .is_some_and(|rec| rec.archived);
+    let is_archived = registry
+        .as_ref()
+        .is_some_and(|reg| reg.is_archived(conversation));
     if is_archived {
         let message = Message::User(UserMessage {
             content,

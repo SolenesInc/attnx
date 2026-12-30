@@ -1,6 +1,7 @@
 use attnx_kernel::{
-    ConversationId, DocumentId, EntryId, EntryQuery, MAX_NUMBER, Point, ROOT_CONVERSATION, RawId,
-    RecordKind, Refusal, ScanOrder, StorageError, SubmissionId, TaskId, TaskQuery, Write,
+    ConversationId, DocumentId, EntryId, EntryQuery, MAX_NUMBER, Point, PruneRequest,
+    ROOT_CONVERSATION, RawId, RecordKind, Refusal, ScanOrder, StorageError, SubmissionId, TaskId,
+    TaskQuery, Write,
 };
 use serde_json::json;
 
@@ -324,6 +325,170 @@ pub async fn concurrent_reads_and_writes(p: Probe<'_>) {
     assert_eq!(seen, committed_entries);
 }
 
+pub async fn pruning_deletes_leaves_keeps_forked_ancestors_whole_and_cascades(p: Probe<'_>) {
+    let root = p.root().await;
+    let leaf: ConversationId = p.id().await;
+    let leaf_entry: EntryId = p.id().await;
+    let leaf_doc: DocumentId = p.id().await;
+    let leaf_task: TaskId = p.id().await;
+    let leaf_task_doc: DocumentId = p.id().await;
+    let leaf_sub: SubmissionId = p.id().await;
+    let terminal_leaf_task = with(
+        &pending_task(leaf_task, leaf),
+        json!({"state": {"status": "terminal", "outcome": {"status": "completed", "result": null}}}),
+    );
+    p.commit(vec![
+        conversation(json!({"id": leaf})),
+        entry(leaf_entry, leaf),
+        create(
+            json!({
+                "id": leaf_doc, "kind": "test.doc", "history": "latest", "fork": "initial",
+                "scope": {"kind": "conversation", "conversationId": leaf},
+            }),
+            1,
+            json!({"v": 1}),
+        ),
+        task(&terminal_leaf_task),
+        create(
+            json!({
+                "id": leaf_task_doc, "kind": "task.doc",
+                "scope": {"kind": "task", "taskId": leaf_task},
+            }),
+            1,
+            json!({"t": 1}),
+        ),
+        submission(&json!({
+            "id": leaf_sub, "conversationId": leaf, "requestId": "req-leaf",
+            "type": "input", "status": "done", "entry": leaf_entry, "answer": leaf_entry,
+        })),
+    ])
+    .await;
+
+    // A conversation with a live non-terminal task must not be deleted.
+    let busy: ConversationId = p.id().await;
+    let busy_task: TaskId = p.id().await;
+    p.commit(vec![
+        conversation(json!({"id": busy})),
+        task(&pending_task(busy_task, busy)),
+    ])
+    .await;
+
+    // Ancestor -> fork chain plus standalone document on root.
+    let ancestor: ConversationId = p.id().await;
+    let anc_entry: EntryId = p.id().await;
+    let anc_doc: DocumentId = p.id().await;
+    let fork_a: ConversationId = p.id().await;
+    let fork_a_entry: EntryId = p.id().await;
+    let fork_b: ConversationId = p.id().await;
+    let standalone_doc: DocumentId = p.id().await;
+    let anc_seq = p
+        .commit(vec![
+            conversation(json!({"id": ancestor})),
+            entry(anc_entry, ancestor),
+            create(
+                json!({
+                    "id": anc_doc, "kind": "settings", "history": "rewindable", "fork": "asOf",
+                    "scope": {"kind": "conversation", "conversationId": ancestor},
+                }),
+                1,
+                json!({"cwd": "/anc"}),
+            ),
+            create(
+                json!({
+                    "id": standalone_doc, "kind": "receipt", "key": "old", "history": "latest", "fork": "initial",
+                    "scope": {"kind": "conversation", "conversationId": root},
+                }),
+                1,
+                json!({"ok": true}),
+            ),
+        ])
+        .await;
+    p.commit(vec![
+        conversation(
+            json!({"id": fork_a, "parent": {"conversationId": ancestor, "at": anc_entry}}),
+        ),
+        entry(fork_a_entry, fork_a),
+        conversation(
+            json!({"id": fork_b, "parent": {"conversationId": ancestor, "at": anc_entry}}),
+        ),
+    ])
+    .await;
+
+    // Prune leaf, busy, ancestor (still needed by fork_a & fork_b), and standalone_doc.
+    let first =
+        p.0.prune(&PruneRequest {
+            conversations: vec![leaf, busy, ancestor],
+            documents: vec![standalone_doc],
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.deleted_conversations, vec![leaf]);
+    assert_eq!(first.deferred_conversations, vec![ancestor]);
+    assert_eq!(first.deleted_documents, vec![standalone_doc]);
+
+    // Leaf and its entries/tasks/submissions/documents are completely gone.
+    assert_eq!(p.0.conversation(leaf).await.unwrap(), None);
+    assert_eq!(p.0.entry(leaf_entry).await.unwrap(), None);
+    assert_eq!(p.0.task(leaf_task).await.unwrap(), None);
+    assert_eq!(p.0.submission(leaf_sub).await.unwrap(), None);
+    assert_eq!(
+        p.0.submission_by_request(leaf, "req-leaf").await.unwrap(),
+        None
+    );
+    assert_eq!(p.stored(leaf_doc, Point::Current).await, None);
+    assert_eq!(p.stored(leaf_task_doc, Point::Current).await, None);
+    assert_eq!(p.stored(standalone_doc, Point::Current).await, None);
+
+    // Busy conversation is untouched.
+    assert!(p.0.conversation(busy).await.unwrap().is_some());
+
+    // Ancestor stays whole (entries + AsOf rewindable docs readable) while fork_a and fork_b live.
+    assert!(p.0.conversation(ancestor).await.unwrap().is_some());
+    assert!(
+        p.0.visible_entry(fork_a, anc_entry)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        p.value(anc_doc, Point::At(anc_seq)).await,
+        Some(json!({"cwd": "/anc"}))
+    );
+
+    // Deleting fork_a still keeps ancestor whole because fork_b depends on it.
+    let second =
+        p.0.prune(&PruneRequest {
+            conversations: vec![fork_a],
+            documents: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.deleted_conversations, vec![fork_a]);
+    assert_eq!(second.deferred_conversations, Vec::<ConversationId>::new());
+    assert!(p.0.conversation(ancestor).await.unwrap().is_some());
+    assert!(
+        p.0.visible_entry(fork_b, anc_entry)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Deleting the last fork (fork_b) cascades and deletes ancestor too!
+    let third =
+        p.0.prune(&PruneRequest {
+            conversations: vec![fork_b],
+            documents: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(third.deleted_conversations, vec![fork_b, ancestor]);
+    assert_eq!(third.deferred_conversations, Vec::<ConversationId>::new());
+    assert_eq!(p.0.conversation(fork_b).await.unwrap(), None);
+    assert_eq!(p.0.conversation(ancestor).await.unwrap(), None);
+    assert_eq!(p.0.entry(anc_entry).await.unwrap(), None);
+    assert_eq!(p.stored(anc_doc, Point::Current).await, None);
+}
+
 pub async fn a_closed_storage_answers_nothing(p: Probe<'_>) {
     p.root().await;
     p.0.close().unwrap();
@@ -334,5 +499,6 @@ pub async fn a_closed_storage_answers_nothing(p: Probe<'_>) {
             .await
             .is_err()
     );
+    assert!(p.0.prune(&PruneRequest::default()).await.is_err());
     assert!(p.0.mint_id().await.is_err());
 }

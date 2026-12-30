@@ -109,6 +109,25 @@ pub trait Records {
     ) -> Call<'_, Page<DocumentRecord>>;
 }
 
+/// Conversations and standalone documents to prune from storage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PruneRequest {
+    pub conversations: Vec<ConversationId>,
+    pub documents: Vec<DocumentId>,
+}
+
+/// Result of pruning conversations and standalone documents from storage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PruneOutcome {
+    /// Conversations permanently deleted (including newly leafless `prunable` ancestors).
+    pub deleted_conversations: Vec<ConversationId>,
+    /// Requested conversations kept whole with `prunable = 1` because a forked or owned
+    /// descendant still depends on them.
+    pub deferred_conversations: Vec<ConversationId>,
+    /// Standalone documents permanently deleted.
+    pub deleted_documents: Vec<DocumentId>,
+}
+
 /// Where a session keeps its records. The session is the only writer and calls `commit` one at a time.
 ///
 /// Storage trusts the session to write records that make sense together. It enforces that a batch
@@ -118,6 +137,11 @@ pub trait Storage: Records {
     /// Each is checked against what the ones before it left, and the first refusal ends the call.
     /// Every batch holds at least one write.
     fn commit<'a>(&'a self, batches: &'a [Batch]) -> Call<'a, Stored>;
+
+    /// Deletes closed leaf conversations (marking ancestors with live forked or owned descendants
+    /// as `prunable` and cascading upward once the last descendant goes), deletes requested
+    /// standalone documents, and reclaims freed space when supported.
+    fn prune<'a>(&'a self, request: &'a PruneRequest) -> Call<'a, PruneOutcome>;
 
     /// An ID above every one minted since the storage was opened and every one stored. It never
     /// waits for a commit that is on the way.

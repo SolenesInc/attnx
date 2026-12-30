@@ -16,7 +16,7 @@ mod runs;
 mod tail;
 mod tool;
 
-pub use agent::{Agent, Compact, Conversation, Input};
+pub use agent::{Agent, Compact, Conversation, Input, PruneReport};
 pub use agents::{
     AGENT_TOOL, AgentAnswer, AgentBinding, AgentBindingState, AgentRecord, AgentState,
     AgentSummary, AgentTool, BindDecision, BindOutcome, CallActor, MainActor, PendingBinding,
@@ -36,7 +36,9 @@ pub use program::{
     StopAgentPreview, StopOperation, StopPreview, StopProgramPreview, StopResult, StopScope,
     StopSelection, StopSender,
 };
-pub use receipts::{ExpectedStopTarget, WorkAction, WorkOutcome, WorkReceipt};
+pub use receipts::{
+    ExpectedStopTarget, RECEIPT_RETENTION_MS, WorkAction, WorkOutcome, WorkReceipt,
+};
 pub use reply::REPLY_TOOL;
 pub use tail::{MAX_BYTES, MAX_LINES, PROGRAM_MAX_BYTES, Tail};
 pub use tool::{Call, Found, NestedCall, ProgramTaskInfo, Tool, ToolError, ToolOutput};

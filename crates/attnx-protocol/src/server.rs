@@ -485,14 +485,22 @@ impl ServerState {
         let mut removed = Vec::new();
 
         if conv_id == self.root {
-            let main_session = agent.main_actor(self.root).map(|a: MainActor| a.session);
+            let reg = agent
+                .session()
+                .snapshot::<Registry>(self.root)
+                .await?
+                .unwrap_or_default();
+            let main_session = agent
+                .main_actor(self.root)
+                .await?
+                .map(|a: MainActor| a.session);
             let work = work_for_conversation(
                 Subject::Main,
                 self.root,
                 main_session,
                 None,
                 "main".into(),
-                false,
+                reg.root_archived,
                 None,
                 &live,
                 &settings,
@@ -886,7 +894,9 @@ async fn open(
         root_id
     };
 
-    agent.set_main_actor(final_root, main_actor);
+    if let Some(actor) = main_actor {
+        agent.set_main_actor(final_root, Some(actor)).await?;
+    }
     configure(agent, &root_chat, setup).await?;
     root_chat.stop_others().await?;
 
@@ -1560,7 +1570,7 @@ async fn build_family_snapshot(
         .await?
         .unwrap_or_default();
     let main_settings = agent.conversation(root).settings().await?;
-    let main_session = agent.main_actor(root).map(|a: MainActor| a.session);
+    let main_session = agent.main_actor(root).await?.map(|a: MainActor| a.session);
     works.insert(
         Subject::Main,
         work_for_conversation(
@@ -1569,7 +1579,7 @@ async fn build_family_snapshot(
             main_session,
             None,
             "main".into(),
-            false,
+            reg.root_archived,
             None,
             &main_live,
             &main_settings,

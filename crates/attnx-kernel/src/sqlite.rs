@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use futures::FutureExt;
@@ -20,9 +21,9 @@ use crate::records::{
     SubmissionRecord, TaskRecord,
 };
 use crate::storage::{
-    Call, ConversationQuery, Cursor, DocumentQuery, EntryQuery, Page, Records, ScanOrder,
-    ScanStart, Storage, StorageError, Stored, StoredDocument, StoredEntry, SubmissionQuery,
-    TaskQuery,
+    Call, ConversationQuery, Cursor, DocumentQuery, EntryQuery, Page, PruneOutcome, PruneRequest,
+    Records, ScanOrder, ScanStart, Storage, StorageError, Stored, StoredDocument, StoredEntry,
+    SubmissionQuery, TaskQuery,
 };
 
 /// One forward-only SQLite schema migration step.
@@ -88,6 +89,11 @@ pub trait Sql {
 
     /// Resolves once every transaction before it survives a crash.
     fn sync(&self) -> LocalBoxFuture<'_, Result<(), StorageError>>;
+
+    /// Reclaims freed pages after pruning when the host manages a file-backed SQLite database.
+    fn reclaim(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -196,6 +202,17 @@ impl<D: Sql> SqliteStorage<D> {
         let (stored, next_id) = tables.store(batches, floor)?;
         self.next_id.set(next_id);
         Ok((stored, next_id))
+    }
+
+    /// Prunes closed conversations and standalone documents synchronously, then reclaims freed
+    /// pages when supported by the host `Sql` implementation.
+    pub fn prune_sync(&self, request: &PruneRequest) -> Result<PruneOutcome, StorageError> {
+        let tables = self.tables()?;
+        let outcome = tables.prune(request)?;
+        if !outcome.deleted_conversations.is_empty() || !outcome.deleted_documents.is_empty() {
+            tables.sql.reclaim()?;
+        }
+        Ok(outcome)
     }
 
     fn tables(&self) -> Result<Rc<Tables<D>>, StorageError> {
@@ -681,6 +698,201 @@ impl<D: Sql> Tables<D> {
         Ok(segments)
     }
 
+    fn prune(&self, request: &PruneRequest) -> Result<PruneOutcome, StorageError> {
+        if self.schema < 3 {
+            return Err(StorageError::Failed(
+                "pruning requires SQLite schema version 3 or newer".into(),
+            ));
+        }
+        let mut result = None;
+        self.sql.transaction(&mut || {
+            let mut outcome = PruneOutcome::default();
+
+            let mut seen_docs = BTreeSet::new();
+            for &doc_id in &request.documents {
+                if !seen_docs.insert(doc_id) {
+                    continue;
+                }
+                if self
+                    .rows("SELECT 1 FROM documents WHERE id = ?", &[doc_id.into()])?
+                    .is_empty()
+                {
+                    continue;
+                }
+                self.sql.query(
+                    "DELETE FROM document_contents WHERE document = ?",
+                    &[doc_id.into()],
+                )?;
+                self.sql
+                    .query("DELETE FROM record_ids WHERE id = ?", &[doc_id.into()])?;
+                self.sql
+                    .query("DELETE FROM documents WHERE id = ?", &[doc_id.into()])?;
+                outcome.deleted_documents.push(doc_id);
+            }
+
+            let mut marked = Vec::new();
+            let mut seen_convs = BTreeSet::new();
+            for &id in &request.conversations {
+                if !seen_convs.insert(id) {
+                    continue;
+                }
+                if self
+                    .rows("SELECT 1 FROM conversations WHERE id = ?", &[id.into()])?
+                    .is_empty()
+                {
+                    continue;
+                }
+                if self.has_live_tasks(id)? {
+                    continue;
+                }
+                self.sql.query(
+                    "UPDATE conversations SET prunable = 1 WHERE id = ?",
+                    &[id.into()],
+                )?;
+                marked.push(id);
+            }
+
+            let mut queue: VecDeque<ConversationId> = marked.iter().copied().collect();
+            while let Some(id) = queue.pop_front() {
+                let rows = self.rows(
+                    "SELECT parent_conversation, owner_conversation, prunable FROM conversations WHERE id = ?",
+                    &[id.into()],
+                )?;
+                let Some(row) = rows.first() else {
+                    continue;
+                };
+                let prunable = integer(row, 2).map_err(StorageError::Failed)? != 0;
+                if !prunable || self.has_live_tasks(id)? || self.has_child_conversation(id)? {
+                    continue;
+                }
+                let parent_id = optional_integer(row, 0)
+                    .map_err(StorageError::Failed)?
+                    .map(ConversationId);
+                let owner_id = optional_integer(row, 1)
+                    .map_err(StorageError::Failed)?
+                    .map(ConversationId);
+                self.delete_conversation(id)?;
+                outcome.deleted_conversations.push(id);
+                if let Some(parent_id) = parent_id {
+                    queue.push_back(parent_id);
+                }
+                if let Some(owner_id) = owner_id
+                    && Some(owner_id) != parent_id
+                {
+                    queue.push_back(owner_id);
+                }
+            }
+
+            for id in marked {
+                let rows = self.rows(
+                    "SELECT prunable FROM conversations WHERE id = ?",
+                    &[id.into()],
+                )?;
+                if let Some(row) = rows.first()
+                    && integer(row, 0).map_err(StorageError::Failed)? != 0
+                {
+                    outcome.deferred_conversations.push(id);
+                }
+            }
+
+            result = Some(outcome);
+            Ok(())
+        })?;
+        result.ok_or_else(|| StorageError::Failed("the prune transaction did not run".into()))
+    }
+
+    fn has_live_tasks(&self, id: ConversationId) -> Result<bool, StorageError> {
+        Ok(!self
+            .rows(
+                "SELECT 1 FROM tasks WHERE conversation = ? AND status != 'terminal' LIMIT 1",
+                &[id.into()],
+            )?
+            .is_empty())
+    }
+
+    fn has_child_conversation(&self, id: ConversationId) -> Result<bool, StorageError> {
+        if !self
+            .rows(
+                "SELECT 1 FROM conversations WHERE parent_conversation = ? LIMIT 1",
+                &[id.into()],
+            )?
+            .is_empty()
+        {
+            return Ok(true);
+        }
+        Ok(!self
+            .rows(
+                "SELECT 1 FROM conversations WHERE owner_conversation = ? LIMIT 1",
+                &[id.into()],
+            )?
+            .is_empty())
+    }
+
+    fn delete_conversation(&self, id: ConversationId) -> Result<(), StorageError> {
+        let param = [id.into()];
+        self.sql.query(
+            "DELETE FROM document_contents WHERE document IN (
+                SELECT id FROM documents WHERE scope = 'task' AND owner IN (
+                    SELECT id FROM tasks WHERE conversation = ?
+                )
+            )",
+            &param,
+        )?;
+        self.sql.query(
+            "DELETE FROM record_ids WHERE id IN (
+                SELECT id FROM documents WHERE scope = 'task' AND owner IN (
+                    SELECT id FROM tasks WHERE conversation = ?
+                )
+            )",
+            &param,
+        )?;
+        self.sql.query(
+            "DELETE FROM documents WHERE scope = 'task' AND owner IN (
+                SELECT id FROM tasks WHERE conversation = ?
+            )",
+            &param,
+        )?;
+        self.sql.query(
+            "DELETE FROM document_contents WHERE document IN (
+                SELECT id FROM documents WHERE scope = 'conversation' AND owner = ?
+            )",
+            &param,
+        )?;
+        self.sql.query(
+            "DELETE FROM record_ids WHERE id IN (
+                SELECT id FROM documents WHERE scope = 'conversation' AND owner = ?
+            )",
+            &param,
+        )?;
+        self.sql.query(
+            "DELETE FROM documents WHERE scope = 'conversation' AND owner = ?",
+            &param,
+        )?;
+        self.sql.query(
+            "DELETE FROM record_ids WHERE id IN (SELECT id FROM entries WHERE conversation = ?)",
+            &param,
+        )?;
+        self.sql
+            .query("DELETE FROM entries WHERE conversation = ?", &param)?;
+        self.sql.query(
+            "DELETE FROM record_ids WHERE id IN (SELECT id FROM tasks WHERE conversation = ?)",
+            &param,
+        )?;
+        self.sql
+            .query("DELETE FROM tasks WHERE conversation = ?", &param)?;
+        self.sql.query(
+            "DELETE FROM record_ids WHERE id IN (SELECT id FROM submissions WHERE conversation = ?)",
+            &param,
+        )?;
+        self.sql
+            .query("DELETE FROM submissions WHERE conversation = ?", &param)?;
+        self.sql
+            .query("DELETE FROM record_ids WHERE id = ?", &param)?;
+        self.sql
+            .query("DELETE FROM conversations WHERE id = ?", &param)?;
+        Ok(())
+    }
+
     fn read_entries(
         &self,
         query: EntryQuery,
@@ -724,6 +936,19 @@ impl<D: Sql> Storage for SqliteStorage<D> {
             self.next_id.set(next_id);
             tables.sql.sync().await?;
             Ok(stored)
+        }
+        .boxed_local()
+    }
+
+    fn prune<'a>(&'a self, request: &'a PruneRequest) -> Call<'a, PruneOutcome> {
+        async move {
+            let tables = self.tables()?;
+            let outcome = tables.prune(request)?;
+            if !outcome.deleted_conversations.is_empty() || !outcome.deleted_documents.is_empty() {
+                tables.sql.reclaim()?;
+            }
+            tables.sql.sync().await?;
+            Ok(outcome)
         }
         .boxed_local()
     }
@@ -1046,6 +1271,18 @@ fn content(row: &Row) -> Result<Content, String> {
             value: json(row, 2)?,
         }),
     })
+}
+
+fn optional_integer(row: &Row, column: usize) -> Result<Option<u64>, String> {
+    match row.get(column) {
+        Some(SqlValue::Null) => Ok(None),
+        Some(SqlValue::Integer(number)) => u64::try_from(*number)
+            .map(Some)
+            .map_err(|_| format!("column {column} holds {number}")),
+        other => Err(format!(
+            "column {column} holds {other:?}, not a number or null"
+        )),
+    }
 }
 
 fn integer(row: &Row, column: usize) -> Result<u64, String> {

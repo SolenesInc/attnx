@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 
 use attnx_kernel::delta::Op;
 use attnx_kernel::{
-    ContinueProgress, ConversationId, Delivery, Document, History, LatestFork, NewSubmission,
-    Place, Session, SessionError, SubmissionId, SubmissionProgress, TaskId, Tx,
+    ContinueProgress, ConversationId, ConversationQuery, Delivery, Document, DocumentId,
+    DocumentQuery, History, LatestFork, NewSubmission, Place, Point, Scope, Session, SessionError,
+    SubmissionId, SubmissionProgress, TaskId, Tx,
 };
 use attnx_telemetry::Event;
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,7 @@ use crate::agent::{Compact, Input};
 use crate::agents::{self, AgentBindingState, BindDecision, Registry};
 use crate::documents::{Ask, Decision, Inbox, Live, ModelRef, Queued, Settings, SlotStatus};
 use crate::host::Host;
-use crate::program::{self, MoveOutcome, StopSelection};
+use crate::program::{self, MoveOutcome, StopScope, StopSelection};
 use crate::runs;
 
 /// Durable receipt persisted atomically alongside a protocol-2 command's effect.
@@ -162,6 +163,12 @@ pub enum WorkAction {
     },
 }
 
+/// How long durable `ReceiptDoc`s are kept before `Agent::prune` deletes them (30 days, matching
+/// attn's closed-chat retention window `kept_chat_logs`).
+pub const RECEIPT_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+const RECEIPT_SCAN_PAGE: usize = 64;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReceiptDoc {
@@ -174,6 +181,8 @@ struct ReceiptDoc {
 struct StoredReceipt {
     fingerprint: String,
     receipt: WorkReceipt,
+    #[serde(default)]
+    stored_at: u64,
 }
 
 impl Document for ReceiptDoc {
@@ -190,6 +199,73 @@ impl Document for ReceiptDoc {
     }
 }
 
+/// Finds current `ReceiptDoc` document IDs across all root conversations whose `stored_at` is at
+/// least `max_age_ms` older than `session.now()`.
+pub(crate) async fn aged_receipt_documents(
+    session: &Session,
+    max_age_ms: u64,
+) -> Result<Vec<DocumentId>, SessionError> {
+    let now = session.now();
+    let mut aged = Vec::new();
+    let mut conv_cursor = None;
+    loop {
+        let conv_page = session
+            .read(move |records| {
+                records.scan_conversations(
+                    ConversationQuery::default(),
+                    RECEIPT_SCAN_PAGE,
+                    conv_cursor,
+                )
+            })
+            .await?;
+        for conv in conv_page.items {
+            if conv.owner.is_some() {
+                continue;
+            }
+            let mut doc_cursor = None;
+            loop {
+                let query = DocumentQuery {
+                    scope: Scope::Conversation {
+                        conversation_id: conv.id,
+                    },
+                    at: Point::Current,
+                    kind: Some(ReceiptDoc::KIND.into()),
+                };
+                let doc_page = session
+                    .read(move |records| {
+                        records.scan_documents(query, RECEIPT_SCAN_PAGE, doc_cursor)
+                    })
+                    .await?;
+                for doc in doc_page.items {
+                    let doc_id = doc.document.id;
+                    let stored = session
+                        .read(move |records| records.document(doc_id, Point::Current))
+                        .await?;
+                    let is_aged = match stored
+                        .and_then(|s| serde_json::from_value::<ReceiptDoc>(s.value).ok())
+                        .and_then(|r| r.stored)
+                    {
+                        Some(receipt) => now.saturating_sub(receipt.stored_at) >= max_age_ms,
+                        None => true,
+                    };
+                    if is_aged {
+                        aged.push(doc_id);
+                    }
+                }
+                doc_cursor = doc_page.next;
+                if doc_cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        conv_cursor = conv_page.next;
+        if conv_cursor.is_none() {
+            break;
+        }
+    }
+    Ok(aged)
+}
+
 /// Executes `action` atomically inside one commit alongside its durable receipt keyed by `key`
 /// under `root`. Each receipt lives in its own `Place::member(key)` document so commands read and
 /// write only their own receipt.
@@ -204,6 +280,16 @@ pub(crate) async fn execute(
     let mut outcome = WorkOutcome::default();
     let receipt = session
         .commit(async |tx| {
+            let Some(root_conv) = tx.conversation(root).await? else {
+                return Ok::<_, SessionError>(WorkReceipt::rejected(format!(
+                    "Conversation {root} does not exist."
+                )));
+            };
+            if root_conv.owner.is_some() {
+                return Ok(WorkReceipt::rejected(format!(
+                    "Conversation {root} is not a root conversation."
+                )));
+            }
             let address = (root, key.clone());
             if let Some(doc) = tx.existing_doc::<ReceiptDoc>(address.clone()).await?
                 && let Some(existing) = &doc.stored
@@ -217,10 +303,12 @@ pub(crate) async fn execute(
                 ));
             }
             let receipt = run_action(tx, host, root, action, &mut outcome).await?;
+            let stored_at = tx.now();
             let doc = tx.doc(address, ReceiptDoc::default).await?;
             doc.stored = Some(StoredReceipt {
                 fingerprint: fingerprint.clone(),
                 receipt: receipt.clone(),
+                stored_at,
             });
             Ok(receipt)
         })
@@ -231,38 +319,54 @@ pub(crate) async fn execute(
     Ok((receipt, outcome))
 }
 
+async fn ensure_in_tree(
+    tx: &Tx<'_>,
+    root: ConversationId,
+    target: ConversationId,
+) -> Result<Result<(), WorkReceipt>, SessionError> {
+    if tx.conversation(target).await?.is_none() {
+        return Ok(Err(WorkReceipt::rejected(format!(
+            "Conversation {target} does not exist."
+        ))));
+    }
+    if agents::root_of_tx(tx, target).await? != root {
+        return Ok(Err(WorkReceipt::rejected(format!(
+            "Agent {target} does not belong to conversation {root}."
+        ))));
+    }
+    Ok(Ok(()))
+}
+
 async fn ensure_agent_writable(
     tx: &mut Tx<'_>,
     root: ConversationId,
     conversation: ConversationId,
 ) -> Result<Result<(), WorkReceipt>, SessionError> {
-    if conversation == root {
-        return Ok(Ok(()));
+    if let Err(rejected) = ensure_in_tree(tx, root, conversation).await? {
+        return Ok(Err(rejected));
     }
-    let Some(reg) = tx.existing_doc::<Registry>(root).await? else {
-        return Ok(Err(WorkReceipt::rejected(format!(
-            "Agent {conversation} does not belong to conversation {root}."
-        ))));
-    };
-    let Some(rec) = reg.agents.get(&conversation) else {
-        return Ok(Err(WorkReceipt::rejected(format!(
-            "Agent {conversation} does not belong to conversation {root}."
-        ))));
-    };
-    match &rec.binding {
-        AgentBindingState::Pending { .. } => {
+    let reg = tx.existing_doc::<Registry>(root).await?;
+    if conversation != root {
+        let Some(rec) = reg.as_ref().and_then(|reg| reg.agents.get(&conversation)) else {
             return Ok(Err(WorkReceipt::rejected(format!(
-                "Agent {conversation} is not ready yet (waiting to be bound). Try again once it starts."
+                "Agent {conversation} does not belong to conversation {root}."
             ))));
+        };
+        match &rec.binding {
+            AgentBindingState::Pending { .. } => {
+                return Ok(Err(WorkReceipt::rejected(format!(
+                    "Agent {conversation} is not ready yet (waiting to be bound). Try again once it starts."
+                ))));
+            }
+            AgentBindingState::Refused { .. } => {
+                return Ok(Err(WorkReceipt::rejected(format!(
+                    "Agent {conversation} never started because host binding was refused."
+                ))));
+            }
+            AgentBindingState::Bound { .. } => {}
         }
-        AgentBindingState::Refused { .. } => {
-            return Ok(Err(WorkReceipt::rejected(format!(
-                "Agent {conversation} never started because host binding was refused."
-            ))));
-        }
-        AgentBindingState::Bound { .. } => {}
     }
-    if rec.archived {
+    if reg.is_some_and(|reg| reg.is_archived(conversation)) {
         return Ok(Err(WorkReceipt::rejected(format!(
             "Agent {conversation} is archived. Restore it before sending new work."
         ))));
@@ -356,6 +460,9 @@ async fn run_action(
             conversation,
             original_request,
         } => {
+            if let Err(rejected) = ensure_in_tree(tx, root, conversation).await? {
+                return Ok(rejected);
+            }
             let Some(submission) = tx
                 .submission_by_request(conversation, &original_request)
                 .await?
@@ -430,6 +537,9 @@ async fn run_action(
             task,
             decision,
         } => {
+            if let Err(rejected) = ensure_in_tree(tx, root, conversation).await? {
+                return Ok(rejected);
+            }
             let Some(live) = tx.existing_doc::<Live>(conversation).await? else {
                 return Ok(WorkReceipt::rejected(format!(
                     "Tool call {call} is not waiting for approval on this target."
@@ -481,6 +591,9 @@ async fn run_action(
             conversation,
             expected_run,
         } => {
+            if let Err(rejected) = ensure_in_tree(tx, root, conversation).await? {
+                return Ok(rejected);
+            }
             if let Some(want) = expected_run {
                 let current_run = tx
                     .existing_doc::<Live>(conversation)
@@ -512,6 +625,9 @@ async fn run_action(
             program: program_id,
             expected_run,
         } => {
+            if let Err(rejected) = ensure_in_tree(tx, root, conversation).await? {
+                return Ok(rejected);
+            }
             if let Some(want) = expected_run
                 && want != program_id
             {
@@ -530,20 +646,28 @@ async fn run_action(
         WorkAction::MoveProgram {
             conversation,
             program: program_id,
-        } => match program::move_program_in_tx(tx, conversation, program_id).await? {
-            MoveOutcome::Moved => Ok(WorkReceipt::accepted(Some(json!({"outcome": "moved"})))),
-            MoveOutcome::AlreadyBackground => Ok(WorkReceipt::rejected_with(
-                format!("Program {program_id} is already running in the background."),
-                Some(json!({"outcome": "alreadyBackground"})),
-            )),
-            MoveOutcome::NotForeground => Ok(WorkReceipt::rejected_with(
-                format!(
-                    "Program {program_id} is not running in the foreground, so it cannot be moved to the background."
-                ),
-                Some(json!({"outcome": "notForeground"})),
-            )),
-        },
+        } => {
+            if let Err(rejected) = ensure_in_tree(tx, root, conversation).await? {
+                return Ok(rejected);
+            }
+            match program::move_program_in_tx(tx, conversation, program_id).await? {
+                MoveOutcome::Moved => Ok(WorkReceipt::accepted(Some(json!({"outcome": "moved"})))),
+                MoveOutcome::AlreadyBackground => Ok(WorkReceipt::rejected_with(
+                    format!("Program {program_id} is already running in the background."),
+                    Some(json!({"outcome": "alreadyBackground"})),
+                )),
+                MoveOutcome::NotForeground => Ok(WorkReceipt::rejected_with(
+                    format!(
+                        "Program {program_id} is not running in the foreground, so it cannot be moved to the background."
+                    ),
+                    Some(json!({"outcome": "notForeground"})),
+                )),
+            }
+        }
         WorkAction::ArchiveAgent { target } => {
+            if let Err(rejected) = ensure_in_tree(tx, root, target).await? {
+                return Ok(rejected);
+            }
             // Capture queued user request IDs before archive settles them so the client gets
             // Submission updates for any queued composer drafts.
             let queued_reqs: Vec<String> = tx
@@ -574,6 +698,9 @@ async fn run_action(
             }
         }
         WorkAction::RestoreAgent { target, name } => {
+            if let Err(rejected) = ensure_in_tree(tx, root, target).await? {
+                return Ok(rejected);
+            }
             match agents::restore_agent_in_tx(tx, host, root, target, name).await {
                 Ok(summary) => Ok(WorkReceipt::accepted(Some(wire_agent_receipt(
                     target, &summary,
@@ -586,7 +713,28 @@ async fn run_action(
             selection,
             expected,
         } => {
+            let scope_conv = match selection.scope {
+                StopScope::Program { conversation, .. } | StopScope::Turn { conversation } => {
+                    conversation
+                }
+                StopScope::Family { root: scope_root } => scope_root,
+            };
+            if let Err(rejected) = ensure_in_tree(tx, root, scope_conv).await? {
+                return Ok(rejected);
+            }
+            for confirmed in &selection.agents {
+                if let Err(rejected) = ensure_in_tree(tx, root, confirmed.conversation).await? {
+                    return Ok(rejected);
+                }
+            }
             for target in &expected {
+                let target_conv = match *target {
+                    ExpectedStopTarget::Conversation { conversation, .. }
+                    | ExpectedStopTarget::Program { conversation, .. } => conversation,
+                };
+                if let Err(rejected) = ensure_in_tree(tx, root, target_conv).await? {
+                    return Ok(rejected);
+                }
                 let matches_target = match *target {
                     ExpectedStopTarget::Conversation { conversation, run } => {
                         let current = tx
