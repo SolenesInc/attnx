@@ -753,7 +753,7 @@ impl Carrier {
     async fn phase_ask(&self, run: &Run<Self>) -> Result<(), TaskError> {
         let input = run.input();
         if let Some(Signalled::Value(stop)) = run.signal::<StopSignal>(StopSignal::KEY).await? {
-            return self.end_stopped(run, stop, false).await;
+            return self.end_stopped(run, stop, true).await;
         }
         let request_id = carrier_request_id(run.id(), 2);
         let key = settled_key(2);
@@ -821,7 +821,7 @@ impl Carrier {
         .await?;
         if cancelled_in_commit {
             if let Some(Signalled::Value(stop)) = run.signal::<StopSignal>(StopSignal::KEY).await? {
-                return self.end_stopped(run, stop, false).await;
+                return self.end_stopped(run, stop, true).await;
             }
             let stop_count = run
                 .session()
@@ -841,7 +841,7 @@ impl Carrier {
                         quiet: false,
                         stop_count,
                     },
-                    false,
+                    true,
                 )
                 .await;
         }
@@ -892,7 +892,7 @@ impl Carrier {
                             } else {
                                 "aborted"
                             },
-                            false,
+                            true,
                         );
                         if waits.archive && !target_archived {
                             return Ok::<_, SessionError>(Step::Go(CarrierState::Archive {

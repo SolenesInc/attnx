@@ -2725,10 +2725,10 @@ fn r3_pre_queue_carriers_settle_on_stop_and_archive_across_restarts() {
         .map(|m| line(&serde_json::from_value(m).unwrap()))
         .collect();
     assert!(
-        root_history
-            .iter()
-            .any(|l| l.starts_with("tool#sa ") && l.contains("\"error\"")),
-        "waiting caller must settle cleanly with an error when child archived before Ask: {root_history:?}"
+        root_history.iter().any(
+            |l| l.starts_with("tool#sa ") && l.contains("\"error\":\"The agent was stopped.\"")
+        ),
+        "waiting caller must settle with STOPPED_TEXT (since attempt 1 ran) when child archived before Ask: {root_history:?}"
     );
 }
 
