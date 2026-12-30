@@ -1,5 +1,7 @@
 //! Structured reply schema validation, per-conversation `reply` tool, and round termination.
 
+use std::collections::BTreeSet;
+
 use attnx_kernel::delta::Op;
 use attnx_kernel::{
     ConversationId, Document, EntryId, EntryQuery, History, LatestFork, Place, ScanOrder, Session,
@@ -10,6 +12,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::documents::Slot;
+
+const SCAN_PAGE: usize = 64;
+
+/// Unconditionally rejects external `$ref` retrieval so downstream Cargo feature unification
+/// on `jsonschema` cannot re-enable HTTP or file I/O inside the no-I/O core.
+struct NoExternalRefs;
+
+impl jsonschema::Retrieve for NoExternalRefs {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err(format!("External schema reference {uri} is not allowed.").into())
+    }
+}
 
 /// The tool name reserved for structured one-shot / waited replies.
 pub const REPLY_TOOL: &str = "reply";
@@ -48,6 +65,7 @@ pub(crate) fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, St
     }
     jsonschema::options()
         .with_draft(jsonschema::Draft::Draft202012)
+        .with_retriever(NoExternalRefs)
         .build(schema)
         .map_err(|error| {
             format!("Invalid `schema` (Draft 2020-12, local definitions only): {error}.")
@@ -84,8 +102,9 @@ pub(crate) fn reply_spec(schema: Value) -> ToolSpec {
     }
 }
 
-/// Extracts the validated `reply` payload stored in `toolResult.details` immediately after `answer`.
-/// Never parses assistant prose.
+/// Extracts the validated `reply` payload stored in `toolResult.details` for the round starting at
+/// `answer`, matching exact `reply` tool call IDs and skipping any interleaved `nested-call`
+/// entries. Never parses assistant prose.
 pub(crate) async fn reply_of(
     session: &Session,
     conversation: ConversationId,
@@ -95,37 +114,53 @@ pub(crate) async fn reply_of(
     let Message::Assistant(assistant) = message else {
         return Ok(None);
     };
-    let calls: Vec<_> = assistant.tool_calls().collect();
-    if !calls.iter().any(|call| call.name == REPLY_TOOL) {
+    let reply_call_ids: BTreeSet<String> = assistant
+        .tool_calls()
+        .filter(|call| call.name == REPLY_TOOL)
+        .map(|call| call.id.clone())
+        .collect();
+    if reply_call_ids.is_empty() {
         return Ok(None);
     }
-    let limit = calls.len().saturating_add(1);
-    let query = EntryQuery {
-        conversation,
-        oldest: Some(answer),
-        newest: None,
-        order: Some(ScanOrder::Ascending),
-    };
-    let page = session
-        .read(move |records| records.scan_entries(query, limit, None))
-        .await?;
-    for entry in page.items {
-        let Some(first) = entry.model.and_then(|mut m| m.drain(..).next()) else {
-            continue;
+    let mut cursor = None;
+    loop {
+        let query = EntryQuery {
+            conversation,
+            oldest: Some(answer),
+            newest: None,
+            order: Some(ScanOrder::Ascending),
         };
-        if let Ok(Message::ToolResult(result)) = serde_json::from_value::<Message>(first)
-            && result.tool_name == REPLY_TOOL
-            && !result.is_error
-            && let Some(reply) = result
-                .details
-                .as_ref()
-                .and_then(|details| details.get("reply"))
-            && reply.is_object()
-        {
-            return Ok(Some(reply.clone()));
+        let page = session
+            .read(move |records| records.scan_entries(query, SCAN_PAGE, cursor))
+            .await?;
+        for entry in page.items {
+            if entry.id == answer {
+                continue;
+            }
+            if entry.kind == "assistant" || entry.kind == "run-end" {
+                return Ok(None);
+            }
+            let Some(first) = entry.model.and_then(|mut m| m.drain(..).next()) else {
+                continue;
+            };
+            if let Ok(Message::ToolResult(result)) = serde_json::from_value::<Message>(first)
+                && result.tool_name == REPLY_TOOL
+                && reply_call_ids.contains(&result.tool_call_id)
+                && !result.is_error
+                && let Some(reply) = result
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("reply"))
+                && reply.is_object()
+            {
+                return Ok(Some(reply.clone()));
+            }
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            return Ok(None);
         }
     }
-    Ok(None)
 }
 
 /// Whether any tool call in the just-completed round was a valid `reply` call (`ReplyGiven`).

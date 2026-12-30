@@ -107,6 +107,10 @@ impl Provider for OpenAiHere {
         self.chosen().models()
     }
 
+    fn available(&self) -> Result<(), String> {
+        self.chosen().available()
+    }
+
     fn compact_at(&self, id: &str) -> Option<u64> {
         self.chosen().compact_at(id)
     }
@@ -134,6 +138,13 @@ impl<P: Provider> Provider for Keyed<P> {
 
     fn models(&self) -> Vec<Model> {
         self.provider.models()
+    }
+
+    fn available(&self) -> Result<(), String> {
+        match self.missing {
+            Some(help) => Err(help.into()),
+            None => self.provider.available(),
+        }
     }
 
     fn compact_at(&self, id: &str) -> Option<u64> {

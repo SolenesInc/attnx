@@ -374,8 +374,8 @@ pub(crate) async fn end(
         RunEnd::Answered | RunEnd::Compacted | RunEnd::NothingToCompact
     );
     if !can_go_on {
-        // Someone wants quiet, or the model does not answer. So these start no run, and the model
-        // hears of them with the next message.
+        // Someone wants quiet, or the model does not answer. Background/report notices join the
+        // log without starting a run so the model hears of them with the next message.
         for (input, _) in place_all(tx, conversation, |ask| {
             matches!(ask, Ask::Hear { .. } | Ask::Agent { report: true, .. })
         })
@@ -383,6 +383,20 @@ pub(crate) async fn end(
         {
             tx.settle_submission(input, unanswered(&name(end), None))
                 .await?;
+        }
+        // Any queued subagent requests (`Ask::Agent { report: false }`) must also settle so their
+        // `Carrier` tasks and waiting callers do not hang indefinitely when this run fails.
+        if let Some(inbox) = tx.existing_doc::<Inbox>(conversation).await? {
+            let stranded: Vec<_> = inbox
+                .items
+                .extract_if(.., |item| {
+                    matches!(item.ask, Ask::Agent { report: false, .. })
+                })
+                .collect();
+            for item in stranded {
+                tx.settle_submission(item.id, unanswered(&name(end), report.detail.as_deref()))
+                    .await?;
+            }
         }
     }
     Ok(Some(report))

@@ -3174,3 +3174,219 @@ fn update_freezes_model_and_effort_for_current_turn_and_applies_next_turn() {
         "updated effort must apply at the next turn boundary"
     );
 }
+
+#[test]
+fn adversarial_regression_checks_deadlock_slot_status_reply_nested_origin_program_refused_and_fork_order()
+ {
+    // 1. Queued waited `send` settles cleanly instead of deadlocking when target's active run fails.
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "sw",
+                    "agent",
+                    json!({"name": "Worker", "task": "[actor:Worker] fail later"}),
+                ),
+                Turn::say("Spawned Worker."),
+                Turn::call(
+                    "s2",
+                    "agent",
+                    json!({"action": "send", "to": "Worker", "message": "[actor:Worker] queued waited", "wait": true}),
+                ),
+                Turn::say("Main recovered from failure."),
+                Turn::say("Main got detached failure report."),
+            ],
+        ),
+        (
+            "Worker",
+            vec![
+                call("w1", "hold-then-fail"),
+                Turn::default().and_fail(CallError::lasting("provider down")),
+            ],
+        ),
+    ]);
+    lab.configure(|s| s.free_tools = Some(vec!["agent".into(), "codemode".into()]));
+    lab.say("start worker");
+    let worker = id_of(&lab.agents(false)[0]);
+    let hold = lab.asking(worker);
+
+    // Main queues a waited send while Worker is busy on `hold`.
+    lab.say("send waited while busy");
+    // Now allow `hold` -> Worker's round 2 fails with lasting error -> queued waited send MUST
+    // settle with error (not deadlock!).
+    lab.allow(worker, hold);
+    let tx = lab.transcript();
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#s2 ") && l.contains("provider down")),
+        "queued waited send must settle with failure instead of hanging: {tx:?}"
+    );
+
+    // 2. Approved `agent` call transitions from SlotStatus::Asking -> SlotStatus::Running while
+    // parked in AwaitAgent (not stuck showing Asking).
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "sp",
+                "agent",
+                json!({"name": "Slow", "task": "hold", "wait": true}),
+            ),
+            call("c1", "child-hold"),
+        ],
+    );
+    // Require approval for `agent` AND `echo`!
+    lab.configure(|s| s.free_tools = Some(vec![]));
+    lab.say("spawn requiring approval");
+    let agent_approval = asking_task(&lab, lab.chat().id());
+    allow_on(&lab, lab.chat().id(), agent_approval);
+
+    let main_live = lab.live();
+    let slot = main_live
+        .tools
+        .iter()
+        .find(|s| s.task == agent_approval)
+        .expect("agent slot should still be live while child holds");
+    assert_eq!(
+        slot.status,
+        SlotStatus::Running,
+        "approved waited agent slot must transition to Running, not stay Asking"
+    );
+
+    // 3. `codemode` + `reply` in the SAME round with nested calls: `reply_of` and `answer`
+    // must still extract the validated `reply` payload past interleaved `nested-call` entries.
+    let schema = json!({
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"]
+    });
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "sc",
+                "agent",
+                json!({"name": "Coder", "task": "run code and reply", "wait": true, "schema": schema}),
+            ),
+            Turn::call(
+                "cm",
+                "codemode",
+                json!({"code": "await tools.echo({text: 'n1'}); await tools.echo({text: 'n2'}); return 'done';"}),
+            )
+            .and_call("rp", "reply", json!({"ok": true})),
+            Turn::call("ans", "agent", json!({"action": "answer", "name": "Coder"})),
+            Turn::say("Got reply alongside codemode."),
+        ],
+    );
+    free_all(&lab);
+    lab.say("code plus reply");
+    let tx = lab.transcript();
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#sc ") && l.contains("\"result\":{\"ok\":true}")),
+        "reply_of must find valid reply past nested-call entries: {tx:?}"
+    );
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#ans ") && l.contains("\"ok\":true")),
+        "answer must also read valid reply past nested-call entries: {tx:?}"
+    );
+
+    // 4. Code-mode spawn populates `origin_program` (`AgentSummary.program`).
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "cm",
+                "codemode",
+                json!({"code": "return await tools.agent({name: 'FromProg', task: 'hi', wait: true});"}),
+            ),
+            Turn::say("hi from child"),
+            Turn::say("done"),
+        ],
+    );
+    free_all(&lab);
+    lab.say("spawn from codemode");
+    let list = agents_of(&lab, lab.chat().id(), false);
+    assert_eq!(list.len(), 1);
+    assert!(
+        list[0].program.is_some(),
+        "code-mode spawn must record origin_program on AgentSummary: {:?}",
+        list[0]
+    );
+
+    // 5. Refused child is excluded from `update`/`stop` and does not shadow a later archived child.
+    let lab = Lab::with(
+        with_deferred_agents,
+        [Turn::call(
+            "d1",
+            "agent",
+            json!({"name": "Same", "task": "refused"}),
+        )],
+    );
+    free_all(&lab);
+    lab.say("spawn refused");
+    let b1 = lab
+        .machine
+        .run(lab.agent.pending_bindings(lab.chat().id()))
+        .unwrap()
+        .pop()
+        .unwrap();
+    lab.model.add([
+        Turn::call(
+            "upBad",
+            "agent",
+            json!({"action": "update", "name": "Same", "effort": null}),
+        ),
+        Turn::say("Update rejected refused."),
+    ]);
+    lab.machine
+        .run(lab.agent.bind_agent(
+            b1.root,
+            b1.agent,
+            &b1.request,
+            BindDecision::Refused {
+                reason: "nope".into(),
+            },
+        ))
+        .unwrap();
+    lab.machine.work();
+    assert!(
+        lab.transcript()
+            .iter()
+            .any(|l| l.starts_with("tool#upBad error")),
+        "update on refused child must be rejected: {:?}",
+        lab.transcript()
+    );
+
+    // 6. Reordered `tools` on `context: "fork"` does NOT falsely bust the prompt cache.
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::say("turn 1"),
+            Turn::call(
+                "fk",
+                "agent",
+                json!({
+                    "name": "ReorderedFork",
+                    "task": "check",
+                    "context": "fork",
+                    "tools": ["look", "nap", "echo", "agent", "codemode"]
+                }),
+            ),
+            Turn::say("forked ok"),
+            Turn::say("child ok"),
+            Turn::say("got child"),
+        ],
+    );
+    free_all(&lab);
+    lab.say("t1");
+    lab.say("t2");
+    let tx = lab.transcript();
+    let fk_line = tx.iter().find(|l| l.starts_with("tool#fk ")).unwrap();
+    assert!(
+        !fk_line.contains("Context not cached"),
+        "reordering identical tools on fork must not emit cache-miss note: {fk_line}"
+    );
+}

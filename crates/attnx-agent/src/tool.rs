@@ -547,16 +547,22 @@ impl ToolTask {
         let began = run.session().now();
         match agents::run_tool(&self.0, run, asked).await? {
             AgentToolStep::Parked => Ok(()),
+            AgentToolStep::Settled(settled) => {
+                let milliseconds = run.session().now().saturating_sub(began);
+                let (conversation, input) = (run.conversation(), run.input());
+                self.report(
+                    conversation,
+                    input,
+                    asked,
+                    settled.bytes,
+                    settled.end,
+                    milliseconds,
+                );
+                self.0.report_run(conversation, None, settled.started);
+                Ok(())
+            }
             AgentToolStep::Immediate(ran) => {
-                let (output, end) = match *ran {
-                    Ok(output) if output.is_error => (output, ToolCallEnd::Failed),
-                    Ok(output) => (output, ToolCallEnd::Done),
-                    Err(ToolError::Failed(why)) => (failure(why), ToolCallEnd::Failed),
-                    Err(ToolError::Arguments(why)) => (
-                        failure(format!("The arguments of {} are wrong: {why}", asked.name)),
-                        ToolCallEnd::InvalidArguments,
-                    ),
-                };
+                let (output, end) = tool_result_parts(asked, *ran);
                 let milliseconds = run.session().now().saturating_sub(began);
                 self.settle(run, asked, output, end, milliseconds).await
             }
@@ -731,6 +737,58 @@ impl ToolTask {
             output_bytes,
         });
     }
+}
+
+/// Telemetry and wakeup info returned when an `agent` action settles its `ToolTask` inside the
+/// same atomic commit as its state changes.
+pub(crate) struct SettledTelemetry {
+    pub bytes: usize,
+    pub end: ToolCallEnd,
+    pub started: bool,
+}
+
+fn tool_result_parts(
+    asked: &ToolCall,
+    ran: Result<ToolOutput, ToolError>,
+) -> (ToolOutput, ToolCallEnd) {
+    match ran {
+        Ok(output) if output.is_error => (output, ToolCallEnd::Failed),
+        Ok(output) => (output, ToolCallEnd::Done),
+        Err(ToolError::Failed(why)) => (failure(why), ToolCallEnd::Failed),
+        Err(ToolError::Arguments(why)) => (
+            failure(format!("The arguments of {} are wrong: {why}", asked.name)),
+            ToolCallEnd::InvalidArguments,
+        ),
+    }
+}
+
+/// Settles `ToolTask` inside an in-progress commit so side-effecting immediate `agent` actions
+/// complete atomically with their mutations (never replaying on crash/abort).
+pub(crate) async fn settle_in_tx(
+    tx: &mut Tx<'_>,
+    run: &Run<ToolTask>,
+    asked: &ToolCall,
+    ran: Result<ToolOutput, ToolError>,
+) -> Result<(Step<ToolTask>, SettledTelemetry), SessionError> {
+    let (output, end) = tool_result_parts(asked, ran);
+    let bytes = output_bytes(run.input(), &output);
+    let Stored { result, started } =
+        store(tx, run.record(), run.input(), asked, output, end).await?;
+    let step = match end {
+        ToolCallEnd::Aborted => Step::Aborted {
+            reason: None,
+            result: Some(result),
+        },
+        _ => Step::Done(result),
+    };
+    Ok((
+        step,
+        SettledTelemetry {
+            bytes,
+            end,
+            started,
+        },
+    ))
 }
 
 /// Takes the next step, and shows what the call does now.

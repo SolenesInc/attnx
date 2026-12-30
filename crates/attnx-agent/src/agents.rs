@@ -23,7 +23,9 @@ use crate::documents::{Ask, Inbox, Live, ModelRef, Note, Settings, SlotStatus};
 use crate::host::Host;
 use crate::reply::{self, ASK_REPLY, REPLY_TOOL, ReplyDoc};
 use crate::runs;
-use crate::tool::{At as ToolAt, Call, Tool, ToolError, ToolOutput, ToolTask};
+use crate::tool::{
+    self, At as ToolAt, Call, SettledTelemetry, Tool, ToolError, ToolInput, ToolOutput, ToolTask,
+};
 
 /// The single tool name for spawning, messaging, inspecting, updating, and stopping subagents.
 pub const AGENT_TOOL: &str = "agent";
@@ -989,14 +991,7 @@ impl Carrier {
     async fn phase_archive(&self, run: &Run<Self>, outcome: AgentOutcome) -> Result<(), TaskError> {
         let input = run.input();
         run.commit(async |tx| {
-            let stop_count = record_stop(tx, input.to).await?;
-            clear_reply_schema(tx, input.root, input.to).await?;
-            let registry = tx.doc(input.root, Registry::default).await?;
-            if let Some(record) = registry.agents.get_mut(&input.to) {
-                record.archived = true;
-            }
-            withdraw_all_queued(tx, input.to, "archived", None).await?;
-            cancel_pending_carriers(tx, input.root, input.to, None, "archived", stop_count).await?;
+            stop_target(tx, input.root, input.to, None, true).await?;
             Ok::<_, SessionError>(Step::Done(Some(outcome)))
         })
         .await?;
@@ -1496,10 +1491,7 @@ pub(crate) async fn sweep_orphan_anchors(session: &Session) -> Result<Vec<TaskId
                         let reg = session.snapshot::<Registry>(root).await?;
                         reg.as_ref()
                             .and_then(|r| r.agents.get(&conv.id))
-                            .is_some_and(|rec| {
-                                rec.anchor == anchor.id
-                                    && !matches!(rec.binding, AgentBindingState::Refused { .. })
-                            })
+                            .is_some_and(|rec| rec.anchor == anchor.id)
                     }
                 };
                 if !is_registered {
@@ -1611,11 +1603,22 @@ pub(crate) async fn bind_agent(
                             };
                             // Signal only carriers still in `CarriersDoc.pending` (an agent archived
                             // during `Bind` already drained `CarriersDoc.pending` and must not run).
-                            let pending: Vec<PendingCarrier> = tx
+                            // Clear `launcher` on each entry once signalled so a later stop/archive
+                            // before `Deliver` reports through the Carrier instead of targeting the
+                            // already-completed launcher.
+                            let pending: Vec<PendingCarrier> = match tx
                                 .existing_doc::<CarriersDoc>(agent)
                                 .await?
-                                .map(|doc| doc.pending.clone())
-                                .unwrap_or_default();
+                            {
+                                Some(doc) => {
+                                    let snapshot = doc.pending.clone();
+                                    for item in &mut doc.pending {
+                                        item.launcher = None;
+                                    }
+                                    snapshot
+                                }
+                                None => Vec::new(),
+                            };
                             for item in pending {
                                 let _ = tx.signal(item.task, BindSignal::KEY, &signal).await?;
                                 if let Some(l) = item.launcher {
@@ -2463,8 +2466,10 @@ fn structured_output(value: Value) -> ToolOutput {
 
 /// Outcome of executing an `agent` tool call inside `ToolTask`.
 pub(crate) enum AgentToolStep {
-    /// Finished immediately with a tool output / error.
+    /// Finished immediately with a tool output / error (read-only or validation failure; no side effects).
     Immediate(Box<Result<ToolOutput, ToolError>>),
+    /// Side-effecting immediate action already settled `ToolTask` in the same atomic commit.
+    Settled(SettledTelemetry),
     /// Parked cleanly in `Step::Wait` or `Step::Sleep` inside `ToolTask`.
     Parked,
 }
@@ -2487,11 +2492,11 @@ pub(crate) async fn run_tool(
     };
     match action {
         AgentAction::Spawn(args) => handle_spawn(host, run, asked, args).await,
-        AgentAction::Send(args) => handle_send(host, run, args).await,
+        AgentAction::Send(args) => handle_send(host, run, asked, args).await,
         AgentAction::List(args) => handle_list(host, run, args).await,
         AgentAction::Answer(args) => handle_answer(run, args).await,
-        AgentAction::Update(args) => handle_update(host, run, args).await,
-        AgentAction::Stop(args) => handle_stop(host, run, args).await,
+        AgentAction::Update(args) => handle_update(host, run, asked, args).await,
+        AgentAction::Stop(args) => handle_stop(host, run, asked, args).await,
     }
 }
 
@@ -2610,6 +2615,7 @@ async fn handle_spawn(
     };
 
     let mut immediate: Option<Result<ToolOutput, ToolError>> = None;
+    let mut settled: Option<SettledTelemetry> = None;
     let needs_binding = host.agent_binding == AgentBinding::Deferred;
     let caller_task = run.id();
     let origin_call = Some(asked.id.clone());
@@ -2674,14 +2680,20 @@ async fn handle_spawn(
             }
         };
 
-        // Determine effective child tools and cache note.
+        // Determine effective child tools in canonical `parent_allowed` order (matching
+        // `effective_tool_names` and `Setup.tools`) so reordering does not bust prompt caches.
         let mut child_tools = match &tools_override {
             None => parent_allowed.clone(),
-            Some(list) => list.clone(),
+            Some(list) => parent_allowed
+                .iter()
+                .filter(|name| list.iter().any(|allowed| allowed == *name))
+                .cloned()
+                .collect(),
         };
         if args.schema.is_some() {
             child_tools.push(REPLY_TOOL.into());
         }
+        let parent_has_reply = tx.existing_doc::<ReplyDoc>(sender).await?.is_some();
 
         let from_name = if sender == root {
             "main".to_owned()
@@ -2724,7 +2736,11 @@ async fn handle_spawn(
         // 3. Configure child's Settings (inheriting cwd, free_tools, instructions; resolving model/effort/cache_key).
         let now = tx.now();
         let model_changed = parent_settings.model.as_ref() != Some(&resolved_model.model);
-        let tools_changed = child_tools != parent_allowed;
+        let mut parent_effective = parent_allowed.clone();
+        if parent_has_reply {
+            parent_effective.push(REPLY_TOOL.into());
+        }
+        let tools_changed = child_tools != parent_effective;
         let cache_key = if fork_point.is_some() && !model_changed && !tools_changed {
             if parent_settings.cache_key.is_empty() {
                 format!("attnx-{now}-{}", child.0)
@@ -2802,6 +2818,10 @@ async fn handle_spawn(
                 anchor: None,
             }
         };
+        let origin_program = match run.input() {
+            ToolInput::Nested { .. } => run.record().owner,
+            _ => None,
+        };
         let record = AgentRecord {
             id: child,
             root,
@@ -2811,7 +2831,7 @@ async fn handle_spawn(
             archived: false,
             origin_generation,
             origin_call: origin_call.clone(),
-            origin_program: None,
+            origin_program,
             model_override: requested_model,
             effort_override: args.effort.clone(),
             tools_override,
@@ -2827,6 +2847,7 @@ async fn handle_spawn(
         if waits {
             let live = tx.doc(sender, Live::default).await?;
             if let Some(slot) = live.slot(caller_task) {
+                slot.status = SlotStatus::Running;
                 slot.waiting_for = Some(child);
             }
             return Ok(Step::Wait {
@@ -2858,6 +2879,10 @@ async fn handle_spawn(
         }
 
         if needs_binding {
+            let live = tx.doc(sender, Live::default).await?;
+            if let Some(slot) = live.slot(caller_task) {
+                slot.status = SlotStatus::Running;
+            }
             return Ok(Step::Sleep {
                 then: ToolAt::AwaitBind {
                     root,
@@ -2873,11 +2898,16 @@ async fn handle_spawn(
             });
         }
 
-        immediate = Some(Ok(structured_output(started)));
-        Ok(Step::Stay)
+        let (step, tel) =
+            tool::settle_in_tx(tx, run, asked, Ok(structured_output(started))).await?;
+        settled = Some(tel);
+        Ok(step)
     })
     .await?;
 
+    if let Some(tel) = settled {
+        return Ok(AgentToolStep::Settled(tel));
+    }
     match immediate {
         Some(result) => Ok(AgentToolStep::immediate(result)),
         None => Ok(AgentToolStep::Parked),
@@ -2887,6 +2917,7 @@ async fn handle_spawn(
 async fn handle_send(
     host: &Rc<Host>,
     run: &Run<ToolTask>,
+    asked: &ToolCall,
     args: SendArgs,
 ) -> Result<AgentToolStep, TaskError> {
     if args.message.trim().is_empty() {
@@ -2901,6 +2932,7 @@ async fn handle_send(
     let caller_task = run.id();
 
     let mut immediate: Option<Result<ToolOutput, ToolError>> = None;
+    let mut settled: Option<SettledTelemetry> = None;
     let mut started_one_way: Option<ConversationId> = None;
 
     run.commit(async |tx| {
@@ -3091,13 +3123,16 @@ async fn handle_send(
                         restore: false,
                     }
                 } else {
-                    // Check if an archived agent has this name to give an accurate error.
-                    let archived_child = registry
-                        .agents
-                        .values()
-                        .find(|r| r.archived && r.name == *name && r.parent == sender);
+                    // Check if an archived agent has this name to give an accurate error (excluding refused).
+                    let archived_child = registry.agents.values().find(|r| {
+                        r.archived
+                            && !matches!(r.binding, AgentBindingState::Refused { .. })
+                            && r.name == *name
+                            && r.parent == sender
+                    });
                     let archived_sibling = registry.agents.values().find(|r| {
                         r.archived
+                            && !matches!(r.binding, AgentBindingState::Refused { .. })
                             && r.name == *name
                             && self_rec
                                 .as_ref()
@@ -3143,12 +3178,14 @@ async fn handle_send(
                 if started {
                     started_one_way = Some(target);
                 }
-                immediate = Some(Ok(structured_output(json!({
+                let output = structured_output(json!({
                     "id": target.0.to_string(),
                     "name": name,
                     "request": req_id,
-                }))));
-                Ok(Step::Stay)
+                }));
+                let (step, tel) = tool::settle_in_tx(tx, run, asked, Ok(output)).await?;
+                settled = Some(tel);
+                Ok(step)
             }
             ResolvedSend::Agent { record, restore } => {
                 if wait && would_cycle(tx, sender, record.id).await? {
@@ -3211,6 +3248,7 @@ async fn handle_send(
                 if wait {
                     let live = tx.doc(sender, Live::default).await?;
                     if let Some(slot) = live.slot(caller_task) {
+                        slot.status = SlotStatus::Running;
                         slot.waiting_for = Some(record.id);
                     }
                     return Ok(Step::Wait {
@@ -3222,12 +3260,14 @@ async fn handle_send(
                         policy: JoinPolicy::AllSettled,
                     });
                 }
-                immediate = Some(Ok(structured_output(json!({
+                let output = structured_output(json!({
                     "id": record.id.0.to_string(),
                     "name": record.name,
                     "request": req_id,
-                }))));
-                Ok(Step::Stay)
+                }));
+                let (step, tel) = tool::settle_in_tx(tx, run, asked, Ok(output)).await?;
+                settled = Some(tel);
+                Ok(step)
             }
         }
     })
@@ -3235,6 +3275,9 @@ async fn handle_send(
 
     if let Some(target) = started_one_way {
         host.report_run(target, None, true);
+    }
+    if let Some(tel) = settled {
+        return Ok(AgentToolStep::Settled(tel));
     }
     match immediate {
         Some(result) => Ok(AgentToolStep::immediate(result)),
@@ -3357,12 +3400,14 @@ async fn handle_answer(run: &Run<ToolTask>, args: AnswerArgs) -> Result<AgentToo
 async fn handle_update(
     host: &Rc<Host>,
     run: &Run<ToolTask>,
+    asked: &ToolCall,
     args: UpdateArgs,
 ) -> Result<AgentToolStep, TaskError> {
     let session = run.session();
     let sender = run.conversation();
     let root = root_of_session(session, sender).await?;
     let mut immediate: Option<Result<ToolOutput, ToolError>> = None;
+    let mut settled: Option<SettledTelemetry> = None;
 
     let parsed_model = match &args.model {
         Patch::Keep => Patch::Keep,
@@ -3451,13 +3496,17 @@ async fn handle_update(
         let rec_clone = rec.clone();
         let reg_clone = reg.clone();
         let summary = summarize_record_tx(tx, host, &reg_clone, &rec_clone).await?;
-        immediate = Some(Ok(structured_output(
-            serde_json::to_value(summary).expect("AgentSummary serializes"),
-        )));
-        Ok(Step::Stay)
+        let output =
+            structured_output(serde_json::to_value(summary).expect("AgentSummary serializes"));
+        let (step, tel) = tool::settle_in_tx(tx, run, asked, Ok(output)).await?;
+        settled = Some(tel);
+        Ok(step)
     })
     .await?;
 
+    if let Some(tel) = settled {
+        return Ok(AgentToolStep::Settled(tel));
+    }
     Ok(AgentToolStep::immediate(
         immediate.expect("update always completes immediately"),
     ))
@@ -3466,12 +3515,14 @@ async fn handle_update(
 async fn handle_stop(
     host: &Rc<Host>,
     run: &Run<ToolTask>,
+    asked: &ToolCall,
     args: StopArgs,
 ) -> Result<AgentToolStep, TaskError> {
     let session = run.session();
     let sender = run.conversation();
     let root = root_of_session(session, sender).await?;
     let mut immediate: Option<Result<ToolOutput, ToolError>> = None;
+    let mut settled: Option<SettledTelemetry> = None;
 
     run.commit(async |tx| {
         let registry = tx
@@ -3490,13 +3541,17 @@ async fn handle_stop(
         let reg = tx.doc(root, Registry::default).await?.clone();
         let rec = reg.agents[&target_id].clone();
         let summary = summarize_record_tx(tx, host, &reg, &rec).await?;
-        immediate = Some(Ok(structured_output(
-            serde_json::to_value(summary).expect("AgentSummary serializes"),
-        )));
-        Ok(Step::Stay)
+        let output =
+            structured_output(serde_json::to_value(summary).expect("AgentSummary serializes"));
+        let (step, tel) = tool::settle_in_tx(tx, run, asked, Ok(output)).await?;
+        settled = Some(tel);
+        Ok(step)
     })
     .await?;
 
+    if let Some(tel) = settled {
+        return Ok(AgentToolStep::Settled(tel));
+    }
     Ok(AgentToolStep::immediate(
         immediate.expect("stop always completes immediately"),
     ))
@@ -3515,6 +3570,11 @@ fn resolve_managed_child(
                     "No agent with id {id:?} exists. Use `list` (with `archived: true` if needed) to find your direct children."
                 )));
             };
+            if matches!(rec.binding, AgentBindingState::Refused { .. }) {
+                return Err(ToolError::Failed(format!(
+                    "Agent {id:?} failed host binding and cannot be managed. Spawn a new agent instead."
+                )));
+            }
             if rec.parent != sender {
                 return Err(ToolError::Failed(format!(
                     "Cannot manage {:?} ({id}): only its direct parent can update or stop it.",
@@ -3535,7 +3595,11 @@ fn resolve_managed_child(
             let archived: Vec<_> = registry
                 .agents
                 .values()
-                .filter(|r| r.name == *name && r.parent == sender)
+                .filter(|r| {
+                    !matches!(r.binding, AgentBindingState::Refused { .. })
+                        && r.name == *name
+                        && r.parent == sender
+                })
                 .collect();
             match archived.as_slice() {
                 [only] => Ok(only.id),
