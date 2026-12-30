@@ -55,7 +55,16 @@ pub(crate) async fn ask(
         }
     };
     let question = vec![Part::text(question), Part::text(NO_TOOLS)];
-    let mut request = request(host, session, &settings, model.1, messages, question).await;
+    let mut request = request(
+        host,
+        session,
+        conversation,
+        &settings,
+        model.1,
+        messages,
+        question,
+    )
+    .await?;
     let mut attempt = 1;
     let answer = loop {
         let said = answer(host, session, conversation, model, &mut request, attempt).await;
@@ -77,26 +86,27 @@ pub(crate) async fn ask(
 pub(crate) async fn request(
     host: &Host,
     session: &Session,
+    conversation: ConversationId,
     settings: &Settings,
     model: &ModelRef,
     mut messages: Vec<Message>,
     question: Vec<Part>,
-) -> Request {
+) -> Result<Request, SessionError> {
     messages.push(Message::User(UserMessage {
         content: question,
         timestamp: session.now(),
     }));
     // After a summary, the conversation holds the setup only once the next run has started.
-    let wanted = host.setup(settings).await;
+    let wanted = host.setup_for(session, conversation, settings).await?;
     let change = Setup::of(&messages).change_to(&wanted, session.now());
     messages.extend(change.map(Message::System));
-    Request {
+    Ok(Request {
         model: model.model.clone(),
         effort: settings.effort.clone(),
         messages,
         session: settings.cache_key.clone(),
         cache: true,
-    }
+    })
 }
 
 /// Makes one attempt at an answer in words. No tool runs for it. The request then holds the calls that

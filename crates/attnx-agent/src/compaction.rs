@@ -117,7 +117,16 @@ impl Task for Compaction {
             let question = [Some(task.into()), Some(beside::NO_TOOLS.into()), focus];
             let question = question.into_iter().flatten().map(Part::text).collect();
             let messages = context.messages();
-            beside::request(&self.0, session, &settings, model.1, messages, question).await
+            beside::request(
+                &self.0,
+                session,
+                conversation,
+                &settings,
+                model.1,
+                messages,
+                question,
+            )
+            .await?
         };
         let said = beside::answer(
             &self.0,
@@ -130,7 +139,7 @@ impl Task for Compaction {
         let Said { answer, spent } = said.await;
         let error = match answer {
             Ok(summary) => {
-                let setup = self.0.setup(&settings).await;
+                let setup = self.0.setup_for(session, conversation, &settings).await?;
                 let reason = run.input().reason;
                 let summary = Written {
                     context: &context,

@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use attnx_kernel::{
-    ConversationId, JoinPolicy, Run, SessionError, Step, Task, TaskError, TaskId, TaskOutcome,
-    TaskOwner, TaskRecord, Tx,
+    ConversationId, EntryId, JoinPolicy, Run, SessionError, Step, Task, TaskError, TaskId,
+    TaskOutcome, TaskOwner, TaskRecord, Tx,
 };
 use attnx_models::{
     Answer, AssistantMessage, CallError, Message, Remedy, Request, Reset, Setup, StopReason,
@@ -21,6 +21,7 @@ use crate::documents::{
 };
 use crate::host::{Host, ModelCall};
 use crate::progress::show_while;
+use crate::reply::{self, ReplyDoc};
 use crate::runs::{self, Cause, Outcome};
 use crate::tool::{ToolInput, ToolTask};
 
@@ -52,7 +53,10 @@ pub(crate) enum At {
     /// The model answers. A task that starts here was cut off.
     Request(Try),
     /// The model waits for its tools.
-    Tools,
+    Tools {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<EntryId>,
+    },
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -85,7 +89,7 @@ impl Task for Generation {
             At::Prepare(this) => self.ask(run, this).await,
             At::Compact { task, next } => self.compacted(run, task, next).await,
             At::Request(this) => self.resume(run, this).await,
-            At::Tools => self.go_on(run).await,
+            At::Tools { answer } => self.go_on(run, answer).await,
         }
     }
 
@@ -144,7 +148,7 @@ impl Generation {
                 .await;
         }
         let began = session.now();
-        let wanted = self.0.setup(&settings).await;
+        let wanted = self.0.setup_for(session, conversation, &settings).await?;
         let change = Setup::of(&messages).change_to(&wanted, began);
         let change = change.map(Message::System);
         let can_shrink = || !compacted && context.cut().is_some();
@@ -440,10 +444,13 @@ impl Generation {
             live.attempt = None;
             live.tools = slots;
             if let Some(run) = &mut live.run {
+                run.first.get_or_insert(answer);
                 run.rounds += 1;
             }
             Ok::<_, SessionError>(Step::Wait {
-                then: At::Tools,
+                then: At::Tools {
+                    answer: Some(answer),
+                },
                 on: tools,
                 policy: JoinPolicy::AllSettled,
             })
@@ -452,10 +459,25 @@ impl Generation {
         Ok(())
     }
 
-    /// Hands the run to the next generation, which sees what the tools found.
-    async fn go_on(&self, run: &Run<Self>) -> Ran {
+    /// Hands the run to the next generation, which sees what the tools found, or ends the run
+    /// immediately when a valid `reply` call completed in this round (`ReplyGiven`).
+    async fn go_on(&self, run: &Run<Self>, answer: Option<EntryId>) -> Ran {
         let conversation = run.conversation();
+        let (mut ended, mut started) = (None, false);
         run.commit(async |tx| {
+            let has_reply_schema = tx.existing_doc::<ReplyDoc>(conversation).await?.is_some();
+            if has_reply_schema && let Some(answer_id) = answer {
+                let slots = tx
+                    .existing_doc::<Live>(conversation)
+                    .await?
+                    .map(|live| live.tools.clone())
+                    .unwrap_or_default();
+                if reply::round_has_valid_reply(tx, &slots).await? {
+                    ended = runs::end(tx, conversation, Outcome::Answered(answer_id)).await?;
+                    started = runs::start_next(tx, conversation).await?;
+                    return Ok::<_, SessionError>(Step::Done(()));
+                }
+            }
             let placed = runs::place_steers(tx, conversation).await?;
             let owner = TaskOwner::Conversation(conversation);
             let next = tx
@@ -465,11 +487,12 @@ impl Generation {
             live.tools.clear();
             if let Some(run) = &mut live.run {
                 run.task = next;
-                run.inputs.extend(placed);
+                run.inputs.extend(placed.into_iter().map(|(id, _)| id));
             }
             Ok::<_, SessionError>(Step::Done(()))
         })
         .await?;
+        self.0.report_run(conversation, ended, started);
         Ok(())
     }
 

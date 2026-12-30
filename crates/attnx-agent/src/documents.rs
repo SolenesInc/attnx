@@ -201,6 +201,14 @@ pub enum Ask {
         end: ToolCallEnd,
         content: Vec<Part>,
     },
+    /// A message or report sent by another agent in the same family. Joins a run as a steer.
+    Agent {
+        from: ConversationId,
+        from_name: String,
+        #[serde(default)]
+        report: bool,
+        content: Vec<Part>,
+    },
     /// To put a summary in the place of the older part of the conversation. It waits as a message
     /// that follows up does.
     Compact {
@@ -280,6 +288,9 @@ pub struct LiveRun {
     pub task: TaskId,
     /// The submissions that the answer settles.
     pub inputs: Vec<SubmissionId>,
+    /// The first entry ID placed by this run, used as the `first - 1` cut point for context forks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<EntryId>,
     /// How many times the model called tools.
     pub rounds: u32,
     pub started_at: u64,
@@ -359,6 +370,9 @@ pub struct Slot {
     /// The result, once the call is done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<EntryId>,
+    /// The subagent conversation this call is waiting on, used to detect wait cycles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<ConversationId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,6 +437,7 @@ impl Slot {
             status: SlotStatus::Pending,
             output: None,
             entry: None,
+            waiting_for: None,
         }
     }
 }
@@ -518,6 +533,13 @@ pub enum Note {
     Background {
         background: BackgroundCall,
         end: ToolCallEnd,
+    },
+    /// A message or report sent by another agent in the same family.
+    AgentMessage {
+        from: ConversationId,
+        from_name: String,
+        #[serde(default)]
+        report: bool,
     },
     /// A compaction ended. When it did what it should, the entry holds the summary, and the model
     /// sees none of the entries before the one that `head` names.

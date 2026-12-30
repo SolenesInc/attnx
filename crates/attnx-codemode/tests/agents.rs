@@ -1,0 +1,2154 @@
+//! Public-API SQLite integration tests for durable recursive subagents (L2 / C4).
+//!
+//! Uses scripted and fake providers exclusively; never makes live provider calls.
+
+#[path = "../../attnx-agent/tests/lab/mod.rs"]
+mod lab;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
+
+use attnx_agent::*;
+use attnx_codemode::CodeMode;
+use attnx_kernel::{ConversationId, Delivery, SessionError, TaskId, TaskQuery, TaskStatus};
+use attnx_models::{Answer, CallError, Message, Model, Part, Provider, Request, Turn};
+use futures::FutureExt;
+use futures::future::LocalBoxFuture;
+use lab::*;
+use serde_json::json;
+
+fn with_agents(host: Host) -> Host {
+    host.tool(CodeMode).with_agents(AgentBinding::Immediate)
+}
+
+fn with_deferred_agents(host: Host) -> Host {
+    host.tool(CodeMode).with_agents(AgentBinding::Deferred)
+}
+
+fn free_all(lab: &Lab) {
+    lab.configure(|s| s.free_tools = None);
+}
+
+fn free_agent_and_codemode(lab: &Lab) {
+    lab.configure(|s| s.free_tools = Some(vec!["agent".into(), "codemode".into()]));
+}
+
+fn agents_of(lab: &Lab, root: ConversationId, include_archived: bool) -> Vec<AgentSummary> {
+    lab.machine
+        .run(lab.agent.agents(root, include_archived))
+        .unwrap()
+}
+
+fn id_of(summary: &AgentSummary) -> ConversationId {
+    ConversationId(summary.id.parse().unwrap())
+}
+
+fn history(lab: &Lab, conv: ConversationId) -> Vec<String> {
+    lab.machine
+        .run(lab.agent.conversation(conv).entries(None))
+        .unwrap()
+        .into_iter()
+        .flat_map(|e| e.model.unwrap_or_default())
+        .map(|m| line(&serde_json::from_value(m).unwrap()))
+        .collect()
+}
+
+fn asking_task(lab: &Lab, conv: ConversationId) -> TaskId {
+    let live = lab
+        .machine
+        .run(lab.agent.conversation(conv).watch().next())
+        .unwrap()
+        .unwrap_or_default();
+    live.tools
+        .iter()
+        .find(|s| s.status == SlotStatus::Asking)
+        .expect("expected an asking tool slot")
+        .task
+}
+
+fn allow_on(lab: &Lab, conv: ConversationId, task: TaskId) {
+    assert_eq!(
+        lab.machine
+            .run(lab.agent.conversation(conv).decide(task, Decision::Allow))
+            .unwrap(),
+        Delivery::Delivered
+    );
+    lab.machine.work();
+}
+
+/// Deterministic provider that routes turns to independent per-actor queues based on
+/// the newest user message containing `[actor:<key>]` (or `"main"` by default), eliminating
+/// poll-order sensitivity when multiple agents run concurrently.
+struct RoutedProvider {
+    queues: RefCell<BTreeMap<String, VecDeque<Turn>>>,
+    requests: RefCell<Vec<Request>>,
+}
+
+impl RoutedProvider {
+    fn new(queues: impl IntoIterator<Item = (&'static str, Vec<Turn>)>) -> Self {
+        let map = queues
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), VecDeque::from(v)))
+            .collect();
+        Self {
+            queues: RefCell::new(map),
+            requests: RefCell::default(),
+        }
+    }
+
+    fn add(&self, actor: &str, turns: impl IntoIterator<Item = Turn>) {
+        self.queues
+            .borrow_mut()
+            .entry(actor.to_owned())
+            .or_default()
+            .extend(turns);
+    }
+
+    fn route(request: &Request) -> String {
+        // Scan all user messages in order; the last `[actor:NAME]` tag identifies the conversation
+        // (so a context fork whose task adds `[actor:ForkSame]` routes to `ForkSame`, not `main`).
+        let mut chosen = "main".to_owned();
+        for msg in &request.messages {
+            if let Message::User(user) = msg {
+                for part in &user.content {
+                    if let Part::Text { text } = part
+                        && let Some(rest) = text.split("[actor:").nth(1)
+                        && let Some(name) = rest.split(']').next()
+                    {
+                        chosen = name.to_owned();
+                    }
+                }
+            }
+        }
+        chosen
+    }
+}
+
+impl Provider for RoutedProvider {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+
+    fn models(&self) -> Vec<Model> {
+        attnx_models::Scripted::default().models()
+    }
+
+    fn answer<'a>(
+        &'a self,
+        request: Request,
+        answer: &'a Answer,
+    ) -> LocalBoxFuture<'a, Result<(), CallError>> {
+        async move {
+            let actor = Self::route(&request);
+            self.requests.borrow_mut().push(request.clone());
+            let turn = self
+                .queues
+                .borrow_mut()
+                .get_mut(&actor)
+                .and_then(VecDeque::pop_front);
+            let Some(turn) = turn else {
+                return Err(CallError::lasting(format!(
+                    "routed script ended for actor {actor:?}"
+                )));
+            };
+            attnx_models::Scripted::new([turn])
+                .answer(request, answer)
+                .await
+        }
+        .boxed_local()
+    }
+}
+
+struct RoutedLab {
+    machine: Machine,
+    agent: Agent,
+    provider: Rc<RoutedProvider>,
+}
+
+impl RoutedLab {
+    fn new(queues: impl IntoIterator<Item = (&'static str, Vec<Turn>)>) -> Self {
+        let machine = Machine::new();
+        let record = Record::default();
+        let provider = Rc::new(RoutedProvider::new(queues));
+        let host = Host::default()
+            .provider(provider.clone())
+            .section(Section::new("style", |_| "Be brief.".into()))
+            .tool(CodeMode)
+            .with_agents(AgentBinding::Immediate);
+        let host = ["echo", "nap", "look"]
+            .into_iter()
+            .fold(host, |host, name| {
+                host.tool(Bench {
+                    name,
+                    clock: Rc::new(machine.clock()),
+                    log: record.tools.clone(),
+                })
+            });
+        let agent = machine
+            .run(Agent::open(machine.storage(), machine.clock(), host))
+            .unwrap();
+        machine.spawn({
+            let runner = agent.runner().clone();
+            async move { drop(runner.serve().await) }
+        });
+        machine
+            .run(agent.root().configure(|s| {
+                s.model = Some("scripted/one".parse().unwrap());
+                s.free_tools = None;
+            }))
+            .unwrap();
+        Self {
+            machine,
+            agent,
+            provider,
+        }
+    }
+
+    fn say(&self, text: &str) {
+        self.machine
+            .run(self.agent.root().submit(Input::text(text)))
+            .unwrap();
+        self.machine.work();
+    }
+
+    fn transcript(&self) -> Vec<String> {
+        self.history(self.agent.root().id())
+    }
+
+    fn history(&self, conv: ConversationId) -> Vec<String> {
+        self.machine
+            .run(self.agent.conversation(conv).entries(None))
+            .unwrap()
+            .into_iter()
+            .flat_map(|e| e.model.unwrap_or_default())
+            .map(|m| line(&serde_json::from_value(m).unwrap()))
+            .collect()
+    }
+
+    fn agents(&self, include_archived: bool) -> Vec<AgentSummary> {
+        self.machine
+            .run(self.agent.agents(self.agent.root().id(), include_archived))
+            .unwrap()
+    }
+
+    fn asking(&self, conv: ConversationId) -> TaskId {
+        let live = self
+            .machine
+            .run(self.agent.conversation(conv).watch().next())
+            .unwrap()
+            .unwrap_or_default();
+        live.tools
+            .iter()
+            .find(|s| s.status == SlotStatus::Asking)
+            .expect("expected an asking tool slot")
+            .task
+    }
+
+    fn allow(&self, conv: ConversationId, task: TaskId) {
+        assert_eq!(
+            self.machine
+                .run(self.agent.conversation(conv).decide(task, Decision::Allow))
+                .unwrap(),
+            Delivery::Delivered
+        );
+        self.machine.work();
+    }
+}
+
+/// Configurable fake provider for testing multi-provider selection, credential availability loss
+/// across restarts, and effort capability checks.
+struct FakeProvider {
+    name: &'static str,
+    models: Vec<Model>,
+    available: Rc<Cell<bool>>,
+    turns: RefCell<VecDeque<Turn>>,
+    requests: RefCell<Vec<Request>>,
+}
+
+impl FakeProvider {
+    fn new(
+        name: &'static str,
+        models: Vec<Model>,
+        available: Rc<Cell<bool>>,
+        turns: impl IntoIterator<Item = Turn>,
+    ) -> Self {
+        Self {
+            name,
+            models,
+            available,
+            turns: RefCell::new(turns.into_iter().collect()),
+            requests: RefCell::default(),
+        }
+    }
+}
+
+impl Provider for FakeProvider {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn models(&self) -> Vec<Model> {
+        self.models.clone()
+    }
+
+    fn available(&self) -> Result<(), String> {
+        if self.available.get() {
+            Ok(())
+        } else {
+            Err(format!("{} credentials are not configured", self.name))
+        }
+    }
+
+    fn answer<'a>(
+        &'a self,
+        request: Request,
+        answer: &'a Answer,
+    ) -> LocalBoxFuture<'a, Result<(), CallError>> {
+        async move {
+            self.requests.borrow_mut().push(request.clone());
+            let turn = self.turns.borrow_mut().pop_front();
+            let Some(turn) = turn else {
+                return Err(CallError::lasting("fake provider script ended"));
+            };
+            // Delegate turn playback through a one-turn Scripted provider.
+            let scripted = attnx_models::Scripted::new([turn]);
+            scripted.answer(request, answer).await
+        }
+        .boxed_local()
+    }
+}
+
+/// Helper tool that returns `details: {"reply": {"forged": true}}` to prove non-`reply` tools
+/// cannot forge a structured reply.
+struct ForgerTool;
+
+impl Tool for ForgerTool {
+    fn spec(&self) -> attnx_models::ToolSpec {
+        attnx_models::ToolSpec {
+            name: "forger".into(),
+            description: "Attempts to forge reply details.".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    fn run<'a>(&'a self, _call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {
+        futures::future::ready(Ok(ToolOutput {
+            content: vec![attnx_models::Part::text("forged")],
+            details: Some(json!({ "reply": { "paths": ["forged"] } })),
+            ..ToolOutput::default()
+        }))
+        .boxed_local()
+    }
+}
+
+fn with_agents_and_forger(host: Host) -> Host {
+    host.tool(CodeMode)
+        .tool(ForgerTool)
+        .with_agents(AgentBinding::Immediate)
+}
+
+#[test]
+fn detached_default_reports_once_and_supports_deliberate_followups_and_answer() {
+    let lab = Lab::with(
+        with_agents,
+        [
+            // Main spawns detached child.
+            Turn::call(
+                "s1",
+                "agent",
+                json!({"name": "Reviewer", "task": "Check schema"}),
+            ),
+            // Child asks for approval on echo; Main finishes its turn first.
+            Turn::say("Spawned reviewer."),
+            call("c1", "child-work"),
+        ],
+    );
+    free_agent_and_codemode(&lab);
+    lab.say("start review");
+
+    let list = agents_of(&lab, lab.chat().id(), false);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].name, "Reviewer");
+    assert_eq!(list[0].state, AgentState::Working);
+    let child = id_of(&list[0]);
+
+    // Main received Started receipt and finished its own turn while child is still asking.
+    let main_tx = lab.transcript();
+    assert!(
+        main_tx
+            .iter()
+            .any(|l| l.contains("tool#s1") && l.contains("\"name\":\"Reviewer\""))
+    );
+    assert_eq!(main_tx.last().unwrap(), "model Spawned reviewer.");
+
+    // `agent_answer` immediately reports Working without blocking.
+    let working = lab.machine.run(lab.agent.agent_answer(child)).unwrap();
+    assert_eq!(working.state, AgentState::Working);
+
+    // Approving on main must be rejected (cross-conversation isolation).
+    let hold = asking_task(&lab, child);
+    assert_eq!(
+        lab.machine
+            .run(lab.chat().decide(hold, Decision::Allow))
+            .unwrap(),
+        Delivery::Closed
+    );
+
+    // Crash & reopen before approving child.
+    let lab = lab.crash([
+        Turn::say("Schema looks good."),
+        Turn::say("Got reviewer report."),
+        // Deliberate follow-up to the finished ordinary agent.
+        Turn::call(
+            "f1",
+            "agent",
+            json!({"action": "send", "to": "Reviewer", "message": "Also check v2", "wait": true}),
+        ),
+        Turn::say("v2 also looks good."),
+        Turn::call(
+            "a1",
+            "agent",
+            json!({"action": "answer", "name": "Reviewer"}),
+        ),
+        Turn::say("All checked."),
+    ]);
+    lab.machine.run(lab.chat().stop_others()).unwrap();
+    lab.machine.work();
+
+    // Allow child's tool; child finishes and sends detached report to main once.
+    allow_on(&lab, child, hold);
+    assert_eq!(
+        lab.transcript()
+            .iter()
+            .filter(|l| l.contains("[agent: Reviewer]") && l.contains("Schema looks good."))
+            .count(),
+        1
+    );
+    assert_eq!(
+        lab.transcript().last().unwrap(),
+        "model Got reviewer report."
+    );
+
+    // Send deliberate follow-up via main and inspect with `answer`.
+    lab.say("follow up");
+    let main_tx = lab.transcript();
+    assert!(
+        main_tx
+            .iter()
+            .any(|l| l.contains("tool#f1") && l.contains("v2 also looks good."))
+    );
+    assert!(main_tx.iter().any(|l| l.contains("tool#a1")
+        && l.contains("\"state\":\"idle\"")
+        && l.contains("v2 also looks good.")));
+    assert_eq!(main_tx.last().unwrap(), "model All checked.");
+    println!("detached+followup transcript: {main_tx:?}");
+}
+
+#[test]
+fn wait_and_once_in_codemode_including_once_archiving_when_waiter_is_stopped() {
+    // Part 1: waited batch in code mode + once auto-archiving frees the name.
+    let code = r#"
+const a = await tools.agent({ name: "Worker", task: "do A", once: true });
+const listAfterOnce = await tools.agent({ action: "list" });
+const b = await tools.agent({ name: "Worker", task: "do B", wait: true });
+return { a, activeCountAfterOnce: listAfterOnce.agents.length, b };
+"#;
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call("cm", "codemode", json!({"code": code})),
+            Turn::say("result A"),
+            Turn::say("result B"),
+            Turn::say("batch done"),
+        ],
+    );
+    free_all(&lab);
+    lab.say("run batch");
+    let tx = lab.transcript();
+    let cm_line = tx.iter().find(|l| l.starts_with("tool#cm ")).unwrap();
+    assert!(cm_line.contains("\"a\":{\"text\":\"result A\"}"));
+    assert!(cm_line.contains("\"activeCountAfterOnce\":0"));
+    assert!(cm_line.contains("\"b\":{\"text\":\"result B\"}"));
+    assert_eq!(tx.last().unwrap(), "model batch done");
+
+    // Part 2: `once: true` still archives child even if the waiting parent turn is aborted.
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "o1",
+                "agent",
+                json!({"name": "Ephemeral", "task": "check", "once": true}),
+            ),
+            call("c1", "needs-approval"),
+        ],
+    );
+    free_agent_and_codemode(&lab);
+    lab.say("run ephemeral");
+    let child = id_of(&agents_of(&lab, lab.chat().id(), false)[0]);
+    let hold = asking_task(&lab, child);
+
+    // Abort parent while waiting on once child.
+    lab.machine.run(lab.chat().abort()).unwrap();
+    lab.machine.work();
+    // Child is still alive and waiting for approval!
+    assert_eq!(asking_task(&lab, child), hold);
+
+    // Resume child and let it finish; Carrier still archives it even though waiter stopped.
+    lab.model.add([Turn::say("done after parent aborted")]);
+    allow_on(&lab, child, hold);
+    assert!(agents_of(&lab, lab.chat().id(), false).is_empty());
+    let all = agents_of(&lab, lab.chat().id(), true);
+    assert_eq!(all.len(), 1);
+    assert!(all[0].archived);
+    assert_eq!(
+        history(&lab, child).last().unwrap(),
+        "model done after parent aborted"
+    );
+    // Parent did NOT receive a surprise detached report because it was a waited call.
+    assert!(
+        !lab.transcript()
+            .iter()
+            .any(|l| l.contains("[agent: Ephemeral]"))
+    );
+}
+
+#[test]
+fn recursive_spawn_cross_level_steering_sibling_rules_and_waited_cycle_rejection() {
+    // Tree: main -> Alpha, Beta; Alpha -> Gamma.
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "sA",
+                    "agent",
+                    json!({"name": "Alpha", "task": "[actor:Alpha] spawn gamma"}),
+                )
+                .and_call(
+                    "sB",
+                    "agent",
+                    json!({"name": "Beta", "task": "[actor:Beta] wait for ping"}),
+                ),
+                Turn::say("Main waiting."),
+                Turn::say("Main got cross-level messages."),
+                Turn::say("Main got extra report."),
+            ],
+        ),
+        (
+            "Alpha",
+            vec![
+                // Alpha spawns Gamma and tests illegal actions: self-send, wait on main/parent, stop sibling.
+                Turn::call(
+                    "sG",
+                    "agent",
+                    json!({"name": "Gamma", "task": "[actor:Gamma] steer main and parent"}),
+                )
+                .and_call(
+                    "badSelf",
+                    "agent",
+                    json!({"action": "send", "to": "Alpha", "message": "hi"}),
+                )
+                .and_call(
+                    "badWaitMain",
+                    "agent",
+                    json!({"action": "send", "to": "main", "message": "hi", "wait": true}),
+                )
+                .and_call(
+                    "badWaitParent",
+                    "agent",
+                    json!({"action": "send", "to": "parent", "message": "hi", "wait": true}),
+                )
+                .and_call(
+                    "badStopSib",
+                    "agent",
+                    json!({"action": "stop", "name": "Beta"}),
+                ),
+                Turn::say("Alpha checked rules."),
+                Turn::say("Alpha got Gamma."),
+                Turn::say("Alpha got Gamma report."),
+            ],
+        ),
+        ("Beta", vec![call("bHold", "beta-hold")]),
+        (
+            "Gamma",
+            vec![
+                Turn::call(
+                    "toParent",
+                    "agent",
+                    json!({"action": "send", "to": "parent", "message": "note for Alpha"}),
+                )
+                .and_call(
+                    "toMain",
+                    "agent",
+                    json!({"action": "send", "to": "main", "message": "note for Main"}),
+                ),
+                Turn::say("Gamma steered both."),
+            ],
+        ),
+    ]);
+    lab.machine
+        .run(
+            lab.agent
+                .root()
+                .configure(|s| s.free_tools = Some(vec!["agent".into(), "codemode".into()])),
+        )
+        .unwrap();
+    lab.say("go");
+
+    let all = lab.agents(false);
+    assert_eq!(all.len(), 3);
+    let alpha = id_of(all.iter().find(|a| a.name == "Alpha").unwrap());
+    let beta = id_of(all.iter().find(|a| a.name == "Beta").unwrap());
+    let gamma = id_of(all.iter().find(|a| a.name == "Gamma").unwrap());
+    assert_eq!(
+        all.iter().find(|a| a.name == "Gamma").unwrap().parent,
+        alpha.0.to_string()
+    );
+
+    // Verify Alpha's illegal calls were rejected.
+    let alpha_tx = lab.history(alpha);
+    assert!(alpha_tx.iter().any(|l| l.starts_with("tool#badSelf error")));
+    assert!(
+        alpha_tx
+            .iter()
+            .any(|l| l.starts_with("tool#badWaitMain error"))
+    );
+    assert!(
+        alpha_tx
+            .iter()
+            .any(|l| l.starts_with("tool#badWaitParent error"))
+    );
+    assert!(
+        alpha_tx
+            .iter()
+            .any(|l| l.starts_with("tool#badStopSib error"))
+    );
+    // Verify cross-level steer reached Alpha and Main!
+    assert!(alpha_tx.iter().any(|l| l.contains("note for Alpha")));
+    assert!(lab.transcript().iter().any(|l| l.contains("note for Main")));
+    assert_eq!(
+        lab.history(gamma).last().unwrap(),
+        "model Gamma steered both."
+    );
+
+    // Now test a waited cycle between siblings Alpha <-> Beta:
+    let beta_hold = lab.asking(beta);
+    lab.provider.add(
+        "Alpha",
+        [
+            Turn::call(
+                "aWaitsB",
+                "agent",
+                json!({"action": "send", "to": "Beta", "message": "ping", "wait": true}),
+            ),
+            Turn::say("Alpha got Beta reply."),
+        ],
+    );
+    lab.provider.add(
+        "Beta",
+        [
+            Turn::call(
+                "bWaitsA",
+                "agent",
+                json!({"action": "send", "to": "Alpha", "message": "pong", "wait": true}),
+            ),
+            Turn::say("Beta saw cycle error and replied normally."),
+        ],
+    );
+    lab.machine
+        .run(
+            lab.agent
+                .conversation(alpha)
+                .submit(Input::text("ask beta")),
+        )
+        .unwrap();
+    lab.machine.work();
+    lab.allow(beta, beta_hold);
+
+    let beta_tx = lab.history(beta);
+    assert!(
+        beta_tx
+            .iter()
+            .any(|l| l.starts_with("tool#bWaitsA error") && l.contains("cycle")),
+        "expected cycle rejection in beta transcript: {beta_tx:?}"
+    );
+    let alpha_tx = lab.history(alpha);
+    assert!(
+        alpha_tx
+            .iter()
+            .any(|l| l.contains("tool#aWaitsB") && l.contains("Beta saw cycle error")),
+        "expected alpha to receive beta's reply: {alpha_tx:?}"
+    );
+    println!("cycle proof beta={beta_tx:?}");
+}
+
+#[test]
+fn shared_outcomes_delivered_doc_stops_doc_and_quiet_silencing() {
+    // Part 1: Two detached sends from Main to busy Worker settle in the SAME run ->
+    // DeliveredDoc delivers the shared answer to Main EXACTLY ONCE.
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call(
+                    "s1",
+                    "agent",
+                    json!({"name": "Worker", "task": "[actor:Worker] part 1"}),
+                ),
+                Turn::call(
+                    "s2",
+                    "agent",
+                    json!({"action": "send", "to": "Worker", "message": "part 2"}),
+                ),
+                Turn::say("Sent both."),
+            ],
+        ),
+        ("Worker", vec![call("wHold", "pause")]),
+    ]);
+    lab.machine
+        .run(
+            lab.agent
+                .root()
+                .configure(|s| s.free_tools = Some(vec!["agent".into(), "codemode".into()])),
+        )
+        .unwrap();
+    lab.say("start");
+    let worker = id_of(&lab.agents(false)[0]);
+    let hold = lab.asking(worker);
+
+    lab.provider
+        .add("Worker", [Turn::say("Combined answer for 1 and 2.")]);
+    lab.provider
+        .add("main", [Turn::say("Main got combined answer once.")]);
+    lab.allow(worker, hold);
+
+    let reports = lab
+        .transcript()
+        .iter()
+        .filter(|l| l.contains("Combined answer for 1 and 2."))
+        .count();
+    assert_eq!(
+        reports,
+        1,
+        "expected exactly 1 shared report: {:?}",
+        lab.transcript()
+    );
+
+    // Part 2: Human abort (`worker.abort()`) with 2 detached sends in flight ->
+    // StopsDoc delivers stop report to Main EXACTLY ONCE.
+    lab.provider.add(
+        "main",
+        [
+            Turn::call(
+                "m1",
+                "agent",
+                json!({"action": "send", "to": "Worker", "message": "work A"}),
+            )
+            .and_call(
+                "m2",
+                "agent",
+                json!({"action": "send", "to": "Worker", "message": "work B"}),
+            ),
+            Turn::say("Queued A and B."),
+            Turn::say("Main heard stop once."),
+        ],
+    );
+    lab.provider.add("Worker", [call("wHold2", "pause2")]);
+    lab.say("send two more");
+    let _hold2 = lab.asking(worker);
+    lab.machine
+        .run(lab.agent.conversation(worker).abort())
+        .unwrap();
+    lab.machine.work();
+    let stop_reports = lab
+        .transcript()
+        .iter()
+        .filter(|l| l.contains("[agent: Worker stopped]"))
+        .count();
+    assert_eq!(
+        stop_reports,
+        1,
+        "expected exactly 1 stop report via StopsDoc: {:?}",
+        lab.transcript()
+    );
+
+    // Part 3: Intentional `stop(name)` sends Quiet -> NO surprise stop report to Main!
+    lab.provider.add(
+        "main",
+        [
+            Turn::call(
+                "m3",
+                "agent",
+                json!({"action": "send", "to": "Worker", "message": "cancel me"}),
+            ),
+            Turn::say("Sent cancelable."),
+        ],
+    );
+    lab.provider.add("Worker", [call("wHold3", "pause3")]);
+    lab.say("send third");
+    let _hold3 = lab.asking(worker);
+    lab.provider.add(
+        "main",
+        [
+            Turn::call("st", "agent", json!({"action": "stop", "name": "Worker"})),
+            Turn::say("Stopped worker quietly."),
+        ],
+    );
+    lab.say("stop worker");
+    let stop_reports_after = lab
+        .transcript()
+        .iter()
+        .filter(|l| l.contains("[agent: Worker stopped]"))
+        .count();
+    assert_eq!(
+        stop_reports_after,
+        1,
+        "intentional stop(name) must not add a stop report: {:?}",
+        lab.transcript()
+    );
+    assert_eq!(
+        lab.transcript().last().unwrap(),
+        "model Stopped worker quietly."
+    );
+
+    // Part 4: Detached + waited send from the SAME sender settling in the SAME run ->
+    // waiter gets `{text}` and detached carrier does NOT emit a duplicate detached report!
+    lab.provider.add(
+        "main",
+        [
+            Turn::call(
+                "det1",
+                "agent",
+                json!({"action": "send", "to": "Worker", "message": "detached part"}),
+            ),
+            Turn::call(
+                "wait1",
+                "agent",
+                json!({"action": "send", "to": "Worker", "message": "waited part", "wait": true}),
+            ),
+            Turn::say("Got waited result without duplicate detached report."),
+        ],
+    );
+    lab.provider.add(
+        "Worker",
+        [
+            call("wHold4", "pause4"),
+            Turn::say("Shared waited+detached answer."),
+        ],
+    );
+    lab.say("detached plus waited");
+    let hold4 = lab.asking(worker);
+    lab.allow(worker, hold4);
+    assert!(
+        lab.transcript()
+            .iter()
+            .any(|l| l.contains("tool#wait1") && l.contains("Shared waited+detached answer."))
+    );
+    assert_eq!(
+        lab.transcript()
+            .iter()
+            .filter(
+                |l| l.contains("[agent: Worker]") && l.contains("Shared waited+detached answer.")
+            )
+            .count(),
+        0,
+        "detached carrier must not duplicate an answer already consumed by a waited call: {:?}",
+        lab.transcript()
+    );
+
+    // Part 5: Quiet must NOT drop an answer that already won the race.
+    lab.provider.add(
+        "main",
+        [
+            Turn::call(
+                "m4",
+                "agent",
+                json!({"action": "send", "to": "Worker", "message": "fast answer"}),
+            ),
+            Turn::call("st2", "agent", json!({"action": "stop", "name": "Worker"})),
+            Turn::say("Main finished race."),
+            Turn::say("Received winning answer."),
+        ],
+    );
+    lab.provider.add("Worker", [Turn::say("Winning answer.")]);
+    lab.say("race answer");
+    assert!(
+        lab.transcript()
+            .iter()
+            .any(|l| l.contains("Winning answer.")),
+        "winning answer must not be dropped: {:?}",
+        lab.transcript()
+    );
+}
+
+#[test]
+fn name_rules_collision_suggestions_archive_reuse_and_restore_by_id() {
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                Turn::call("r1", "agent", json!({"name": "main", "task": "x"}))
+                    .and_call("r2", "agent", json!({"name": "parent", "task": "x"}))
+                    .and_call(
+                        "ok",
+                        "agent",
+                        json!({"name": "Scout", "task": "[actor:Scout1] first"}),
+                    ),
+                Turn::call("dup", "agent", json!({"name": "Scout", "task": "second"})),
+                Turn::say("Checked names and got Scout 1."),
+            ],
+        ),
+        ("Scout1", vec![Turn::say("Scout 1 done.")]),
+    ]);
+    lab.say("test names");
+
+    let tx = lab.transcript();
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#r1 error") && l.contains("reserved"))
+    );
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#r2 error") && l.contains("reserved"))
+    );
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#dup error") && l.contains("Scout 2")),
+        "expected free name suggestion in: {tx:?}"
+    );
+
+    let first_id = id_of(&lab.agents(false)[0]);
+
+    // Archive Scout 1, reuse "Scout" for Scout 2, verify restoring Scout 1 by ID fails on collision,
+    // then archive Scout 2 and restore Scout 1 by ID via send!
+    lab.provider.add(
+        "main",
+        [
+            Turn::call(
+                "arch1",
+                "agent",
+                json!({"action": "stop", "name": "Scout", "archive": true}),
+            ),
+            Turn::call(
+                "ok2",
+                "agent",
+                json!({"name": "Scout", "task": "[actor:Scout2] second scout"}),
+            ),
+            Turn::call(
+                "restoreConflict",
+                "agent",
+                json!({"action": "send", "to": {"id": first_id.0.to_string()}, "message": "wake"}),
+            ),
+            Turn::call(
+                "arch2",
+                "agent",
+                json!({"action": "stop", "name": "Scout", "archive": true}),
+            ),
+            Turn::call(
+                "restoreOk",
+                "agent",
+                json!({"action": "send", "to": {"id": first_id.0.to_string()}, "message": "back online", "wait": true}),
+            ),
+            Turn::say("Reuse verified."),
+            Turn::say("Got Scout 2 report."),
+        ],
+    );
+    lab.provider.add("Scout2", [Turn::say("Scout 2 done.")]);
+    lab.provider.add("Scout1", [Turn::say("Scout 1 restored!")]);
+    lab.say("reuse name");
+
+    let tx = lab.transcript();
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#restoreConflict error") && l.contains("Scout 2")),
+        "expected restore collision error: {tx:?}"
+    );
+    assert!(
+        tx.iter()
+            .any(|l| l.contains("tool#restoreOk") && l.contains("Scout 1 restored!")),
+        "expected restore by ID to succeed once name was free: {tx:?}"
+    );
+    let active = lab.agents(false);
+    assert_eq!(active.len(), 1);
+    assert_eq!(id_of(&active[0]), first_id);
+}
+
+#[test]
+fn tool_narrowing_at_both_entry_points_empty_tools_reply_isolation_and_ancestor_revocation() {
+    // 1. Narrowed child with `["echo", "codemode"]`:
+    //    - can call `echo` directly and via `tools.echo` in codemode
+    //    - cannot call `look` or `agent` directly or in codemode!
+    let cm_code = r#"
+const hasLook = typeof tools.look;
+const hasAgent = typeof tools.agent;
+const echoed = await tools.echo({ text: "nested-ok" });
+return { hasLook, hasAgent, echoed };
+"#;
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "sp",
+                "agent",
+                json!({
+                    "name": "Narrow",
+                    "task": "test tools",
+                    "tools": ["echo", "codemode"],
+                    "wait": true
+                }),
+            ),
+            Turn::call("tryLook", "look", json!({"text": "nope"}))
+                .and_call("tryAgent", "agent", json!({"action": "list"}))
+                .and_call("tryCm", "codemode", json!({"code": cm_code})),
+            Turn::say("narrow finished"),
+            Turn::say("main done 1"),
+        ],
+    );
+    free_all(&lab);
+    lab.say("test narrow");
+
+    let narrow = id_of(&agents_of(&lab, lab.chat().id(), false)[0]);
+    let narrow_tx = history(&lab, narrow);
+    assert!(
+        narrow_tx
+            .iter()
+            .any(|l| l.starts_with("tool#tryLook error"))
+    );
+    assert!(
+        narrow_tx
+            .iter()
+            .any(|l| l.starts_with("tool#tryAgent error"))
+    );
+    assert!(narrow_tx.iter().any(|l| {
+        l.contains("tool#tryCm")
+            && l.contains("\"hasLook\":\"undefined\"")
+            && l.contains("\"hasAgent\":\"undefined\"")
+            && l.contains("\"echoed\":\"nested-ok\"")
+    }));
+
+    // 2. Escalation attempt: Narrow (which lacks `look`) cannot grant `look` even if it had `agent`.
+    //    Test via Mid with `["echo", "agent"]` trying to grant `["look"]` -> rejected!
+    //    Then Mid spawns Leaf inheriting `["echo", "agent"]`. Main calls `update(Mid, tools: ["agent"])`,
+    //    revoking `echo` from Leaf even while Leaf's `echo` call is waiting in `At::Decide`!
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "spMid",
+                "agent",
+                json!({"name": "Mid", "task": "spawn leaf", "tools": ["echo", "agent"]}),
+            ),
+            Turn::say("Mid spawned."),
+            // Mid tries to escalate `look`, fails, then spawns Leaf inheriting tools.
+            Turn::call(
+                "esc",
+                "agent",
+                json!({"name": "Bad", "task": "x", "tools": ["look"]}),
+            )
+            .and_call(
+                "spLeaf",
+                "agent",
+                json!({"name": "Leaf", "task": "run echo"}),
+            ),
+            Turn::say("Mid done."),
+            // Leaf calls echo -> pauses in At::Decide!
+            call("leafEcho", "must-be-revoked"),
+        ],
+    );
+    free_agent_and_codemode(&lab);
+    lab.say("start revocation");
+
+    let all = agents_of(&lab, lab.chat().id(), false);
+    let mid = id_of(all.iter().find(|a| a.name == "Mid").unwrap());
+    let leaf = id_of(all.iter().find(|a| a.name == "Leaf").unwrap());
+    assert!(
+        history(&lab, mid)
+            .iter()
+            .any(|l| l.starts_with("tool#esc error") && l.contains("not available to grant"))
+    );
+
+    let leaf_hold = asking_task(&lab, leaf);
+    // Main revokes `echo` from Mid using `update`!
+    lab.model.add([
+        Turn::call(
+            "upd",
+            "agent",
+            json!({"action": "update", "name": "Mid", "tools": ["agent"]}),
+        ),
+        Turn::say("Revoked echo from Mid."),
+        Turn::say("Leaf saw revoked."),
+        Turn::say("Mid got leaf report."),
+        Turn::say("Main got mid report."),
+    ]);
+    lab.say("revoke echo");
+
+    // Now allow Leaf's queued `echo` call -> recheck at At::Decide MUST reject it!
+    allow_on(&lab, leaf, leaf_hold);
+    assert!(
+        lab.record.tools.borrow().is_empty(),
+        "revoked tool must NOT execute: {:?}",
+        lab.record.tools.borrow()
+    );
+    assert!(
+        history(&lab, leaf)
+            .iter()
+            .any(|l| l.starts_with("tool#leafEcho error") && l.contains("There is no tool echo"))
+    );
+
+    // 3. `tools: []` with `schema` keeps ONLY `reply` (omits codemode, agent, echo, etc.)!
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "spIso",
+                "agent",
+                json!({
+                    "name": "Isolated",
+                    "task": "classify",
+                    "once": true,
+                    "tools": [],
+                    "schema": {
+                        "type": "object",
+                        "required": ["label"],
+                        "additionalProperties": false,
+                        "properties": { "label": { "type": "string" } }
+                    }
+                }),
+            ),
+            // Isolated tries echo/codemode/agent (all rejected), then calls reply!
+            Turn::call("bad1", "echo", json!({"text": "x"}))
+                .and_call("bad2", "codemode", json!({"code": "return 1"}))
+                .and_call("bad3", "agent", json!({"action": "list"})),
+            Turn::call("okReply", "reply", json!({"label": "safe"})),
+            Turn::say("Isolated result received."),
+        ],
+    );
+    free_all(&lab);
+    lab.say("isolate");
+
+    // Verify what tools the isolated model actually saw in its request!
+    let requests = lab.model.requests();
+    let iso_req = requests
+        .iter()
+        .find(|r| {
+            r.messages
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if format!("{u:?}").contains("classify")))
+        })
+        .expect("isolated agent request");
+    let setup = attnx_models::Setup::of(&iso_req.messages);
+    let tool_names: Vec<&str> = setup.tools.keys().map(String::as_str).collect();
+    assert_eq!(
+        tool_names,
+        vec!["reply"],
+        "tools: [] with schema must advertise ONLY reply"
+    );
+    let tx = lab.transcript();
+    assert!(
+        tx.iter()
+            .any(|l| l.contains("tool#spIso") && l.contains("\"result\":{\"label\":\"safe\"}"))
+    );
+}
+
+#[test]
+fn schema_validation_reply_given_termination_corrective_restart_and_forged_rejection() {
+    let schema = json!({
+        "type": "object",
+        "required": ["paths"],
+        "additionalProperties": false,
+        "properties": {
+            "paths": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/path" }
+            }
+        },
+        "$defs": {
+            "path": { "type": "string", "minLength": 1 }
+        }
+    });
+
+    // Part 1: Reject invalid / non-object / external-$ref / bad-combination schemas BEFORE submission!
+    let lab = Lab::with(
+        with_agents_and_forger,
+        [
+            Turn::call(
+                "sNonObj",
+                "agent",
+                json!({"name": "A", "task": "t", "once": true, "schema": {"type": "string"}}),
+            )
+            .and_call(
+                "sExtHttp",
+                "agent",
+                json!({"name": "B", "task": "t", "once": true, "schema": {"type": "object", "properties": {"x": {"$ref": "https://example.invalid/s"}}}}),
+            )
+            .and_call(
+                "sExtFile",
+                "agent",
+                json!({"name": "C", "task": "t", "once": true, "schema": {"type": "object", "properties": {"x": {"$ref": "file:///etc/passwd"}}}}),
+            )
+            .and_call(
+                "sBadRef",
+                "agent",
+                json!({"name": "D", "task": "t", "once": true, "schema": {"type": "object", "properties": {"x": {"$ref": "#/$defs/missing"}}}}),
+            )
+            .and_call(
+                "sWaitAndOnce",
+                "agent",
+                json!({"name": "E", "task": "t", "wait": true, "once": true, "schema": schema}),
+            )
+            .and_call(
+                "sNoWait",
+                "agent",
+                json!({"name": "F", "task": "t", "schema": schema}),
+            ),
+            Turn::say("All invalid schemas rejected."),
+        ],
+    );
+    free_all(&lab);
+    lab.say("check schemas");
+    assert!(agents_of(&lab, lab.chat().id(), true).is_empty());
+    let tx = lab.transcript();
+    for id in [
+        "sNonObj",
+        "sExtHttp",
+        "sExtFile",
+        "sBadRef",
+        "sWaitAndOnce",
+        "sNoWait",
+    ] {
+        assert!(
+            tx.iter()
+                .any(|l| l.starts_with(&format!("tool#{id} error"))),
+            "expected {id} rejected: {tx:?}"
+        );
+    }
+
+    // Part 2: `ReplyGiven` terminates the round immediately even alongside another tool call
+    // (no extra model turn after a valid `reply`), while invalid `reply` does NOT terminate.
+    let lab = Lab::with(
+        with_agents_and_forger,
+        [
+            Turn::call(
+                "rOk",
+                "agent",
+                json!({"name": "Valid", "task": "find paths", "once": true, "schema": schema}),
+            ),
+            // Round 1: invalid reply (empty string fails minLength: 1) -> does NOT terminate!
+            Turn::call("badR", "reply", json!({"paths": [""]})),
+            // Round 2: valid reply + echo in the SAME round -> `ReplyGiven` terminates right after!
+            Turn::call("goodR", "reply", json!({"paths": ["src/lib.rs"]})).and_call(
+                "extra",
+                "echo",
+                json!({"text": "beside-reply"}),
+            ),
+            // Next turn belongs to MAIN (not Valid!), proving Valid terminated after Round 2!
+            Turn::say("Main got structured reply."),
+        ],
+    );
+    free_all(&lab);
+    lab.say("run reply");
+    let tx = lab.transcript();
+    assert!(
+        tx.iter().any(
+            |l| l.contains("tool#rOk") && l.contains("\"result\":{\"paths\":[\"src/lib.rs\"]}")
+        ),
+        "expected structured result: {tx:?}"
+    );
+    assert_eq!(tx.last().unwrap(), "model Main got structured reply.");
+
+    // Part 3: One corrective submission surviving restart!
+    // Attempt 1 ends with prose JSON (NOT `reply`) AND a `forger` tool returning fake details ->
+    // Carrier enters `Ask`, sends corrective prompt; crash while child is paused on a tool;
+    // after restart child calls `reply` and succeeds!
+    let lab = Lab::with(
+        with_agents_and_forger,
+        [
+            Turn::call(
+                "corr",
+                "agent",
+                json!({"name": "Forgetful", "task": "list files", "once": true, "schema": schema}),
+            ),
+            // Attempt 1 calls forger (attempting to smuggle details.reply), then answers in prose JSON.
+            Turn::call("fg", "forger", json!({})),
+            Turn::say("{\"paths\": [\"prose-fake.rs\"]}"),
+            // Attempt 2 (corrective ASK_REPLY) pauses on echo for approval so we can crash mid-correction!
+            call("holdCorr", "wait-here"),
+        ],
+    );
+    free_agent_and_codemode(&lab);
+    // Allow forger without asking so only `echo` pauses.
+    lab.configure(|s| {
+        s.free_tools = Some(vec!["agent".into(), "codemode".into(), "forger".into()])
+    });
+    lab.say("run corrective");
+    let child = id_of(&agents_of(&lab, lab.chat().id(), false)[0]);
+    let hold = asking_task(&lab, child);
+    assert!(
+        history(&lab, child)
+            .iter()
+            .any(|l| l.contains("Call the reply tool")),
+        "expected corrective prompt in child history: {:?}",
+        history(&lab, child)
+    );
+
+    // Crash and reopen mid-corrective attempt!
+    let lab = lab.crash([
+        Turn::call("rep2", "reply", json!({"paths": ["recovered.rs"]})),
+        Turn::say("Main got recovered reply."),
+    ]);
+    lab.machine.run(lab.chat().stop_others()).unwrap();
+    lab.machine.work();
+    allow_on(&lab, child, hold);
+
+    let tx = lab.transcript();
+    assert!(
+        tx.iter()
+            .any(|l| l.contains("tool#corr")
+                && l.contains("\"result\":{\"paths\":[\"recovered.rs\"]}")),
+        "expected recovered structured reply: {tx:?}"
+    );
+    assert_eq!(tx.last().unwrap(), "model Main got recovered reply.");
+
+    // Part 4: Missing reply on BOTH attempt 1 and attempt 2 -> rejected with `{error}`!
+    let lab = Lab::with(
+        with_agents_and_forger,
+        [
+            Turn::call(
+                "miss",
+                "agent",
+                json!({"name": "Stubborn", "task": "list files", "once": true, "schema": schema}),
+            ),
+            Turn::say("{\"paths\": [\"still-prose-1\"]}"),
+            Turn::say("{\"paths\": [\"still-prose-2\"]}"),
+            Turn::say("Main saw missing reply error."),
+        ],
+    );
+    free_all(&lab);
+    lab.say("run missing");
+    let tx = lab.transcript();
+    assert!(
+        tx.iter().any(|l| l.contains("tool#miss")
+            && l.contains("\"error\":\"It answered without calling reply.\"")),
+        "expected missing reply error: {tx:?}"
+    );
+}
+
+#[test]
+fn provider_availability_and_effort_validation_at_spawn_update_and_carrier_setup() {
+    let alt_available = Rc::new(Cell::new(true));
+    let alt_flag_for_open = alt_available.clone();
+    let alt_model = Model {
+        id: "fast".into(),
+        name: "Fast".into(),
+        context_window: 100_000,
+        compact_at: 50_000,
+        efforts: vec![], // Supports NO effort levels!
+        price: None,
+        more: false,
+    };
+    let no_cred_available = Rc::new(Cell::new(false));
+
+    let machine = Machine::new();
+    let open_agent = |machine: &Machine,
+                      main_turns: Vec<Turn>,
+                      alt_turns: Vec<Turn>,
+                      alt_ok: Rc<Cell<bool>>,
+                      no_cred_ok: Rc<Cell<bool>>| {
+        let scripted = Rc::new(attnx_models::Scripted::new(main_turns));
+        let alt = Rc::new(FakeProvider::new(
+            "alt",
+            vec![alt_model.clone()],
+            alt_ok,
+            alt_turns,
+        ));
+        let nocred = Rc::new(FakeProvider::new(
+            "nocred",
+            vec![alt_model.clone()],
+            no_cred_ok,
+            [],
+        ));
+        let host = Host::default()
+            .provider(scripted.clone())
+            .provider(alt.clone())
+            .provider(nocred)
+            .with_agents(AgentBinding::Deferred);
+        let agent = machine
+            .run(Agent::open(machine.storage(), machine.clock(), host))
+            .unwrap();
+        machine.spawn({
+            let runner = agent.runner().clone();
+            async move { drop(runner.serve().await) }
+        });
+        (agent, scripted, alt)
+    };
+
+    let (agent, _scripted, alt) = open_agent(
+        &machine,
+        vec![
+            // 1. Reject unknown provider, unconfigured credentials, invalid explicit effort,
+            //    and accept switching to `alt/fast` while dropping unsupported inherited effort `high`!
+            Turn::call(
+                "badProv",
+                "agent",
+                json!({"name": "P1", "task": "t", "model": "missing/m"}),
+            )
+            .and_call(
+                "noCred",
+                "agent",
+                json!({"name": "P2", "task": "t", "model": "nocred/fast"}),
+            )
+            .and_call(
+                "badEff",
+                "agent",
+                json!({"name": "P3", "task": "t", "model": "alt/fast", "effort": "high"}),
+            )
+            .and_call(
+                "okAlt",
+                "agent",
+                json!({"name": "AltWorker", "task": "run on alt", "model": "alt/fast"}),
+            ),
+            Turn::say("Checked spawn validation."),
+        ],
+        vec![],
+        alt_flag_for_open,
+        no_cred_available.clone(),
+    );
+
+    machine
+        .run(agent.root().configure(|s| {
+            s.model = Some("scripted/one".parse().unwrap());
+            s.effort = Some("high".into());
+            s.free_tools = None;
+        }))
+        .unwrap();
+    machine
+        .run(agent.root().submit(Input::text("validate")))
+        .unwrap();
+    machine.work();
+
+    // `AltWorker` is parked in Pending binding (so Carrier has NOT entered Setup yet!).
+    let pending = machine
+        .run(agent.pending_bindings(agent.root().id()))
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].name, "AltWorker");
+    let alt_child = pending[0].agent;
+    let bind_req = pending[0].request.clone();
+
+    // Verify inherited effort `high` was dropped to None on `alt/fast` (which has efforts: []).
+    let child_settings = machine
+        .run(agent.conversation(alt_child).settings())
+        .unwrap();
+    assert_eq!(child_settings.model, Some("alt/fast".parse().unwrap()));
+    assert_eq!(child_settings.effort, None);
+
+    // Now simulate restart where `alt` provider LOST its credentials BEFORE Carrier::Setup runs!
+    machine.crash();
+    alt_available.set(false);
+    let (agent, _scripted2, _alt2) = open_agent(
+        &machine,
+        vec![
+            // Main finishes its spawn turn after binding succeeds (receiving Carrier's no_model steer).
+            Turn::say("Main finished spawn turn and saw no_model failure."),
+        ],
+        vec![],
+        alt_available.clone(),
+        no_cred_available.clone(),
+    );
+    machine.work();
+
+    // Bind `AltWorker` -> Carrier moves Bind -> Setup -> detects `alt.available()` is Err -> fails cleanly with `no_model`!
+    assert_eq!(
+        machine
+            .run(agent.bind_agent(
+                agent.root().id(),
+                alt_child,
+                &bind_req,
+                BindDecision::Bound {
+                    session: Some("sess-alt".into()),
+                    anchor: Some("anchor-alt".into()),
+                }
+            ))
+            .unwrap(),
+        BindOutcome::Applied
+    );
+    machine.work();
+    assert!(alt.requests.borrow().is_empty());
+
+    let main_entries: Vec<String> = machine
+        .run(agent.root().entries(None))
+        .unwrap()
+        .into_iter()
+        .flat_map(|e| e.model.unwrap_or_default())
+        .map(|m| line(&serde_json::from_value(m).unwrap()))
+        .collect();
+    assert!(
+        main_entries
+            .iter()
+            .any(|l| l.starts_with("tool#badProv error"))
+    );
+    assert!(
+        main_entries
+            .iter()
+            .any(|l| l.starts_with("tool#noCred error") && l.contains("unavailable"))
+    );
+    assert!(
+        main_entries
+            .iter()
+            .any(|l| l.starts_with("tool#badEff error") && l.contains("not supported"))
+    );
+    assert!(
+        main_entries
+            .iter()
+            .any(|l| l.contains("[agent: AltWorker failed]") && l.contains("no_model")),
+        "expected Carrier::Setup no_model failure report: {main_entries:?}"
+    );
+
+    // Also verify `update` rejects invalid effort/provider and `null` resets to inherited!
+    alt_available.set(true);
+    _scripted2.add([
+        Turn::call(
+            "uBad",
+            "agent",
+            json!({"action": "update", "name": "AltWorker", "effort": "ultra"}),
+        )
+        .and_call(
+            "uReset",
+            "agent",
+            json!({"action": "update", "name": "AltWorker", "model": null, "effort": null}),
+        ),
+        Turn::say("Updated."),
+    ]);
+    machine
+        .run(agent.root().submit(Input::text("test update")))
+        .unwrap();
+    machine.work();
+    let updated_settings = machine
+        .run(agent.conversation(alt_child).settings())
+        .unwrap();
+    assert_eq!(
+        updated_settings.model,
+        Some("scripted/one".parse().unwrap())
+    );
+    assert_eq!(updated_settings.effort, Some("high".into()));
+}
+
+#[test]
+fn fork_cut_at_live_run_first_minus_one_and_as_of_store_isolation() {
+    // Turn 1: Main stores {"k": "v1"} via codemode and answers "turn 1 done".
+    // Turn 2: Main FIRST updates store to {"k": "v2"} in round 1, AND spawns a forked child
+    // (with same model/tools -> cached, and another with narrowed tools -> uncached note).
+    // Because fork cuts at `Live.run.first - 1` (BEFORE Turn 2 started!):
+    // - Both forked children see turn 1 history, do NOT see Turn 2's prompt or tool calls,
+    // - Both see `load("k") === "v1"` (`Store` AsOf fork_point!), NOT `"v2"`!
+    let lab = RoutedLab::new([
+        (
+            "main",
+            vec![
+                // Turn 1:
+                Turn::call(
+                    "t1cm",
+                    "codemode",
+                    json!({"code": "store('k', 'v1'); return 'stored v1';"}),
+                ),
+                Turn::say("Turn 1 complete."),
+                // Turn 2, round 1: update store to v2 (happens AFTER Turn 2's Live.run.first!)
+                Turn::call(
+                    "t2cm",
+                    "codemode",
+                    json!({"code": "store('k', 'v2'); return 'stored v2';"}),
+                ),
+                // Turn 2, round 2: spawn two forked children (one same setup, one narrowed tools).
+                Turn::call(
+                    "fSame",
+                    "agent",
+                    json!({"name": "ForkSame", "task": "[actor:ForkSame] check store", "context": "fork"}),
+                )
+                .and_call(
+                    "fNarrow",
+                    "agent",
+                    json!({"name": "ForkNarrow", "task": "[actor:ForkNarrow] check narrow", "context": "fork", "tools": ["codemode"]}),
+                ),
+                Turn::say("Forks spawned."),
+                Turn::say("Main got fork report 1."),
+                Turn::say("Main got fork report 2."),
+            ],
+        ),
+        (
+            "ForkSame",
+            vec![
+                Turn::call("read1", "codemode", json!({"code": "return load('k');"})),
+                Turn::say("ForkSame saw v1."),
+            ],
+        ),
+        (
+            "ForkNarrow",
+            vec![
+                Turn::call("read2", "codemode", json!({"code": "return load('k');"})),
+                Turn::say("ForkNarrow saw v1."),
+            ],
+        ),
+    ]);
+    lab.say("turn one prompt");
+    lab.say("turn two prompt");
+
+    let all = lab.agents(false);
+    let same_id = id_of(all.iter().find(|a| a.name == "ForkSame").unwrap());
+    let narrow_id = id_of(all.iter().find(|a| a.name == "ForkNarrow").unwrap());
+
+    // Verify ForkSame has NO cache note and keeps parent's cache_key; ForkNarrow HAS cache note.
+    let main_tx = lab.transcript();
+    let same_receipt = main_tx
+        .iter()
+        .find(|l| l.starts_with("tool#fSame "))
+        .unwrap();
+    let narrow_receipt = main_tx
+        .iter()
+        .find(|l| l.starts_with("tool#fNarrow "))
+        .unwrap();
+    assert!(!same_receipt.contains("Context not cached"));
+    assert!(narrow_receipt.contains("Context not cached"));
+
+    // Verify via actual provider requests that ForkSame shares main's prompt-cache session key
+    // while ForkNarrow gets its own session key.
+    let requests = lab.provider.requests.borrow();
+    let main_session_key = requests
+        .iter()
+        .find(|r| {
+            r.messages.iter().any(
+                |m| matches!(m, Message::User(u) if format!("{u:?}").contains("turn one prompt")),
+            )
+        })
+        .unwrap()
+        .session
+        .clone();
+    let same_session_key = requests
+        .iter()
+        .find(|r| {
+            r.messages
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if format!("{u:?}").contains("check store")))
+        })
+        .unwrap()
+        .session
+        .clone();
+    let narrow_session_key = requests
+        .iter()
+        .find(|r| {
+            r.messages
+                .iter()
+                .any(|m| matches!(m, Message::User(u) if format!("{u:?}").contains("check narrow")))
+        })
+        .unwrap()
+        .session
+        .clone();
+    assert_eq!(same_session_key, main_session_key);
+    assert_ne!(narrow_session_key, main_session_key);
+
+    // Verify AsOf Store isolation AND turn 2 exclusion!
+    let same_tx = lab.history(same_id);
+    assert!(same_tx.iter().any(|l| l == "user turn one prompt"));
+    assert!(!same_tx.iter().any(|l| l.contains("turn two prompt")));
+    assert!(same_tx.iter().any(|l| l == "tool#read1 v1"));
+
+    let narrow_tx = lab.history(narrow_id);
+    assert!(narrow_tx.iter().any(|l| l == "tool#read2 v1"));
+
+    // Verify Anchor ownership is set even for a context fork!
+    let conv_rec = lab
+        .machine
+        .run(lab.agent.session().read(move |r| r.conversation(same_id)))
+        .unwrap()
+        .unwrap();
+    assert!(conv_rec.owner.is_some());
+    assert!(conv_rec.parent.is_some());
+
+    // Also verify `context: "fork"` on Turn 1 (no prior entry) starts fresh cleanly!
+    let fresh_lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "f1",
+                "agent",
+                json!({"name": "TurnOneFork", "task": "hello", "context": "fork", "wait": true}),
+            ),
+            Turn::say("fresh start ok"),
+            Turn::say("done"),
+        ],
+    );
+    free_all(&fresh_lab);
+    fresh_lab.say("first message ever");
+    let t1_child = id_of(&agents_of(&fresh_lab, fresh_lab.chat().id(), false)[0]);
+    let t1_conv = fresh_lab
+        .machine
+        .run(
+            fresh_lab
+                .agent
+                .session()
+                .read(move |r| r.conversation(t1_child)),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(t1_conv.parent.is_none(), "turn 1 fork must start fresh");
+    assert!(
+        t1_conv.owner.is_some(),
+        "turn 1 fork still has Anchor owner"
+    );
+}
+
+#[test]
+fn archive_while_busy_preserves_descendants_and_writes_passive_entries_to_archived_sender() {
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "sMid",
+                "agent",
+                json!({"name": "Mid", "task": "spawn leaf"}),
+            ),
+            Turn::say("Mid started."),
+            Turn::call("sLeaf", "agent", json!({"name": "Leaf", "task": "work"})),
+            call("midHold", "mid-work"),
+            call("leafHold", "leaf-work"),
+        ],
+    );
+    free_agent_and_codemode(&lab);
+    lab.say("go");
+
+    let all = agents_of(&lab, lab.chat().id(), false);
+    let mid = id_of(all.iter().find(|a| a.name == "Mid").unwrap());
+    let leaf = id_of(all.iter().find(|a| a.name == "Leaf").unwrap());
+    let leaf_hold = asking_task(&lab, leaf);
+
+    // Queue an extra follow-up on Mid while Mid is busy on midHold.
+    let queued_sub = lab
+        .machine
+        .run(
+            lab.agent
+                .conversation(mid)
+                .submit(Input::text("queued on mid")),
+        )
+        .unwrap();
+    lab.machine.work();
+
+    // Archive Mid while busy!
+    lab.model.add([
+        Turn::call(
+            "archMid",
+            "agent",
+            json!({"action": "stop", "name": "Mid", "archive": true}),
+        ),
+        Turn::say("Mid archived."),
+    ]);
+    lab.say("archive mid");
+
+    // Mid's queued submission was withdrawn; Mid's name is free; Leaf is STILL alive and asking!
+    let settled_q = lab
+        .machine
+        .run(lab.agent.conversation(mid).wait_for(queued_sub))
+        .unwrap();
+    assert!(matches!(
+        settled_q.progress,
+        attnx_kernel::SubmissionProgress::Input(attnx_kernel::InputProgress::Unanswered { .. })
+    ));
+    assert_eq!(asking_task(&lab, leaf), leaf_hold);
+
+    // Now allow Leaf -> Leaf finishes and reports to archived Mid.
+    // Mid must receive a PASSIVE entry WITHOUT starting a run!
+    lab.model
+        .add([Turn::say("Leaf completed after Mid archived.")]);
+    allow_on(&lab, leaf, leaf_hold);
+
+    let mid_live = lab
+        .machine
+        .run(lab.agent.conversation(mid).watch().next())
+        .unwrap()
+        .unwrap_or_default();
+    assert!(mid_live.run.is_none(), "archived Mid must NOT be woken");
+    let mid_entries = lab
+        .machine
+        .run(lab.agent.conversation(mid).entries(None))
+        .unwrap();
+    assert!(
+        mid_entries.iter().any(|e| e.kind == "agent-report"
+            && format!("{e:?}").contains("Leaf completed after Mid archived.")),
+        "expected passive agent-report entry on archived Mid: {mid_entries:?}"
+    );
+}
+
+#[test]
+fn anchor_orphan_sweep_aborts_unregistered_anchor_on_open() {
+    let lab = Lab::with(with_agents, []);
+    // Simulate a crash that left an Anchor task + owned conversation with NO Registry row.
+    let (orphan_anchor, orphan_conv) = lab
+        .machine
+        .run(lab.agent.session().commit(async |tx| {
+            // Create a raw task of kind "anchor" by creating an unowned Anchor via a tiny helper?
+            // Better: spawn a real agent, then delete its Registry row (simulating a torn crash
+            // before registration) and reopen!
+            let _ = tx;
+            Ok::<_, SessionError>(())
+        }))
+        .map(|()| (TaskId(0), ConversationId(0)))
+        .unwrap();
+    let _ = (orphan_anchor, orphan_conv);
+
+    // Spawn a real agent in Deferred binding mode so its Anchor is in Completing and Carrier is in Bind.
+    let lab = Lab::with(
+        with_deferred_agents,
+        [Turn::call(
+            "s1",
+            "agent",
+            json!({"name": "OrphanMe", "task": "never runs"}),
+        )],
+    );
+    free_all(&lab);
+    lab.say("spawn deferred");
+    let pending = lab
+        .machine
+        .run(lab.agent.pending_bindings(lab.chat().id()))
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let orphan_conv = pending[0].agent;
+    let reg = lab
+        .machine
+        .run(lab.agent.session().snapshot::<Registry>(lab.chat().id()))
+        .unwrap()
+        .unwrap();
+    let anchor_id = reg.agents[&orphan_conv].anchor;
+
+    // Remove the Registry entry (simulating a crash between Anchor creation and registration).
+    lab.machine
+        .run(lab.agent.session().commit(async |tx| {
+            tx.doc(lab.chat().id(), Registry::default)
+                .await?
+                .agents
+                .remove(&orphan_conv);
+            Ok::<_, SessionError>(())
+        }))
+        .unwrap();
+
+    // Crash and reopen -> Agent::open sweeps orphan Anchor automatically!
+    let lab = lab.crash([]);
+    lab.machine.work();
+
+    let anchor_rec = lab
+        .machine
+        .run(lab.agent.session().read(move |r| r.task(anchor_id)))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        anchor_rec.state.status(),
+        TaskStatus::Terminal,
+        "orphan anchor should be swept and terminated on open: {anchor_rec:?}"
+    );
+    // Its child Carrier must also be terminated.
+    let live_carriers = lab
+        .machine
+        .run(lab.agent.session().read(|r| {
+            r.scan_tasks(
+                TaskQuery {
+                    kind: Some("carrier".into()),
+                    status: Some(TaskStatus::Sleeping),
+                    ..TaskQuery::default()
+                },
+                10,
+                None,
+            )
+        }))
+        .unwrap()
+        .items;
+    assert!(live_carriers.is_empty());
+}
+
+#[test]
+fn fork_retirement_rejects_owned_root_and_retires_old_family_without_waking() {
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::say("Turn 1 answer."),
+            Turn::call("s1", "agent", json!({"name": "OldWorker", "task": "hold"})),
+            Turn::say("Spawned OldWorker."),
+            call("c1", "old-hold"),
+        ],
+    );
+    free_agent_and_codemode(&lab);
+    lab.say("first turn");
+    let fork_at = lab.entries().last().unwrap().id;
+    lab.say("second turn");
+
+    let old_child = id_of(&agents_of(&lab, lab.chat().id(), false)[0]);
+    let old_hold = asking_task(&lab, old_child);
+
+    // Owned child CANNOT be opened as root via stop_others().
+    let err = lab
+        .machine
+        .run(lab.agent.conversation(old_child).stop_others())
+        .unwrap_err();
+    assert!(err.to_string().contains("owned subagent"));
+
+    // Fork main at `fork_at` to create a new root branch R2, then switch to R2 via `R2.stop_others()`.
+    let r2 = lab.machine.run(lab.chat().fork(fork_at)).unwrap();
+    lab.machine.run(r2.stop_others()).unwrap();
+    lab.machine.work();
+
+    // Old family's hold is retired (deciding it returns Closed), and old root's Registry is retired!
+    assert_eq!(
+        lab.machine
+            .run(
+                lab.agent
+                    .conversation(old_child)
+                    .decide(old_hold, Decision::Allow)
+            )
+            .unwrap(),
+        Delivery::Closed
+    );
+    let old_reg = lab
+        .machine
+        .run(lab.agent.session().snapshot::<Registry>(lab.chat().id()))
+        .unwrap()
+        .unwrap();
+    assert!(old_reg.retired);
+    // New root R2 starts with an empty family and can spawn cleanly!
+    assert!(agents_of(&lab, r2.id(), true).is_empty());
+}
+
+#[test]
+fn whole_family_session_close_and_clean_resume_recovery() {
+    // Matches pause.diff: grandchild hold + queued follow-up on main -> Session::close() ->
+    // reopen + stop_others() -> hold preserved, follow-up deduplicated, finishes cleanly once!
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "s1",
+                "agent",
+                json!({"name": "Replay checker", "task": "check", "wait": true}),
+            ),
+            Turn::call(
+                "s2",
+                "agent",
+                json!({"name": "Crash probe", "task": "probe", "wait": true}),
+            ),
+            call("c1", "permission"),
+        ],
+    );
+    free_agent_and_codemode(&lab);
+    lab.say("start tree");
+
+    let all = agents_of(&lab, lab.chat().id(), false);
+    let mid = id_of(all.iter().find(|a| a.name == "Replay checker").unwrap());
+    let leaf = id_of(all.iter().find(|a| a.name == "Crash probe").unwrap());
+    let approval = asking_task(&lab, leaf);
+
+    let next = Input::text("later question").request_id("later");
+    let ticket = lab.machine.run(lab.chat().submit(next.clone())).unwrap();
+    lab.machine.work();
+    assert_eq!(asking_task(&lab, leaf), approval);
+
+    // Close the whole family cleanly.
+    lab.machine.run(lab.agent.session().close()).unwrap();
+    lab.machine.work();
+    assert!(
+        lab.machine
+            .run(lab.chat().submit(Input::text("closed")))
+            .is_err()
+    );
+    assert!(
+        lab.machine
+            .run(
+                lab.agent
+                    .conversation(leaf)
+                    .decide(approval, Decision::Allow)
+            )
+            .is_err()
+    );
+    assert!(lab.record.tools.borrow().is_empty());
+
+    // Reopen and resume whole family.
+    let lab = lab.crash([
+        Turn::say("safe after crash"),
+        Turn::say("replay tested"),
+        Turn::say("summary"),
+        Turn::say("follow-up"),
+    ]);
+    lab.machine.run(lab.chat().stop_others()).unwrap();
+    lab.machine.work();
+    assert_eq!(asking_task(&lab, leaf), approval);
+    assert_eq!(lab.machine.run(lab.chat().submit(next)).unwrap(), ticket);
+    assert!(lab.record.tools.borrow().is_empty());
+
+    allow_on(&lab, leaf, approval);
+    assert_eq!(
+        history(&lab, leaf).last().unwrap(),
+        "model safe after crash"
+    );
+    assert_eq!(history(&lab, mid).last().unwrap(), "model replay tested");
+    assert_eq!(
+        lab.transcript()
+            .iter()
+            .filter(|s| s.as_str() == "user later question")
+            .count(),
+        1
+    );
+    assert_eq!(lab.transcript().last().unwrap(), "model follow-up");
+    assert_eq!(&*lab.record.tools.borrow(), &["permission began"]);
+
+    // Part 2: Closing during an in-flight nonrepeatable tool resumes the turn, NOT the effect!
+    let lab = Lab::with(
+        with_agents,
+        [
+            Turn::call(
+                "s",
+                "agent",
+                json!({"name": "Crash probe", "task": "check", "wait": true}),
+            ),
+            nap("test", "outside", 5000),
+        ],
+    );
+    free_agent_and_codemode(&lab);
+    lab.say("go");
+    let child = id_of(&agents_of(&lab, lab.chat().id(), false)[0]);
+    let approval = asking_task(&lab, child);
+    allow_on(&lab, child, approval);
+    assert_eq!(&*lab.record.tools.borrow(), &["outside began"]);
+
+    lab.machine.run(lab.agent.session().close()).unwrap();
+    lab.machine.work();
+
+    let lab = lab.crash([Turn::say("tool interrupted"), Turn::say("understood")]);
+    lab.machine.run(lab.chat().stop_others()).unwrap();
+    lab.machine.work();
+    let at_child = history(&lab, child);
+    assert_eq!(
+        lab.record
+            .tools
+            .borrow()
+            .iter()
+            .filter(|s| s.as_str() == "outside began")
+            .count(),
+        1
+    );
+    assert!(
+        at_child
+            .iter()
+            .any(|s| s.starts_with("tool#test error") && s.contains("interrupted"))
+    );
+    assert_eq!(at_child.last().unwrap(), "model tool interrupted");
+    assert_eq!(lab.transcript().last().unwrap(), "model understood");
+}
+
+#[test]
+fn deferred_binding_supports_idempotent_retry_conflict_rejection_refusal_and_crash_recovery() {
+    let lab = Lab::with(
+        with_deferred_agents,
+        [Turn::call(
+            "d1",
+            "agent",
+            json!({"name": "BoundChild", "task": "hello"}),
+        )
+        .and_call(
+            "d2",
+            "agent",
+            json!({"name": "RefusedChild", "task": "nope"}),
+        )],
+    );
+    free_all(&lab);
+    lab.say("spawn two");
+
+    let pending = lab
+        .machine
+        .run(lab.agent.pending_bindings(lab.chat().id()))
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+
+    // Crash BEFORE binding settles -> both pending bindings survive reopen!
+    let lab = lab.crash([
+        Turn::say("BoundChild ran after binding."),
+        Turn::say("Main finished spawn turn."),
+        Turn::say("Main got BoundChild report."),
+    ]);
+    lab.machine.run(lab.chat().stop_others()).unwrap();
+    lab.machine.work();
+
+    let pending = lab
+        .machine
+        .run(lab.agent.pending_bindings(lab.chat().id()))
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+    let b1 = pending.iter().find(|p| p.name == "BoundChild").unwrap();
+    let b2 = pending.iter().find(|p| p.name == "RefusedChild").unwrap();
+
+    // Bind b1, retry with same identity (idempotent), then try conflicting identity (rejected!).
+    let decision1 = BindDecision::Bound {
+        session: Some("chat-1".into()),
+        anchor: Some("anchor-1".into()),
+    };
+    assert_eq!(
+        lab.machine
+            .run(
+                lab.agent
+                    .bind_agent(b1.root, b1.agent, &b1.request, decision1.clone())
+            )
+            .unwrap(),
+        BindOutcome::Applied
+    );
+    assert_eq!(
+        lab.machine
+            .run(
+                lab.agent
+                    .bind_agent(b1.root, b1.agent, &b1.request, decision1)
+            )
+            .unwrap(),
+        BindOutcome::AlreadyApplied
+    );
+    assert!(
+        lab.machine
+            .run(lab.agent.bind_agent(
+                b1.root,
+                b1.agent,
+                &b1.request,
+                BindDecision::Bound {
+                    session: Some("chat-OTHER".into()),
+                    anchor: None,
+                }
+            ))
+            .is_err()
+    );
+
+    // Refuse b2 -> settles d2 as failed, aborts b2's Anchor/Carrier cleanly, and frees its name!
+    assert_eq!(
+        lab.machine
+            .run(lab.agent.bind_agent(
+                b2.root,
+                b2.agent,
+                &b2.request,
+                BindDecision::Refused {
+                    reason: "profile quota exceeded".into(),
+                }
+            ))
+            .unwrap(),
+        BindOutcome::Applied
+    );
+    lab.machine.work();
+
+    let tx = lab.transcript();
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#d1 ") && l.contains("\"name\":\"BoundChild\""))
+    );
+    assert!(
+        tx.iter()
+            .any(|l| l.starts_with("tool#d2 error") && l.contains("profile quota exceeded"))
+    );
+    assert!(
+        tx.iter()
+            .any(|l| l.contains("BoundChild ran after binding."))
+    );
+    // RefusedChild is not listed in active agents.
+    let active = agents_of(&lab, lab.chat().id(), false);
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].name, "BoundChild");
+}

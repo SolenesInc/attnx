@@ -8,6 +8,10 @@ use attnx_kernel::{
 use attnx_models::Part;
 use attnx_telemetry::{Event, ToolCallEnd};
 
+use crate::agents::{
+    self, AgentAnswer, AgentSummary, Anchor, BindDecision, BindOutcome, Carrier, PendingBinding,
+    Registry,
+};
 use crate::ahead::Summary;
 use crate::beside::{self, Beside};
 use crate::compaction::Compaction;
@@ -88,7 +92,10 @@ impl Agent {
             .with(Generation(host.clone()))
             .with(Compaction(host.clone()))
             .with(Summary(host.clone()))
-            .with(ToolTask(host.clone()));
+            .with(ToolTask(host.clone()))
+            .with(Anchor)
+            .with(Carrier(host.clone()));
+        agents::sweep_orphan_anchors(&session).await?;
         Ok(Agent {
             runner: Runner::new(session.clone(), tasks),
             session,
@@ -124,6 +131,68 @@ impl Agent {
     pub fn conversation(&self, id: ConversationId) -> Conversation {
         let agent = self.clone();
         Conversation { agent, id }
+    }
+
+    /// Lists all subagents registered under `root`.
+    pub async fn agents(
+        &self,
+        root: ConversationId,
+        include_archived: bool,
+    ) -> Result<Vec<AgentSummary>, SessionError> {
+        agents::list_all(&self.session, &self.host, root, include_archived).await
+    }
+
+    /// Reads the immediate current or latest answer of `target` without waiting.
+    pub async fn agent_answer(&self, target: ConversationId) -> Result<AgentAnswer, SessionError> {
+        agents::answer_of(&self.session, target).await
+    }
+
+    /// Lists spawned subagents under `root` awaiting external identity binding.
+    pub async fn pending_bindings(
+        &self,
+        root: ConversationId,
+    ) -> Result<Vec<PendingBinding>, SessionError> {
+        agents::pending_bindings(&self.session, root).await
+    }
+
+    /// Applies an external identity binding decision for a deferred spawn.
+    pub async fn bind_agent(
+        &self,
+        root: ConversationId,
+        agent: ConversationId,
+        request: &str,
+        decision: BindDecision,
+    ) -> Result<BindOutcome, SessionError> {
+        agents::bind_agent(&self.session, root, agent, request, decision).await
+    }
+
+    /// Watches the family `Registry` of `root` for membership, archive, and binding updates.
+    pub fn watch_registry(&self, root: ConversationId) -> Watch<Registry> {
+        self.session.watch(root)
+    }
+
+    /// Archives `target` under `root`, stopping its active turn and withdrawing queued work.
+    pub async fn archive_agent(
+        &self,
+        root: ConversationId,
+        target: ConversationId,
+    ) -> Result<AgentSummary, SessionError> {
+        agents::archive_agent(&self.session, &self.host, root, target).await
+    }
+
+    /// Restores an archived agent under `root`, optionally renaming it to a free active name.
+    pub async fn restore_agent(
+        &self,
+        root: ConversationId,
+        target: ConversationId,
+        name: Option<String>,
+    ) -> Result<AgentSummary, SessionError> {
+        agents::restore_agent(&self.session, &self.host, root, target, name).await
+    }
+
+    /// Sweeps any live `Anchor` tasks that have no registered conversation row in their root's `Registry`.
+    pub async fn sweep_orphan_anchors(&self) -> Result<Vec<TaskId>, SessionError> {
+        agents::sweep_orphan_anchors(&self.session).await
     }
 }
 
@@ -215,9 +284,11 @@ impl Conversation {
                 progress: SubmissionProgress::Continue(ContinueProgress::Placed),
             };
             let id = tx.create_submission(submission).await?;
-            let mut inputs = runs::place_messages(tx, self.id).await?;
+            let placed = runs::place_messages(tx, self.id).await?;
+            let first = placed.iter().map(|(_, entry)| *entry).min();
+            let mut inputs: Vec<SubmissionId> = placed.into_iter().map(|(id, _)| id).collect();
             inputs.push(id);
-            runs::start(tx, self.id, inputs).await?;
+            runs::start(tx, self.id, inputs, first).await?;
             Ok(id)
         });
         let id = id.await?;
@@ -235,10 +306,18 @@ impl Conversation {
     }
 
     /// Decides whether a call runs that waits for it. The slot in `Live::tools` names its task. Only
-    /// the first decision counts, also after a crash.
+    /// the first decision counts, also after a crash. Refuses tasks owned by another conversation.
     pub async fn decide(&self, call: TaskId, decision: Decision) -> Result<Delivery, SessionError> {
         self.session()
-            .commit(async |tx| tx.signal(call, Decision::KEY, &decision).await)
+            .commit(async |tx| {
+                let Some(task) = tx.task(call).await? else {
+                    return Ok(Delivery::NotFound);
+                };
+                if task.conversation_id != self.id {
+                    return Ok(Delivery::Closed);
+                }
+                tx.signal(call, Decision::KEY, &decision).await
+            })
             .await
     }
 
@@ -275,19 +354,42 @@ impl Conversation {
         Ok(self.agent.conversation(fork.await?))
     }
 
-    /// Stops all work of the session's other conversations, also what goes on in the background, and
-    /// takes back the messages that wait there. Without this, the runner goes on with them too.
+    /// Stops all work of the session's other root families, also what goes on in the background,
+    /// and takes back the messages that wait there. Preserves this root conversation and all
+    /// subagents owned beneath it. Refuses to run on an owned subagent conversation.
     pub async fn stop_others(&self) -> Result<(), SessionError> {
         self.session()
             .commit(async |tx| {
+                if tx
+                    .conversation(self.id)
+                    .await?
+                    .and_then(|c| c.owner)
+                    .is_some()
+                {
+                    return Err(SessionError::Rejected(format!(
+                        "conversation {} is an owned subagent and cannot be opened as root",
+                        self.id
+                    )));
+                }
+                if let Some(reg) = tx.existing_doc::<Registry>(self.id).await? {
+                    reg.retired = false;
+                }
+                let mut retired_roots = std::collections::BTreeSet::new();
                 for id in tx.conversations_at_work() {
-                    if id == self.id {
+                    let root = agents::root_of_tx(tx, id).await?;
+                    if root == self.id {
                         continue;
                     }
+                    retired_roots.insert(root);
                     self.agent.conversation(id).stop(tx, true).await?;
                     let live = tx.doc(id, Live::default).await?;
                     for call in std::mem::take(&mut live.background) {
                         runs::tell_gone(tx, id, call, ToolCallEnd::Aborted).await?;
+                    }
+                }
+                for root in retired_roots {
+                    if let Some(reg) = tx.existing_doc::<Registry>(root).await? {
+                        reg.retired = true;
                     }
                 }
                 Ok(())
@@ -351,8 +453,10 @@ impl Conversation {
     }
 
     async fn stop(&self, tx: &mut Tx<'_>, background: bool) -> Result<Vec<Queued>, SessionError> {
+        agents::record_stop(tx, self.id).await?;
         tx.abort_conversation(self.id, background);
-        let is_asked = |item: &Queued| !matches!(item.ask, Ask::Hear { .. });
+        let is_asked =
+            |item: &Queued| !matches!(item.ask, Ask::Hear { .. } | Ask::Agent { report: true, .. });
         self.withdraw_from(tx, "aborted", is_asked).await
     }
 

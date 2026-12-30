@@ -23,7 +23,7 @@ Nothing in attnx needs these yet:
 | `ownedTasks()`, `outcomes()` and `abortOwned()` for a task that runs | A task needs to find or stop its own work by other means than its checkpoint |
 | The `t` and `m` changes, which cut a string's start and reorder a list | A comparison of two values is slow or large without them |
 | Definitions that change while a session is open (`§5.1`) | A host loads extensions while it runs. Until then it opens the session again |
-| Extensions and the hooks of a run: `onYield`, `afterTools`, `afterRun` (`§8`) | A host wants to change what a run does, not only to give it tools and instructions |
+| Extensions and the hooks of a run: `onYield`, `afterTools`, `afterRun` (`§8`) | A host wants to change what a run does, not only to give it tools and instructions. Structured subagent `reply` termination (`ReplyGiven`) is built into the generation loop directly |
 | `reset`, handoff, and edits of the context | A host wants to change what the model sees other than by a summary |
 | The hook of a compaction, and settings for when it starts and how much it keeps | A host wants to write the summary itself, or a model needs other numbers |
 | Writes, which are entries that wait for the end of a run, and entries that only people see | A host has something to add that is not a message |
@@ -134,6 +134,19 @@ Code mode (`§7.6`):
 | Tool lookup and return formatting | `Proxy` over exact and unambiguous normalized names (throws close-match `TypeError` on unknown tools); compact JSON | Non-enumerable unambiguous casing/separator aliases (including `__`-preserving MCP variants, excluding `Object.prototype`, `then`, `toJSON`, `__proto__`) on `tools` because PsychoScript has no `Proxy` (unknown tools evaluate to `undefined`); compact `JSON.stringify` for non-string return values |
 | The tools in the prompt | Declared in TypeScript | Listed once, as the tools that the model can also call itself |
 | Values kept across programs (`store` / `load`) | 256 KiB per value and 1 MiB total counted in UTF-16 characters; accepts empty keys and `JSON.stringify` coercions; checks the total limit only inside each program | The same limits counted in serialized UTF-8 bytes; rejects empty keys, non-finite numbers, non-plain objects, and `undefined` array elements; re-checks the 1 MiB total at settle time across parallel programs |
+
+Subagents (compared with Pi Roam's `plugins/subagents`):
+
+| What | Pi Roam | attnx |
+| --- | --- | --- |
+| Tool surface | Separate code-mode-only tools under a namespace | One `agent` tool usable directly and as `tools.agent` in code mode (unadvertised in the CLI until protocol 2 wires it) |
+| Recursion and authority | Only `main` spawns, updates, or stops subagents | Recursive spawning (`main -> child -> grandchild`). Any agent manages its direct children, messages direct children and active siblings, and sends one-way steering messages to `parent` or `main` |
+| Tool narrowing | Non-empty allowlists automatically keep code mode and subagent messaging tools; `[]` drops them and keeps `reply` | Requested `tools` are intersected dynamically with every ancestor's allowlist at prompts, code mode, and dispatch (including after approval). `[]` grants no ordinary tools, omits code mode and `agent`, and keeps `reply` when `schema` is set |
+| Ownership and binding | `Anchor` background task + 5-phase `Carrier`, with registry rows on the external Agent DO | The same `Anchor` + `Carrier` split and orphan `Anchor` sweep on open, with a root-conversation `Registry` document and an explicit `AgentBinding` (`Immediate` or `Deferred`) so a host can bind external session identities before first delivery |
+| Delivery deduplication and stops | `DeliveredDoc`, `StopsDoc`, and `Quiet` signal on active run carriers | The same, plus pre-marking waited deliveries when a run settles so a detached carrier polled before a waited carrier on the same run never duplicates the answer |
+| Context forks | Cuts at `Live.run.first - 1` (fresh when turn 1 has no prior entry) and warns when model or tools differ | The same, keeping `Store` `AsOf(fork_point)` and `Anchor` ownership on the fork |
+| Structured `reply` | Per-conversation `reply` tool with `ReplyGiven` `afterTools` termination and one corrective turn | The same, compiling Draft 2020-12 object schemas locally via `jsonschema` with external `$ref` resolution disabled before submission |
+| Model, credential, and effort checks | Checks `models.getModel` at spawn and `Carrier` setup | Checks model presence, `Provider::available()` credentials, and `Model::efforts` at spawn, update, and `Carrier` setup. Inherited effort unsupported by a chosen model falls back to the model's default; an explicit unsupported effort is rejected |
 
 The engine is a fork of PsychoScript 0.10.3, `SolenesInc/psychoscript`. The release collects garbage by
 the number of values, so a loop that made and dropped 1 MB of text each turn passed 16 GB. The fork

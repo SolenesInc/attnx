@@ -13,6 +13,7 @@ attnx-models.workspace = true
 attnx-telemetry.workspace = true
 futures.workspace = true
 indexmap.workspace = true
+jsonschema.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

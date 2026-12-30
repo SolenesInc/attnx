@@ -1,4 +1,5 @@
 mod agent;
+mod agents;
 mod ahead;
 mod beside;
 mod calls;
@@ -8,11 +9,16 @@ mod documents;
 mod generation;
 mod host;
 mod progress;
+mod reply;
 mod runs;
 mod tail;
 mod tool;
 
 pub use agent::{Agent, Compact, Conversation, Input};
+pub use agents::{
+    AGENT_TOOL, AgentAnswer, AgentBinding, AgentBindingState, AgentRecord, AgentState,
+    AgentSummary, AgentTool, BindDecision, BindOutcome, PendingBinding, Registry,
+};
 pub use beside::Beside;
 pub use calls::{Calls, Heard};
 pub use documents::{
@@ -22,5 +28,6 @@ pub use documents::{
     Totals,
 };
 pub use host::{Host, Offer, Section, SectionText, Skill, SkillList};
+pub use reply::REPLY_TOOL;
 pub use tail::{MAX_BYTES, MAX_LINES, PROGRAM_MAX_BYTES, Tail};
 pub use tool::{Call, Found, NestedCall, Tool, ToolError, ToolOutput};

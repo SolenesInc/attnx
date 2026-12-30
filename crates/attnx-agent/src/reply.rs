@@ -1,0 +1,155 @@
+//! Structured reply schema validation, per-conversation `reply` tool, and round termination.
+
+use attnx_kernel::delta::Op;
+use attnx_kernel::{
+    ConversationId, Document, EntryId, EntryQuery, History, LatestFork, Place, ScanOrder, Session,
+    SessionError, Tx,
+};
+use attnx_models::{Message, ToolSpec};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::documents::Slot;
+
+/// The tool name reserved for structured one-shot / waited replies.
+pub const REPLY_TOOL: &str = "reply";
+
+/// Corrective prompt sent once when a schema-constrained agent ends its first run without calling `reply`.
+pub(crate) const ASK_REPLY: &str =
+    "Call the reply tool with your result; your answer must be its arguments.";
+
+/// Frozen reply JSON Schema for a conversation. A fork starts without one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ReplyDoc {
+    pub schema: Value,
+}
+
+impl Document for ReplyDoc {
+    const KIND: &'static str = "reply";
+    const VERSION: u32 = 1;
+    type Of = ConversationId;
+
+    fn place(of: ConversationId) -> Place {
+        Place::conversation(of, History::Latest(LatestFork::Initial))
+    }
+
+    fn checkpoint(&self, _: &[Op], _: usize) -> bool {
+        true
+    }
+}
+
+/// Validates and compiles a reply JSON Schema (Draft 2020-12, external resolution disabled).
+pub(crate) fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, String> {
+    if !schema.is_object() || schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Err("`schema` must be a JSON Schema of an object (`type: \"object\"`).".into());
+    }
+    jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .build(schema)
+        .map_err(|error| format!("Invalid reply schema: {error}"))
+}
+
+/// Validates arguments passed to `reply` against the conversation's frozen schema.
+pub(crate) fn validate_reply(schema: &Value, args: &Map<String, Value>) -> Result<Value, String> {
+    let validator = compile_schema(schema)?;
+    let value = Value::Object(args.clone());
+    if let Err(error) = validator.validate(&value) {
+        let path = error.instance_path().to_string();
+        let where_text = if path.is_empty() {
+            String::new()
+        } else {
+            format!(" at {path}")
+        };
+        return Err(format!("Reply did not match schema{where_text}: {error}"));
+    }
+    Ok(value)
+}
+
+/// The `reply` tool specification advertised to a conversation with a frozen schema.
+pub(crate) fn reply_spec(schema: Value) -> ToolSpec {
+    ToolSpec {
+        name: REPLY_TOOL.into(),
+        description: "Return your structured result to the caller in the requested JSON shape and \
+                      end this turn after the current tool round. Call it once when you have the \
+                      answer."
+            .into(),
+        parameters: schema,
+    }
+}
+
+/// Extracts the validated `reply` payload stored in `toolResult.details` immediately after `answer`.
+/// Never parses assistant prose.
+pub(crate) async fn reply_of(
+    session: &Session,
+    conversation: ConversationId,
+    answer: EntryId,
+    message: &Message,
+) -> Result<Option<Value>, SessionError> {
+    let Message::Assistant(assistant) = message else {
+        return Ok(None);
+    };
+    let calls: Vec<_> = assistant.tool_calls().collect();
+    if !calls.iter().any(|call| call.name == REPLY_TOOL) {
+        return Ok(None);
+    }
+    let limit = calls.len().saturating_add(1);
+    let query = EntryQuery {
+        conversation,
+        oldest: Some(answer),
+        newest: None,
+        order: Some(ScanOrder::Ascending),
+    };
+    let page = session
+        .read(move |records| records.scan_entries(query, limit, None))
+        .await?;
+    for entry in page.items {
+        let Some(first) = entry.model.and_then(|mut m| m.drain(..).next()) else {
+            continue;
+        };
+        if let Ok(Message::ToolResult(result)) = serde_json::from_value::<Message>(first)
+            && result.tool_name == REPLY_TOOL
+            && !result.is_error
+            && let Some(reply) = result
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reply"))
+            && reply.is_object()
+        {
+            return Ok(Some(reply.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether any tool call in the just-completed round was a valid `reply` call (`ReplyGiven`).
+pub(crate) async fn round_has_valid_reply(
+    tx: &Tx<'_>,
+    slots: &[Slot],
+) -> Result<bool, SessionError> {
+    for slot in slots {
+        if slot.name != REPLY_TOOL {
+            continue;
+        }
+        let Some(entry_id) = slot.entry else {
+            continue;
+        };
+        let Some(entry) = tx.entry(entry_id).await? else {
+            continue;
+        };
+        let Some(first) = entry.model.and_then(|mut m| m.drain(..).next()) else {
+            continue;
+        };
+        if let Ok(Message::ToolResult(result)) = serde_json::from_value::<Message>(first)
+            && result.tool_name == REPLY_TOOL
+            && !result.is_error
+            && result
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reply"))
+                .is_some_and(Value::is_object)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}

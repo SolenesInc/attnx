@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use attnx_kernel::ConversationId;
+use attnx_kernel::{ConversationId, Session, SessionError};
 use attnx_models::{AssistantMessage, Billing, Model, Provider, Setup, StopReason, ToolSpec};
 use attnx_telemetry::{Event, ModelCallEnd, Telemetry};
 use futures::FutureExt;
@@ -8,6 +8,7 @@ use futures::future::{LocalBoxFuture, join_all, ready};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+use crate::agents::{self, AgentBinding, AgentTool};
 use crate::documents::{ModelRef, RunReport, Settings};
 use crate::tool::Tool;
 
@@ -19,6 +20,13 @@ pub struct Host {
     pub(crate) sections: Vec<Section>,
     pub(crate) skills: Option<SkillFinder>,
     pub(crate) telemetry: Telemetry,
+    pub(crate) agent_binding: AgentBinding,
+}
+
+/// Validated model and effort resolved for a subagent.
+pub(crate) struct ResolvedModel {
+    pub model: ModelRef,
+    pub effort: Option<String>,
 }
 
 type SkillFinder = Box<dyn Fn(&Settings) -> SkillList>;
@@ -107,6 +115,12 @@ impl Host {
         Host { telemetry, ..self }
     }
 
+    /// Exposes the `agent` tool on this host with the chosen binding mode.
+    pub fn with_agents(mut self, binding: AgentBinding) -> Self {
+        self.agent_binding = binding;
+        self.tool(AgentTool)
+    }
+
     /// The models that a person can choose from.
     pub fn models(&self) -> Vec<Offer> {
         let of = |provider: &Rc<dyn Provider>| {
@@ -127,20 +141,98 @@ impl Host {
         }
     }
 
-    pub(crate) async fn setup(&self, settings: &Settings) -> Setup {
+    pub(crate) async fn setup_for(
+        &self,
+        session: &Session,
+        conversation: ConversationId,
+        settings: &Settings,
+    ) -> Result<Setup, SessionError> {
         let names = self.sections.iter().map(|section| section.name.clone());
         let texts = self.sections.iter().map(|section| (section.text)(settings));
         let sections = names.zip(join_all(texts).await);
         let instructions = settings.instructions.clone().unwrap_or_default();
         let sections = sections.chain([("instructions".into(), instructions)]);
         let sections = sections.filter(|(_, text)| !text.is_empty());
-        let tools = self.tools.iter();
-        Setup {
+        let allowed = agents::effective_tools_for_session(session, self, conversation).await?;
+        Ok(Setup {
             sections: sections.collect(),
-            tools: tools
-                .map(|(name, (spec, _))| (name.clone(), spec.clone()))
+            tools: allowed
+                .into_iter()
+                .map(|spec| (spec.name.clone(), spec))
                 .collect(),
-        }
+        })
+    }
+
+    /// Validates a requested or inherited model, provider credentials (`available()`), and effort
+    /// against `Model::efforts`. Inherited effort that the chosen model does not support falls back
+    /// to the chosen model's default (`None`); an explicit unsupported effort is rejected.
+    pub(crate) fn validate_model_choice(
+        &self,
+        requested_model: Option<&ModelRef>,
+        parent_model: Option<&ModelRef>,
+        requested_effort: Option<&str>,
+        parent_effort: Option<&str>,
+    ) -> Result<ResolvedModel, String> {
+        let model_ref = requested_model
+            .or(parent_model)
+            .ok_or_else(|| "No model is configured.".to_owned())?;
+        let provider = self
+            .providers
+            .iter()
+            .find(|service| service.name() == model_ref.provider)
+            .ok_or_else(|| {
+                format!(
+                    "Provider {:?} is not configured for model {}.",
+                    model_ref.provider, model_ref.model
+                )
+            })?;
+        provider
+            .available()
+            .map_err(|why| format!("Provider {:?} is unavailable: {why}", model_ref.provider))?;
+        let models = provider.models();
+        let spec = models
+            .iter()
+            .find(|m| m.id == model_ref.model)
+            .ok_or_else(|| {
+                format!(
+                    "Model {} is not offered by provider {:?}.",
+                    model_ref, model_ref.provider
+                )
+            })?;
+        let effort = match requested_effort {
+            Some(explicit) => {
+                if !spec.efforts.iter().any(|e| e == explicit) {
+                    let supported = if spec.efforts.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        spec.efforts.join(", ")
+                    };
+                    return Err(format!(
+                        "Effort {explicit:?} is not supported by {model_ref} (supported: {supported})."
+                    ));
+                }
+                Some(explicit.to_owned())
+            }
+            None => parent_effort
+                .filter(|inherited| spec.efforts.iter().any(|e| e == inherited))
+                .map(str::to_owned),
+        };
+        Ok(ResolvedModel {
+            model: model_ref.clone(),
+            effort,
+        })
+    }
+
+    /// Validates the frozen model, provider credentials, and effort stored in `settings` before
+    /// dispatching a carrier request.
+    pub(crate) fn validate_settings_model(&self, settings: &Settings) -> Result<(), String> {
+        self.validate_model_choice(
+            settings.model.as_ref(),
+            None,
+            settings.effort.as_deref(),
+            None,
+        )
+        .map(drop)
     }
 
     /// The model that the conversation works with, and who offers it, or why there is none.

@@ -256,8 +256,16 @@ impl Task for Summary {
         let question = [compaction::task(&context), beside::NO_TOOLS];
         let question = question.map(Part::text).into();
         let messages = context.messages();
-        let mut request =
-            beside::request(&self.0, session, &settings, model.1, messages, question).await;
+        let mut request = beside::request(
+            &self.0,
+            session,
+            conversation,
+            &settings,
+            model.1,
+            messages,
+            question,
+        )
+        .await?;
         let said = beside::answer(&self.0, session, conversation, model, &mut request, attempt);
         let Said { answer, spent } = said.await;
         let error = match answer {

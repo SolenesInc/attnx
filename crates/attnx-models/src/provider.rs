@@ -21,6 +21,11 @@ pub trait Provider {
     /// another one.
     fn models(&self) -> Vec<Model>;
 
+    /// Whether this provider currently has credentials configured to answer requests.
+    fn available(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Also for a model in a saved conversation that is no longer offered.
     fn compact_at(&self, id: &str) -> Option<u64> {
         self.models()
@@ -46,6 +51,10 @@ impl<P: Provider + ?Sized> Provider for Rc<P> {
 
     fn models(&self) -> Vec<Model> {
         (**self).models()
+    }
+
+    fn available(&self) -> Result<(), String> {
+        (**self).available()
     }
 
     fn compact_at(&self, id: &str) -> Option<u64> {

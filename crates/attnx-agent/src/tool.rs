@@ -12,12 +12,14 @@ use futures::FutureExt;
 use futures::future::{Either, LocalBoxFuture, ready, select};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::agents::{self, AGENT_TOOL, AgentToolStep};
 use crate::calls::{Calls, stop_calls_of};
 use crate::documents::{Ask, BackgroundCall, Decision, Live, Note, Settings, SlotStatus, Store};
 use crate::host::Host;
 use crate::progress::show_while;
+use crate::reply::{self, REPLY_TOOL, ReplyDoc};
 use crate::runs;
 use crate::tail::Tail;
 
@@ -85,6 +87,7 @@ pub struct Call<'a> {
     pub(crate) run: &'a Run<ToolTask>,
     pub(crate) asked: &'a ToolCall,
     host: &'a Host,
+    allowed_tools: Vec<ToolSpec>,
     cwd: Option<String>,
     output: Growing<Tail>,
 }
@@ -161,10 +164,11 @@ impl From<SessionError> for ToolError {
 }
 
 impl<'a> Call<'a> {
-    /// The other tools of the agent.
+    /// The other tools allowed in this conversation.
     pub fn tools(&self) -> impl Iterator<Item = &ToolSpec> {
-        let specs = self.host.tools.values().map(|(spec, _)| spec);
-        specs.filter(|spec| spec.name != self.asked.name)
+        self.allowed_tools
+            .iter()
+            .filter(|spec| spec.name != self.asked.name && spec.name != REPLY_TOOL)
     }
 
     /// The calls that the tool makes itself, which it can do in one place only.
@@ -275,7 +279,7 @@ fn some_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value
     Value::deserialize(deserializer).map(Some)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "camelCase")]
 pub(crate) enum At {
     Call,
@@ -291,6 +295,19 @@ pub(crate) enum At {
     /// All calls that the tool made sleep, and so does it.
     Rest {
         calls: usize,
+    },
+    /// A waited `agent` call parked on its `Carrier` task.
+    AwaitAgent {
+        carrier: TaskId,
+        #[serde(default)]
+        has_schema: bool,
+    },
+    /// A detached `agent` spawn parked until external home identity binding settles.
+    AwaitBind {
+        root: ConversationId,
+        agent: ConversationId,
+        request: String,
+        started: Value,
     },
 }
 
@@ -357,14 +374,43 @@ impl Task for ToolTask {
 
     async fn run(&self, run: &Run<Self>, at: At) -> Result<(), TaskError> {
         let asked = asked(run).await?;
-        let tool = self.0.tool_named(&asked.name);
-        match (at, tool) {
-            (At::Call, None) => self.unavailable(run, &asked).await,
-            (At::Call, Some(tool)) => {
+        match at {
+            At::AwaitAgent {
+                carrier,
+                has_schema,
+            } => {
+                let output = agents::finish_await_agent(run, carrier, has_schema).await?;
+                self.settle(run, &asked, output, ToolCallEnd::Done, 0).await
+            }
+            At::AwaitBind { started, .. } => match agents::finish_await_bind(run, started).await? {
+                Ok(output) => self.settle(run, &asked, output, ToolCallEnd::Done, 0).await,
+                Err(ToolError::Failed(why)) => {
+                    self.settle(run, &asked, failure(why), ToolCallEnd::Failed, 0)
+                        .await
+                }
+                Err(ToolError::Arguments(why)) => {
+                    self.settle(run, &asked, failure(why), ToolCallEnd::InvalidArguments, 0)
+                        .await
+                }
+            },
+            At::Call => {
                 if let Some(why) = &asked.arguments_error {
                     let end = ToolCallEnd::InvalidArguments;
                     return self.settle(run, &asked, failure(why), end, 0).await;
                 }
+                if asked.name == REPLY_TOOL {
+                    return self.run_reply(run, &asked).await;
+                }
+                let allowed = agents::is_tool_allowed(
+                    run.session(),
+                    &self.0,
+                    run.conversation(),
+                    &asked.name,
+                )
+                .await?;
+                let Some(tool) = self.0.tool_named(&asked.name).filter(|_| allowed) else {
+                    return self.unavailable(run, &asked).await;
+                };
                 let settings = run.session().snapshot::<Settings>(run.conversation());
                 let free = settings.await?.and_then(|settings| settings.free_tools);
                 let is_decided = matches!(run.input(), ToolInput::Background { .. });
@@ -376,31 +422,46 @@ impl Task for ToolTask {
                     };
                     return enter(run, SlotStatus::Asking, ask).await;
                 }
+                if asked.name == AGENT_TOOL {
+                    return self.run_agent(run, &asked).await;
+                }
                 enter(run, SlotStatus::Running, Step::Go(At::Execute { calls: 0 })).await?;
                 self.execute(run, &asked, &**tool).await
             }
-            (At::Decide, tool) => match (run.signal(Decision::KEY).await?, tool) {
-                (Some(Signalled::Value(Decision::Allow)), Some(tool)) => {
+            At::Decide => match run.signal(Decision::KEY).await? {
+                Some(Signalled::Value(Decision::Allow)) => {
+                    let allowed = agents::is_tool_allowed(
+                        run.session(),
+                        &self.0,
+                        run.conversation(),
+                        &asked.name,
+                    )
+                    .await?;
+                    let Some(tool) = self.0.tool_named(&asked.name).filter(|_| allowed) else {
+                        return self.unavailable(run, &asked).await;
+                    };
+                    if asked.name == AGENT_TOOL {
+                        return self.run_agent(run, &asked).await;
+                    }
                     enter(run, SlotStatus::Running, Step::Go(At::Execute { calls: 0 })).await?;
                     self.execute(run, &asked, &**tool).await
                 }
-                (Some(Signalled::Value(Decision::Refuse { words })), _) => {
+                Some(Signalled::Value(Decision::Refuse { words })) => {
                     let end = ToolCallEnd::Refused;
                     self.settle(run, &asked, failure(words), end, 0).await
                 }
-                (_, None) => self.unavailable(run, &asked).await,
-                (None | Some(Signalled::Expired), _) => {
+                None | Some(Signalled::Expired) => {
                     Err(TaskError::new("nobody decided whether the call runs"))
                 }
             },
-            (At::Execute { .. }, _) => {
+            At::Execute { .. } => {
                 self.0.telemetry.emit(|| Event::Resumed {
                     conversation: run.conversation(),
                     what: Resumed::ToolCall,
                 });
                 self.go_on(run, &asked).await
             }
-            (At::Rest { calls }, _) => {
+            At::Rest { calls } => {
                 enter(run, SlotStatus::Running, Step::Go(At::Execute { calls })).await?;
                 self.go_on(run, &asked).await
             }
@@ -412,6 +473,10 @@ impl Task for ToolTask {
         let end = ToolCallEnd::Aborted;
         match at {
             At::Execute { .. } | At::Rest { .. } => self.cut_off(run, &asked, end).await,
+            At::AwaitAgent { .. } | At::AwaitBind { .. } => {
+                let output = failure(format!("{} was aborted while waiting.", asked.name));
+                self.settle(run, &asked, output, end, 0).await
+            }
             At::Call | At::Decide => {
                 let output = failure(format!("{} was aborted before it began.", asked.name));
                 self.settle(run, &asked, output, end, 0).await
@@ -454,9 +519,56 @@ impl ToolTask {
             .await
     }
 
+    async fn run_reply(&self, run: &Run<Self>, asked: &ToolCall) -> Result<(), TaskError> {
+        let Some(reply_doc) = run
+            .session()
+            .snapshot::<ReplyDoc>(run.conversation())
+            .await?
+        else {
+            return self.unavailable(run, asked).await;
+        };
+        match reply::validate_reply(&reply_doc.schema, &asked.arguments) {
+            Ok(validated) => {
+                let output = ToolOutput {
+                    content: vec![Part::text("Replied.")],
+                    details: Some(json!({ "reply": validated })),
+                    ..ToolOutput::default()
+                };
+                self.settle(run, asked, output, ToolCallEnd::Done, 0).await
+            }
+            Err(why) => {
+                self.settle(run, asked, failure(why), ToolCallEnd::InvalidArguments, 0)
+                    .await
+            }
+        }
+    }
+
+    async fn run_agent(&self, run: &Run<Self>, asked: &ToolCall) -> Result<(), TaskError> {
+        let began = run.session().now();
+        match agents::run_tool(&self.0, run, asked).await? {
+            AgentToolStep::Parked => Ok(()),
+            AgentToolStep::Immediate(ran) => {
+                let (output, end) = match *ran {
+                    Ok(output) if output.is_error => (output, ToolCallEnd::Failed),
+                    Ok(output) => (output, ToolCallEnd::Done),
+                    Err(ToolError::Failed(why)) => (failure(why), ToolCallEnd::Failed),
+                    Err(ToolError::Arguments(why)) => (
+                        failure(format!("The arguments of {} are wrong: {why}", asked.name)),
+                        ToolCallEnd::InvalidArguments,
+                    ),
+                };
+                let milliseconds = run.session().now().saturating_sub(began);
+                self.settle(run, asked, output, end, milliseconds).await
+            }
+        }
+    }
+
     /// Runs a tool again that had begun, when it can repeat.
     async fn go_on(&self, run: &Run<Self>, asked: &ToolCall) -> Result<(), TaskError> {
-        match self.0.tool_named(&asked.name) {
+        let allowed =
+            agents::is_tool_allowed(run.session(), &self.0, run.conversation(), &asked.name)
+                .await?;
+        match self.0.tool_named(&asked.name).filter(|_| allowed) {
             Some(tool) if tool.can_repeat() => self.execute(run, asked, &**tool).await,
             _ => {
                 stop_calls_of(run).await?;
@@ -473,10 +585,13 @@ impl ToolTask {
     ) -> Result<(), TaskError> {
         let began = run.session().now();
         let settings = run.session().snapshot::<Settings>(run.conversation());
+        let allowed_tools =
+            agents::effective_tools_for_session(run.session(), &self.0, run.conversation()).await?;
         let call = Call {
             run,
             asked,
             host: &self.0,
+            allowed_tools,
             cwd: settings.await?.and_then(|settings| settings.cwd),
             output: Growing::default(),
         };
@@ -609,7 +724,8 @@ impl ToolTask {
         }
         self.0.telemetry.emit(|| Event::ToolCalled {
             conversation,
-            tool: (self.0.tool_named(&asked.name)).map(|_| asked.name.clone()),
+            tool: (self.0.tool_named(&asked.name).is_some() || asked.name == REPLY_TOOL)
+                .then(|| asked.name.clone()),
             end,
             milliseconds,
             output_bytes,
@@ -762,6 +878,7 @@ async fn store(
         slot.status = SlotStatus::Done;
         slot.output = None;
         slot.entry = Some(entry);
+        slot.waiting_for = None;
     }
     let result = None;
     Ok(Stored { result, started })

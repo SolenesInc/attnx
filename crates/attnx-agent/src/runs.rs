@@ -2,7 +2,7 @@
 
 use attnx_kernel::{
     ConversationId, EntryId, InputProgress, NewEntry, NewSubmission, SessionError, Settlement,
-    SubmissionId, SubmissionProgress, TaskId, TaskOwner, Tx, Unanswered,
+    SubmissionId, SubmissionNotify, SubmissionProgress, TaskId, TaskOwner, Tx, Unanswered,
 };
 use attnx_models::{AssistantMessage, Message, Part, StopReason, Usage, UserMessage};
 use attnx_telemetry::{RunEnd, ToolCallEnd};
@@ -59,10 +59,21 @@ pub(crate) async fn queue(
     request_id: Option<String>,
     ask: Ask,
 ) -> Result<(SubmissionId, bool), SessionError> {
+    queue_with_notify(tx, conversation, request_id, ask, None).await
+}
+
+/// Like `queue`, attaching an optional `SubmissionNotify` that wakes a task upon settlement.
+pub(crate) async fn queue_with_notify(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+    request_id: Option<String>,
+    ask: Ask,
+    notify: Option<SubmissionNotify>,
+) -> Result<(SubmissionId, bool), SessionError> {
     let submission = NewSubmission {
         conversation,
         request_id: request_id.clone(),
-        notify: None,
+        notify,
         progress: SubmissionProgress::Input(InputProgress::Queued),
     };
     let id = tx.create_submission(submission).await?;
@@ -80,10 +91,10 @@ pub(crate) async fn queue(
 pub(crate) async fn place_steers(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
-) -> Result<Vec<SubmissionId>, SessionError> {
+) -> Result<Vec<(SubmissionId, EntryId)>, SessionError> {
     let steers = |ask: &Ask| match ask {
         Ask::Answer { mode, .. } => *mode == Mode::Steer,
-        Ask::Hear { .. } => true,
+        Ask::Hear { .. } | Ask::Agent { .. } => true,
         Ask::Compact { .. } => false,
     };
     place_all(tx, conversation, steers).await
@@ -93,7 +104,7 @@ async fn place_all(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
     which: impl Fn(&Ask) -> bool,
-) -> Result<Vec<SubmissionId>, SessionError> {
+) -> Result<Vec<(SubmissionId, EntryId)>, SessionError> {
     let inbox = tx.doc(conversation, Inbox::default).await?;
     let items = inbox.items.extract_if(.., |item| which(&item.ask));
     let items: Vec<Queued> = items.collect();
@@ -108,7 +119,7 @@ async fn place_all(
 pub(crate) async fn place_messages(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
-) -> Result<Vec<SubmissionId>, SessionError> {
+) -> Result<Vec<(SubmissionId, EntryId)>, SessionError> {
     let mut inputs = place_steers(tx, conversation).await?;
     if inputs.is_empty() {
         let inbox = tx.doc(conversation, Inbox::default).await?;
@@ -125,7 +136,7 @@ async fn place(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
     item: Queued,
-) -> Result<SubmissionId, SessionError> {
+) -> Result<(SubmissionId, EntryId), SessionError> {
     let Queued {
         id,
         request_id,
@@ -147,6 +158,24 @@ async fn place(
             let note = Note::Background { background, end };
             ("background", said(content), note)
         }
+        Ask::Agent {
+            from,
+            from_name,
+            report,
+            content,
+        } => {
+            let note = Note::AgentMessage {
+                from,
+                from_name,
+                report,
+            };
+            let kind = if report {
+                "agent-report"
+            } else {
+                "agent-message"
+            };
+            (kind, said(content), note)
+        }
         Ask::Compact { .. } => ("compact", None, input),
     };
     let entry = NewEntry {
@@ -157,7 +186,7 @@ async fn place(
     };
     let entry = tx.append_entry(conversation, entry).await?;
     tx.place_submission(id, entry).await?;
-    Ok(id)
+    Ok((id, entry))
 }
 
 /// Tells the model that a call in the background has ended without its hearing of it. No run starts
@@ -188,11 +217,12 @@ pub(crate) async fn start(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
     inputs: Vec<SubmissionId>,
+    first: Option<EntryId>,
 ) -> Result<(), SessionError> {
     let owner = TaskOwner::Conversation(conversation);
     let task = tx.create_task::<Generation>(owner, GenerationInput {});
     let task = task.await?;
-    begin(tx, conversation, task, inputs).await
+    begin(tx, conversation, task, inputs, first).await
 }
 
 async fn begin(
@@ -200,10 +230,12 @@ async fn begin(
     conversation: ConversationId,
     task: TaskId,
     inputs: Vec<SubmissionId>,
+    first: Option<EntryId>,
 ) -> Result<(), SessionError> {
     let run = LiveRun {
         task,
         inputs,
+        first,
         rounds: 0,
         started_at: tx.now(),
         usage: Usage::default(),
@@ -230,9 +262,11 @@ pub(crate) async fn start_next(
     tx: &mut Tx<'_>,
     conversation: ConversationId,
 ) -> Result<bool, SessionError> {
-    let inputs = place_messages(tx, conversation).await?;
-    if !inputs.is_empty() {
-        start(tx, conversation, inputs).await?;
+    let placed = place_messages(tx, conversation).await?;
+    if !placed.is_empty() {
+        let first = placed.iter().map(|(_, entry)| *entry).min();
+        let inputs = placed.into_iter().map(|(id, _)| id).collect();
+        start(tx, conversation, inputs, first).await?;
         return Ok(true);
     }
     let inbox = tx.doc(conversation, Inbox::default).await?;
@@ -241,7 +275,7 @@ pub(crate) async fn start_next(
         return Ok(false);
     };
     let item = inbox.items.remove(0);
-    let input = place(tx, conversation, item).await?;
+    let (input, entry) = place(tx, conversation, item).await?;
     let reason = CompactionReason::Manual;
     let wanted = CompactionInput {
         reason,
@@ -249,7 +283,7 @@ pub(crate) async fn start_next(
     };
     let owner = TaskOwner::Conversation(conversation);
     let task = tx.create_task::<Compaction>(owner, wanted).await?;
-    begin(tx, conversation, task, vec![input]).await?;
+    begin(tx, conversation, task, vec![input], Some(entry)).await?;
     show_compaction(tx, conversation, task, reason).await?;
     Ok(true)
 }
@@ -293,8 +327,11 @@ pub(crate) async fn end(
             (reason, failure, detail, settlement)
         }
     };
-    for input in run.inputs {
+    for &input in &run.inputs {
         tx.settle_submission(input, settlement.clone()).await?;
+    }
+    if let Settlement::Answered(answer) = settlement {
+        crate::agents::mark_waited_deliveries(tx, conversation, &run.inputs, answer).await?;
     }
     let report = RunReport {
         end,
@@ -322,7 +359,11 @@ pub(crate) async fn end(
     if !can_go_on {
         // Someone wants quiet, or the model does not answer. So these start no run, and the model
         // hears of them with the next message.
-        for input in place_all(tx, conversation, |ask| matches!(ask, Ask::Hear { .. })).await? {
+        for (input, _) in place_all(tx, conversation, |ask| {
+            matches!(ask, Ask::Hear { .. } | Ask::Agent { report: true, .. })
+        })
+        .await?
+        {
             tx.settle_submission(input, unanswered(&name(end), None))
                 .await?;
         }

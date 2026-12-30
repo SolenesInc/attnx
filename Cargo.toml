@@ -29,6 +29,7 @@ attnx-telemetry = { path = "crates/attnx-telemetry" }
 attnx-tools = { path = "crates/attnx-tools" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 indexmap = { version = "2", features = ["serde"] }
+jsonschema = { version = "0.68.0", default-features = false }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
