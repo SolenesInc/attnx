@@ -15,8 +15,8 @@ use crate::documents::Slot;
 pub const REPLY_TOOL: &str = "reply";
 
 /// Corrective prompt sent once when a schema-constrained agent ends its first run without calling `reply`.
-pub(crate) const ASK_REPLY: &str =
-    "Call the reply tool with your result; your answer must be its arguments.";
+pub(crate) const ASK_REPLY: &str = "Call the reply tool with your result now. Your final answer \
+                                    must be passed as the arguments to reply, not as plain text.";
 
 /// Frozen reply JSON Schema for a conversation. A fork starts without one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,12 +41,17 @@ impl Document for ReplyDoc {
 /// Validates and compiles a reply JSON Schema (Draft 2020-12, external resolution disabled).
 pub(crate) fn compile_schema(schema: &Value) -> Result<jsonschema::Validator, String> {
     if !schema.is_object() || schema.get("type").and_then(Value::as_str) != Some("object") {
-        return Err("`schema` must be a JSON Schema of an object (`type: \"object\"`).".into());
+        return Err(
+            "`schema` must be a JSON Schema object with `\"type\": \"object\"` at the top level."
+                .into(),
+        );
     }
     jsonschema::options()
         .with_draft(jsonschema::Draft::Draft202012)
         .build(schema)
-        .map_err(|error| format!("Invalid reply schema: {error}"))
+        .map_err(|error| {
+            format!("Invalid `schema` (Draft 2020-12, local definitions only): {error}.")
+        })
 }
 
 /// Validates arguments passed to `reply` against the conversation's frozen schema.
@@ -60,7 +65,9 @@ pub(crate) fn validate_reply(schema: &Value, args: &Map<String, Value>) -> Resul
         } else {
             format!(" at {path}")
         };
-        return Err(format!("Reply did not match schema{where_text}: {error}"));
+        return Err(format!(
+            "Your `reply` arguments did not match the required schema{where_text}: {error}. Fix the arguments and call `reply` again."
+        ));
     }
     Ok(value)
 }
@@ -69,9 +76,9 @@ pub(crate) fn validate_reply(schema: &Value, args: &Map<String, Value>) -> Resul
 pub(crate) fn reply_spec(schema: Value) -> ToolSpec {
     ToolSpec {
         name: REPLY_TOOL.into(),
-        description: "Return your structured result to the caller in the requested JSON shape and \
-                      end this turn after the current tool round. Call it once when you have the \
-                      answer."
+        description: "Deliver your final structured result to the caller. Call this once you have \
+                      the answer: plain text alone is not returned, and a valid call ends your \
+                      turn after the current tool round."
             .into(),
         parameters: schema,
     }

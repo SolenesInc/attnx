@@ -173,42 +173,46 @@ impl Host {
         requested_effort: Option<&str>,
         parent_effort: Option<&str>,
     ) -> Result<ResolvedModel, String> {
-        let model_ref = requested_model
-            .or(parent_model)
-            .ok_or_else(|| "No model is configured.".to_owned())?;
+        let model_ref = requested_model.or(parent_model).ok_or_else(|| {
+            "No model is configured. Specify `model` as \"provider/model\".".to_owned()
+        })?;
         let provider = self
             .providers
             .iter()
             .find(|service| service.name() == model_ref.provider)
             .ok_or_else(|| {
                 format!(
-                    "Provider {:?} is not configured for model {}.",
+                    "Provider {:?} is not configured for model {}. Choose a model from a configured provider.",
                     model_ref.provider, model_ref.model
                 )
             })?;
-        provider
-            .available()
-            .map_err(|why| format!("Provider {:?} is unavailable: {why}", model_ref.provider))?;
+        provider.available().map_err(|why| {
+            format!(
+                "Provider {:?} is unavailable ({why}). Check its credentials or choose another provider.",
+                model_ref.provider
+            )
+        })?;
         let models = provider.models();
         let spec = models
             .iter()
             .find(|m| m.id == model_ref.model)
             .ok_or_else(|| {
                 format!(
-                    "Model {} is not offered by provider {:?}.",
+                    "Model {} is not offered by provider {:?}. Choose an available model from that provider.",
                     model_ref, model_ref.provider
                 )
             })?;
         let effort = match requested_effort {
             Some(explicit) => {
                 if !spec.efforts.iter().any(|e| e == explicit) {
-                    let supported = if spec.efforts.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        spec.efforts.join(", ")
-                    };
+                    if spec.efforts.is_empty() {
+                        return Err(format!(
+                            "Effort {explicit:?} is not supported by {model_ref}. Omit `effort` for this model."
+                        ));
+                    }
                     return Err(format!(
-                        "Effort {explicit:?} is not supported by {model_ref} (supported: {supported})."
+                        "Effort {explicit:?} is not supported by {model_ref}. Choose one of: {}.",
+                        spec.efforts.join(", ")
                     ));
                 }
                 Some(explicit.to_owned())

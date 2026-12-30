@@ -455,7 +455,7 @@ impl Carrier {
             }
             Some(Signalled::Expired) => {
                 let outcome = AgentOutcome::Failed {
-                    text: "Agent binding expired.".into(),
+                    text: "Agent binding expired before the host registered this agent.".into(),
                 };
                 self.end_unsent(run, outcome).await
             }
@@ -1457,7 +1457,7 @@ pub(crate) async fn restore_agent(
             {
                 let suggestion = reg.suggest_free_name(&desired);
                 return Err(SessionError::Rejected(format!(
-                    "Active agent name {desired:?} is already in use; try {suggestion:?}."
+                    "Active agent name {desired:?} is already in use. Pass a free name such as {suggestion:?}."
                 )));
             }
             let rec = reg.agents.get_mut(&target).expect("checked above");
@@ -1564,37 +1564,45 @@ impl Tool for AgentTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: AGENT_TOOL.into(),
-            description: "Spawn, message, inspect, update, and stop subagents in this session. \
-                 Usable directly or as `await tools.agent(...)` in code mode.\n\
+            description: "Start, message, inspect, update, and stop subagents in this session. \
+                 Call directly or as `await tools.agent(...)` in code mode (returns the parsed \
+                 object).\n\n\
+                 Agents share this folder and its files, so keep concurrent edits on separate \
+                 files. If your host offers a separate delegation tool, use that when a task needs \
+                 its own checkout or handoff.\n\n\
+                 By default, `spawn` and `send` run detached and return immediately. The answer \
+                 arrives later as a message, so keep working or end your turn instead of polling \
+                 `answer`. Pass `wait: true` when you need the answer before continuing, or \
+                 `once: true` on `spawn` to wait and archive the agent afterward. To collect \
+                 answers from several agents at once, make parallel waited calls in one turn, or \
+                 run `await Promise.all(items.map((x) => tools.agent({ name: \"check-\" + x, \
+                 task: \"Check \" + x, once: true, tools: [\"read\"] })))` in code mode.\n\n\
                  Actions:\n\
-                 - `spawn` (default when `action` is omitted): start a new subagent with `name` and \
-                 `task`. Optional `context`: \"fresh\" (default) or \"fork\" (copies history and \
-                 kept values before the current turn). Optional `model` (`provider/model`), \
-                 `effort`, `tools` (subset of your tools; `[]` grants no ordinary tools, omitting \
-                 code mode and `agent` while keeping `reply` when `schema` is set). Detached by \
-                 default, returning `{id, name, request, tools, note?}` and reporting back when \
-                 done. Pass `wait: true` to await `{text}` / `{result}` / `{error}`, or `once: true` \
-                 (exclusive with `wait`) to wait and archive on settlement. Pass `schema` (with \
-                 `wait` or `once`, an object JSON Schema) to require a validated `reply` call.\n\
-                 - `send`: message `to` (agent name, `{id}`, `\"parent\"`, or `\"main\"`) with \
-                 `message`. Optional `wait: true` for children or active siblings (`parent` and \
-                 `main` accept one-way steering only). Sending by `{id}` to an archived direct \
-                 child restores it if its name is free.\n\
-                 - `list`: list accessible agents and your grantable `tools` (optional `archived: true`).\n\
-                 - `answer`: immediately read `{state, text?, result?, error?}` for a child or sibling.\n\
-                 - `update`: change a direct child's `model`, `effort`, or `tools` (`null` resets to \
-                 inherited).\n\
-                 - `stop`: stop a direct child's active turn; optional `archive: true` also archives \
-                 it and withdraws its queued messages.\n\
-                 Code mode example (waited batch):\n\
-                 `const results = await Promise.all(items.map((x) => tools.agent({ name: \"check-\" + x, task: \"Check \" + x, once: true, tools: [\"read\"] })));`"
+                 - `spawn` (default when `action` is omitted): start a child with `name` and \
+                 `task`, plus optional `context`, `model`, `effort`, `tools`, `wait`, `once`, and \
+                 `schema`. Returns `{id, name, request, tools, note?}` when detached, or \
+                 `{text}`, `{result}`, or `{error}` when waited.\n\
+                 - `send`: send `message` to `to` (name, `{id}`, `\"parent\"`, or `\"main\"`). \
+                 Pass `wait: true` only for direct children or active siblings (`\"parent\"` and \
+                 `\"main\"` take one-way messages). Sending by `{id}` to an archived direct child \
+                 restores it if its name is free. Returns `{id, name, request}` when detached, or \
+                 `{text}` or `{error}` when waited.\n\
+                 - `list`: return `{agents, tools}` for your direct children, your siblings, and \
+                 the tools you can grant.\n\
+                 - `answer`: immediately read `{state, text?, result?, error?}` for a direct child \
+                 or sibling without waiting.\n\
+                 - `update`: change a direct child's `model`, `effort`, or `tools` for later turns \
+                 (`null` resets a field to inherited). Returns its summary.\n\
+                 - `stop`: stop a direct child's active turn and drop queued messages. Pass \
+                 `archive: true` to archive it and free its name. Returns its summary."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["spawn", "send", "list", "answer", "update", "stop"]
+                        "enum": ["spawn", "send", "list", "answer", "update", "stop"],
+                        "description": "What to do. Defaults to \"spawn\" when omitted."
                     },
                     "name": {
                         "oneOf": [
@@ -1605,7 +1613,8 @@ impl Tool for AgentTool {
                                 "required": ["id"],
                                 "additionalProperties": false
                             }
-                        ]
+                        ],
+                        "description": "For spawn, a unique active name (not \"main\" or \"parent\"). For answer, update, and stop, the target's name or {id}."
                     },
                     "to": {
                         "oneOf": [
@@ -1616,19 +1625,55 @@ impl Tool for AgentTool {
                                 "required": ["id"],
                                 "additionalProperties": false
                             }
-                        ]
+                        ],
+                        "description": "Target for send: an active name, {id}, \"parent\", or \"main\"."
                     },
-                    "task": { "type": "string" },
-                    "message": { "type": "string" },
-                    "context": { "type": "string", "enum": ["fresh", "fork"] },
-                    "model": { "type": ["string", "null"] },
-                    "effort": { "type": ["string", "null"] },
-                    "tools": { "type": ["array", "null"], "items": { "type": "string" } },
-                    "wait": { "type": "boolean" },
-                    "once": { "type": "boolean" },
-                    "schema": { "type": "object" },
-                    "archived": { "type": "boolean" },
-                    "archive": { "type": "boolean" }
+                    "task": {
+                        "type": "string",
+                        "description": "Initial task for spawn."
+                    },
+                    "message": {
+                        "type": "string",
+                        "description": "Message text for send."
+                    },
+                    "context": {
+                        "type": "string",
+                        "enum": ["fresh", "fork"],
+                        "description": "For spawn: \"fresh\" (default) starts clean, or \"fork\" copies history and kept values from before your current turn."
+                    },
+                    "model": {
+                        "type": ["string", "null"],
+                        "description": "For spawn or update, \"provider/model\". Omit to inherit. Pass null in update to reset to inherited."
+                    },
+                    "effort": {
+                        "type": ["string", "null"],
+                        "description": "For spawn or update, a reasoning effort supported by the model. Omit to inherit. Pass null in update to reset to inherited."
+                    },
+                    "tools": {
+                        "type": ["array", "null"],
+                        "items": { "type": "string" },
+                        "description": "For spawn or update, a subset of your grantable tools (use list to see them). Pass [] for no ordinary tools (keeps reply when schema is set). Pass null in update to reset to inherited."
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "description": "Block until the turn ends and return the outcome. Cannot be combined with once."
+                    },
+                    "once": {
+                        "type": "boolean",
+                        "description": "For spawn, wait for the outcome and archive the agent afterward. Cannot be combined with wait."
+                    },
+                    "schema": {
+                        "type": "object",
+                        "description": "For spawn with wait or once, a Draft 2020-12 object JSON Schema that the agent must satisfy by calling reply."
+                    },
+                    "archived": {
+                        "type": "boolean",
+                        "description": "For list, include archived agents."
+                    },
+                    "archive": {
+                        "type": "boolean",
+                        "description": "For stop, archive the agent, withdraw all queued messages, and free its name."
+                    }
                 }
             }),
         }
@@ -1682,9 +1727,11 @@ struct TargetId {
 
 impl Target {
     fn parse_id(id: &str) -> Result<ConversationId, String> {
-        id.parse::<u64>()
-            .map(ConversationId)
-            .map_err(|_| format!("Invalid agent id {id:?}."))
+        id.parse::<u64>().map(ConversationId).map_err(|_| {
+            format!(
+                "Invalid agent id {id:?}. Pass the numeric id string returned by `spawn` or `list`."
+            )
+        })
     }
 }
 
@@ -1781,11 +1828,32 @@ enum AgentAction {
     Stop(StopArgs),
 }
 
+const ONE_WAY_ONLY: &str =
+    "Parent and main accept one-way messages only. Retry without `wait: true`.";
+const SELF_SEND: &str =
+    "Cannot send a message to yourself. Choose another agent, \"parent\", or \"main\".";
+
+fn unavailable_tool_error(tool_name: &str, grantable: &[String]) -> String {
+    if grantable.is_empty() {
+        format!("Tool {tool_name:?} is not available to grant. You have no grantable tools.")
+    } else {
+        format!(
+            "Tool {tool_name:?} is not available to grant. Choose from: {}.",
+            grantable.join(", ")
+        )
+    }
+}
+
 fn parse_action(arguments: &Map<String, Value>) -> Result<AgentAction, String> {
     let action_str = match arguments.get("action") {
         None => "spawn",
         Some(Value::String(s)) => s.as_str(),
-        Some(_) => return Err("`action` must be a string.".into()),
+        Some(_) => {
+            return Err(
+                "`action` must be one of \"spawn\", \"send\", \"list\", \"answer\", \"update\", or \"stop\"."
+                    .into(),
+            );
+        }
     };
     let value = Value::Object(arguments.clone());
     match action_str {
@@ -1808,7 +1876,7 @@ fn parse_action(arguments: &Map<String, Value>) -> Result<AgentAction, String> {
             .map(AgentAction::Stop)
             .map_err(|e| e.to_string()),
         other => Err(format!(
-            "Unknown action {other:?}; expected spawn, send, list, answer, update, or stop."
+            "Unknown action {other:?}. Use one of: spawn, send, list, answer, update, or stop."
         )),
     }
 }
@@ -1816,14 +1884,16 @@ fn parse_action(arguments: &Map<String, Value>) -> Result<AgentAction, String> {
 fn validate_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Agent `name` cannot be empty.".into());
+        return Err("`name` cannot be empty. Give the agent a short descriptive name.".into());
     }
     if trimmed.len() > MAX_NAME_LEN {
-        return Err(format!("Agent `name` exceeds {MAX_NAME_LEN} bytes."));
+        return Err(format!(
+            "`name` is longer than {MAX_NAME_LEN} bytes. Use a shorter name."
+        ));
     }
     if is_reserved_name(trimmed) {
         return Err(format!(
-            "Name {trimmed:?} is reserved; choose another name."
+            "Name {trimmed:?} is reserved. Choose a different name."
         ));
     }
     Ok(trimmed.to_owned())
@@ -1909,7 +1979,7 @@ pub(crate) async fn finish_await_bind(
             ToolError::Failed(format!("Agent binding refused: {reason}")),
         )),
         Some(Signalled::Expired) | None => Ok(Err(ToolError::Failed(
-            "Agent binding did not complete.".into(),
+            "Agent binding did not complete. Retry `spawn` or check the host.".into(),
         ))),
     }
 }
@@ -1926,20 +1996,22 @@ async fn handle_spawn(
     };
     if args.task.trim().is_empty() {
         return Ok(AgentToolStep::immediate(Err(ToolError::Arguments(
-            "Agent `task` cannot be empty.".into(),
+            "`task` cannot be empty. Describe what the agent should do.".into(),
         ))));
     }
     let wait = args.wait.unwrap_or(false);
     let once = args.once.unwrap_or(false);
     if wait && once {
         return Ok(AgentToolStep::immediate(Err(ToolError::Arguments(
-            "`wait` and `once` are mutually exclusive; set at most one.".into(),
+            "Set either `wait: true` or `once: true`, not both. Use `once: true` to wait and archive the agent when it finishes."
+                .into(),
         ))));
     }
     let waits = wait || once;
     if args.schema.is_some() && !waits {
         return Ok(AgentToolStep::immediate(Err(ToolError::Arguments(
-            "`schema` requires either `wait: true` or `once: true`.".into(),
+            "`schema` requires `wait: true` or `once: true`. Add one of them, or omit `schema` for a detached agent."
+                .into(),
         ))));
     }
     if let Some(schema) = &args.schema
@@ -2009,14 +2081,14 @@ async fn handle_spawn(
             .unwrap_or_default();
         if registry_snapshot.retired {
             immediate = Some(Err(ToolError::Failed(
-                "This branch has been retired and cannot spawn agents.".into(),
+                "This conversation branch is retired and cannot spawn agents.".into(),
             )));
             return Ok(Step::Stay);
         }
         if registry_snapshot.active_named(&name).is_some() {
             let suggestion = registry_snapshot.suggest_free_name(&name);
             immediate = Some(Err(ToolError::Arguments(format!(
-                "An active agent named {name:?} already exists; send to it or use {suggestion:?}."
+                "An active agent named {name:?} already exists. Use `send` to message it, or spawn with a free name such as {suggestion:?}."
             ))));
             return Ok(Step::Stay);
         }
@@ -2029,9 +2101,9 @@ async fn handle_spawn(
                 let mut deduped = Vec::new();
                 for tool_name in requested {
                     if !parent_allowed.iter().any(|allowed| allowed == tool_name) {
-                        immediate = Some(Err(ToolError::Arguments(format!(
-                            "Tool {tool_name:?} is not available to grant (grantable: {}).",
-                            parent_allowed.join(", ")
+                        immediate = Some(Err(ToolError::Arguments(unavailable_tool_error(
+                            tool_name,
+                            &parent_allowed,
                         ))));
                         return Ok(Step::Stay);
                     }
@@ -2203,9 +2275,15 @@ async fn handle_spawn(
             "tools": child_tools,
         });
         if fork_point.is_some() && (model_changed || tools_changed) {
-            started["note"] = json!(
-                "Context not cached: a fork on a different model or with different tools pays prompt tokens in full."
-            );
+            let changed = match (model_changed, tools_changed) {
+                (true, true) => "model and tools",
+                (true, false) => "the model",
+                (false, true) => "tools",
+                (false, false) => unreachable!(),
+            };
+            started["note"] = json!(format!(
+                "Context not cached: this fork changed {changed}, so its first turn reads the copied history at full input price. Keep the same model and tools to reuse the prompt cache."
+            ));
         }
 
         if needs_binding {
@@ -2239,7 +2317,7 @@ async fn handle_send(
 ) -> Result<AgentToolStep, TaskError> {
     if args.message.trim().is_empty() {
         return Ok(AgentToolStep::immediate(Err(ToolError::Arguments(
-            "`message` cannot be empty.".into(),
+            "`message` cannot be empty. Provide the text to send.".into(),
         ))));
     }
     let wait = args.wait.unwrap_or(false);
@@ -2259,7 +2337,7 @@ async fn handle_send(
             .unwrap_or_default();
         if registry.retired {
             immediate = Some(Err(ToolError::Failed(
-                "This branch has been retired and cannot send messages.".into(),
+                "This conversation branch is retired and cannot send messages.".into(),
             )));
             return Ok::<_, SessionError>(Step::Stay);
         }
@@ -2286,15 +2364,13 @@ async fn handle_send(
             Target::Name(name) if name == "parent" => {
                 let Some(rec) = &self_rec else {
                     immediate = Some(Err(ToolError::Arguments(
-                        "main has no parent to send to.".into(),
+                        "The main conversation has no parent. Send to a direct child by name or {id}, or use `list` to see them."
+                            .into(),
                     )));
                     return Ok(Step::Stay);
                 };
                 if wait {
-                    immediate = Some(Err(ToolError::Arguments(
-                        "Parent and main accept only one-way steering; `wait` is not allowed."
-                            .into(),
-                    )));
+                    immediate = Some(Err(ToolError::Arguments(ONE_WAY_ONLY.into())));
                     return Ok(Step::Stay);
                 }
                 let parent_id = rec.parent;
@@ -2317,16 +2393,11 @@ async fn handle_send(
             }
             Target::Name(name) if name == "main" => {
                 if sender == root {
-                    immediate = Some(Err(ToolError::Arguments(
-                        "Cannot send a message to yourself.".into(),
-                    )));
+                    immediate = Some(Err(ToolError::Arguments(SELF_SEND.into())));
                     return Ok(Step::Stay);
                 }
                 if wait {
-                    immediate = Some(Err(ToolError::Arguments(
-                        "Parent and main accept only one-way steering; `wait` is not allowed."
-                            .into(),
-                    )));
+                    immediate = Some(Err(ToolError::Arguments(ONE_WAY_ONLY.into())));
                     return Ok(Step::Stay);
                 }
                 ResolvedSend::OneWay {
@@ -2344,17 +2415,12 @@ async fn handle_send(
                     }
                 };
                 if target_id == sender {
-                    immediate = Some(Err(ToolError::Arguments(
-                        "Cannot send a message to yourself.".into(),
-                    )));
+                    immediate = Some(Err(ToolError::Arguments(SELF_SEND.into())));
                     return Ok(Step::Stay);
                 }
                 if target_id == root || self_rec.as_ref().is_some_and(|r| r.parent == target_id) {
                     if wait {
-                        immediate = Some(Err(ToolError::Arguments(
-                            "Parent and main accept only one-way steering; `wait` is not allowed."
-                                .into(),
-                        )));
+                        immediate = Some(Err(ToolError::Arguments(ONE_WAY_ONLY.into())));
                         return Ok(Step::Stay);
                     }
                     let (tname, tarch) = if target_id == root {
@@ -2376,13 +2442,13 @@ async fn handle_send(
                 } else {
                     let Some(target) = registry.agents.get(&target_id).cloned() else {
                         immediate = Some(Err(ToolError::Arguments(format!(
-                            "No agent with id {id:?} exists."
+                            "No agent with id {id:?} exists. Use `list` (with `archived: true` if needed) to find valid ids."
                         ))));
                         return Ok(Step::Stay);
                     };
                     if matches!(target.binding, AgentBindingState::Refused { .. }) {
                         immediate = Some(Err(ToolError::Failed(format!(
-                            "Agent {id:?} was never bound."
+                            "Agent {id:?} failed host binding and cannot receive messages. Spawn a new agent instead."
                         ))));
                         return Ok(Step::Stay);
                     }
@@ -2392,7 +2458,7 @@ async fn handle_send(
                         .is_some_and(|me| target.parent == me.parent && target.id != sender);
                     if !is_child && !is_sibling {
                         immediate = Some(Err(ToolError::Failed(format!(
-                            "Agent {:?} ({id}) is neither your direct child nor your sibling.",
+                            "Cannot message {:?} ({id}): you can only send to your direct children, your active siblings, \"parent\", or \"main\".",
                             target.name
                         ))));
                         return Ok(Step::Stay);
@@ -2400,7 +2466,7 @@ async fn handle_send(
                     if target.archived {
                         if !is_child {
                             immediate = Some(Err(ToolError::Failed(format!(
-                                "Sibling {:?} is archived; only its parent can restore it.",
+                                "Sibling {:?} is archived and cannot receive messages. Only its parent can restore it.",
                                 target.name
                             ))));
                             return Ok(Step::Stay);
@@ -2410,8 +2476,9 @@ async fn handle_send(
                         {
                             let suggestion = registry.suggest_free_name(&target.name);
                             immediate = Some(Err(ToolError::Failed(format!(
-                                "Cannot restore archived agent {:?}: that name is now held by an \
-                                 active agent (suggested free name: {suggestion:?}).",
+                                "Cannot restore archived agent {:?}: an active agent already uses \
+                                 that name. Archive the active agent first, or spawn a new agent \
+                                 (for example {suggestion:?}).",
                                 target.name
                             ))));
                             return Ok(Step::Stay);
@@ -2432,9 +2499,7 @@ async fn handle_send(
                 // Prefer an active agent with this exact name.
                 if let Some(target) = registry.active_named(name).cloned() {
                     if target.id == sender {
-                        immediate = Some(Err(ToolError::Arguments(
-                            "Cannot send a message to yourself.".into(),
-                        )));
+                        immediate = Some(Err(ToolError::Arguments(SELF_SEND.into())));
                         return Ok(Step::Stay);
                     }
                     let is_child = target.parent == sender;
@@ -2443,7 +2508,7 @@ async fn handle_send(
                         .is_some_and(|me| target.parent == me.parent && target.id != sender);
                     if !is_child && !is_sibling {
                         immediate = Some(Err(ToolError::Failed(format!(
-                            "Agent {name:?} is neither your direct child nor your sibling."
+                            "Cannot message {name:?}: you can only send to your direct children, your active siblings, \"parent\", or \"main\"."
                         ))));
                         return Ok(Step::Stay);
                     }
@@ -2466,16 +2531,16 @@ async fn handle_send(
                     });
                     if let Some(child) = archived_child {
                         immediate = Some(Err(ToolError::Failed(format!(
-                            "Agent {name:?} is archived; send by {{\"id\": \"{}\"}} to restore it.",
+                            "Agent {name:?} is archived. Send to {{\"id\": \"{}\"}} to restore and message it.",
                             child.id.0
                         ))));
                     } else if archived_sibling.is_some() {
                         immediate = Some(Err(ToolError::Failed(format!(
-                            "Sibling {name:?} is archived; only its parent can restore it."
+                            "Sibling {name:?} is archived and cannot receive messages. Only its parent can restore it."
                         ))));
                     } else {
                         immediate = Some(Err(ToolError::Arguments(format!(
-                            "No active agent is named {name:?} (use `list` to inspect agents)."
+                            "No active agent is named {name:?}. Use `list` to check active agents, or pass `archived: true` to find archived ones."
                         ))));
                     }
                     return Ok(Step::Stay);
@@ -2514,7 +2579,7 @@ async fn handle_send(
             ResolvedSend::Agent { record, restore } => {
                 if wait && would_cycle(tx, sender, record.id).await? {
                     immediate = Some(Err(ToolError::Failed(format!(
-                        "Waiting on agent {:?} would create a wait cycle.",
+                        "Waiting on {:?} would create a wait cycle. Retry without `wait: true` to send the message detached.",
                         record.name
                     ))));
                     return Ok(Step::Stay);
@@ -2650,12 +2715,14 @@ async fn handle_answer(run: &Run<ToolTask>, args: AnswerArgs) -> Result<AgentToo
                 Some(rec) if is_accessible(rec) => rec.id,
                 Some(_) => {
                     return Ok(AgentToolStep::immediate(Err(ToolError::Failed(format!(
-                        "Agent {id:?} is not accessible from this conversation."
+                        "Cannot read answer for agent {id:?}: you can only inspect your direct children and siblings. Use `list` to see them."
                     )))));
                 }
                 None => {
                     return Ok(AgentToolStep::immediate(Err(ToolError::Arguments(
-                        format!("No agent with id {id:?} exists."),
+                        format!(
+                            "No agent with id {id:?} exists. Use `list` (with `archived: true` if needed) to find valid ids."
+                        ),
                     ))));
                 }
             }
@@ -2664,7 +2731,7 @@ async fn handle_answer(run: &Run<ToolTask>, args: AnswerArgs) -> Result<AgentToo
             if let Some(rec) = registry.active_named(name) {
                 if !is_accessible(rec) {
                     return Ok(AgentToolStep::immediate(Err(ToolError::Failed(format!(
-                        "Agent {name:?} is not accessible from this conversation."
+                        "Cannot read answer for {name:?}: you can only inspect your direct children and siblings. Use `list` to see them."
                     )))));
                 }
                 rec.id
@@ -2678,13 +2745,15 @@ async fn handle_answer(run: &Run<ToolTask>, args: AnswerArgs) -> Result<AgentToo
                     [only] => only.id,
                     [] => {
                         return Ok(AgentToolStep::immediate(Err(ToolError::Arguments(
-                            format!("No accessible agent is named {name:?}."),
+                            format!(
+                                "No accessible agent is named {name:?}. Use `list` (with `archived: true` if needed) to see your children and siblings."
+                            ),
                         ))));
                     }
                     _ => {
                         return Ok(AgentToolStep::immediate(Err(ToolError::Arguments(
                             format!(
-                                "Multiple archived agents share the name {name:?}; specify {{\"id\": ...}}."
+                                "Multiple archived agents share the name {name:?}. Run `list` with `archived: true` and pass {{\"id\": \"...\"}}."
                             ),
                         ))));
                     }
@@ -2769,9 +2838,9 @@ async fn handle_update(
                 let mut deduped = Vec::new();
                 for tool_name in requested {
                     if !parent_allowed.iter().any(|allowed| allowed == tool_name) {
-                        immediate = Some(Err(ToolError::Arguments(format!(
-                            "Tool {tool_name:?} is not available to grant (grantable: {}).",
-                            parent_allowed.join(", ")
+                        immediate = Some(Err(ToolError::Arguments(unavailable_tool_error(
+                            tool_name,
+                            &parent_allowed,
                         ))));
                         return Ok(Step::Stay);
                     }
@@ -2882,12 +2951,12 @@ fn resolve_managed_child(
             let target_id = Target::parse_id(id).map_err(ToolError::Arguments)?;
             let Some(rec) = registry.agents.get(&target_id) else {
                 return Err(ToolError::Arguments(format!(
-                    "No agent with id {id:?} exists."
+                    "No agent with id {id:?} exists. Use `list` (with `archived: true` if needed) to find your direct children."
                 )));
             };
             if rec.parent != sender {
                 return Err(ToolError::Failed(format!(
-                    "Only the direct parent can manage agent {:?} ({id}).",
+                    "Cannot manage {:?} ({id}): only its direct parent can update or stop it.",
                     rec.name
                 )));
             }
@@ -2897,7 +2966,7 @@ fn resolve_managed_child(
             if let Some(rec) = registry.active_named(name) {
                 if rec.parent != sender {
                     return Err(ToolError::Failed(format!(
-                        "Only the direct parent can manage agent {name:?}."
+                        "Cannot manage {name:?}: only its direct parent can update or stop it."
                     )));
                 }
                 return Ok(rec.id);
@@ -2910,10 +2979,10 @@ fn resolve_managed_child(
             match archived.as_slice() {
                 [only] => Ok(only.id),
                 [] => Err(ToolError::Arguments(format!(
-                    "No direct child agent is named {name:?}."
+                    "No direct child is named {name:?}. Use `list` (with `archived: true` if needed) to see your direct children."
                 ))),
                 _ => Err(ToolError::Arguments(format!(
-                    "Multiple archived child agents share the name {name:?}; specify {{\"id\": ...}}."
+                    "Multiple archived children share the name {name:?}. Run `list` with `archived: true` and pass {{\"id\": \"...\"}}."
                 ))),
             }
         }
