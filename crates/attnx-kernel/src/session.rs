@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::batch::{Batch, Write};
 use crate::document::{self, Document, Draft};
-use crate::ids::{ConversationId, ROOT_CONVERSATION, RawId, SubmissionId, TaskId};
+use crate::ids::{ConversationId, RawId, SubmissionId, TaskId};
 use crate::line::Line;
 use crate::records::{
     ConversationRecord, DocumentAddress, History, LatestFork, Lifetime, NewDocument, Point, Scope,
@@ -48,6 +48,9 @@ pub enum SessionError {
     /// Open the session again to go on from what is stored.
     #[error("the session has failed: {0}")]
     Failed(String),
+    /// The session has ended because its SQLite database is corrupt.
+    #[error("the session database is corrupt: {0}")]
+    Corrupt(String),
     #[error("the session is closed")]
     Closed,
     /// Nothing was stored, and the session goes on.
@@ -139,9 +142,10 @@ impl Session {
             writer: RefCell::default(),
         }));
         session
-            .commit(async |tx| match tx.conversation(ROOT_CONVERSATION).await? {
-                Some(_) => tx.inherit().await,
-                None => {
+            .commit(async |tx| {
+                if tx.read(|records| records.session_initialized()).await? {
+                    tx.inherit().await
+                } else {
                     tx.start_session();
                     Ok::<_, SessionError>(())
                 }
@@ -356,8 +360,10 @@ impl Session {
         let stopped = tx.finish();
         let stored = stopped.and(session.all_stored().await);
         session.end(SessionError::Closed);
-        let freed = session.storage.close();
-        let freed = freed.map_err(|error| SessionError::Failed(error.to_string()));
+        let freed = session.storage.close().map_err(|error| match error {
+            StorageError::Corrupt(message) => SessionError::Corrupt(message),
+            other => SessionError::Failed(other.to_string()),
+        });
         let closed = stored.and(freed);
         session.writer.borrow_mut().closed = Some(closed.clone());
         closed
@@ -394,7 +400,10 @@ impl Inner {
     fn failed(&self, error: StorageError) -> SessionError {
         match error {
             StorageError::Request(message) => SessionError::Rejected(message),
-            StorageError::Failed(message) => self.end(SessionError::Failed(message)),
+            StorageError::Corrupt(message) => self.end(SessionError::Corrupt(message)),
+            StorageError::NewerSchema { .. } | StorageError::Failed(_) => {
+                self.end(SessionError::Failed(error.to_string()))
+            }
         }
     }
 
@@ -701,7 +710,7 @@ impl Inner {
             let outcome = flight.call.clone().await;
             let landed = self.writer.borrow_mut().land(&flight, &outcome);
             if let Err(failure) = landed {
-                self.end(SessionError::Failed(failure));
+                self.end(failure);
             }
         }
     }
@@ -757,17 +766,25 @@ impl Writer {
         &mut self,
         landed: &Flight,
         outcome: &Result<Stored, StorageError>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SessionError> {
         let current = |flight: &mut Flight| Rc::ptr_eq(&flight.batches, &landed.batches);
         if self.flight.take_if(current).is_none() {
             return Ok(());
         }
-        let Stored { seqs, refused } = outcome.as_ref().map_err(ToString::to_string)?;
+        let Stored { seqs, refused } = match outcome {
+            Ok(stored) => stored,
+            Err(StorageError::Corrupt(message)) => {
+                return Err(SessionError::Corrupt(message.clone()));
+            }
+            Err(error) => return Err(SessionError::Failed(error.to_string())),
+        };
         self.stored += seqs.len() as u64;
         match refused {
-            Some(refusal) => Err(refusal.to_string()),
+            Some(refusal) => Err(SessionError::Failed(refusal.to_string())),
             None if seqs.len() == landed.batches.len() => Ok(()),
-            None => Err("storage did not store every commit".into()),
+            None => Err(SessionError::Failed(
+                "storage did not store every commit".into(),
+            )),
         }
     }
 }

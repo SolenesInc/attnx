@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use attnx_kernel::{Sql, SqlValue};
+use attnx_kernel::{Sql, SqlValue, StorageError};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use worker::wasm_bindgen::prelude::wasm_bindgen;
@@ -43,30 +43,43 @@ impl ObjectSql {
 }
 
 impl Sql for ObjectSql {
-    fn query(&self, sql: &str, values: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, String> {
+    fn query(&self, sql: &str, values: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, StorageError> {
         let bound: Vec<SqlStorageValue> = values.iter().map(bound).collect();
         let rows = self
             .sql
             .exec(sql, bound)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| StorageError::Failed(error.to_string()))?;
         rows.raw()
             .map(|row| {
-                let row = row.map_err(|error| error.to_string())?;
-                row.into_iter().map(read).collect()
+                let row = row.map_err(|error| StorageError::Failed(error.to_string()))?;
+                row.into_iter()
+                    .map(|value| read(value).map_err(StorageError::Failed))
+                    .collect()
             })
             .collect()
     }
 
-    fn transaction(&self, work: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
-        let mut work = || work().map_err(|error| JsValue::from_str(&error));
+    fn transaction(
+        &self,
+        work: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        let mut work = || work().map_err(|error| JsValue::from_str(&error.to_string()));
         self.transactions
             .transaction_sync(&mut work)
             .map(|_| ())
-            .map_err(|error| error.as_string().unwrap_or_else(|| format!("{error:?}")))
+            .map_err(|error| {
+                StorageError::Failed(error.as_string().unwrap_or_else(|| format!("{error:?}")))
+            })
     }
 
-    fn sync(&self) -> LocalBoxFuture<'_, Result<(), String>> {
-        async { self.storage.sync().await.map_err(|error| error.to_string()) }.boxed_local()
+    fn sync(&self) -> LocalBoxFuture<'_, Result<(), StorageError>> {
+        async {
+            self.storage
+                .sync()
+                .await
+                .map_err(|error| StorageError::Failed(error.to_string()))
+        }
+        .boxed_local()
     }
 }
 

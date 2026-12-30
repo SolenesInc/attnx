@@ -164,12 +164,15 @@ impl Mortal {
 }
 
 impl Sql for Mortal {
-    fn query(&self, sql: &str, values: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, String> {
+    fn query(&self, sql: &str, values: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, StorageError> {
         self.step();
         self.file.query(sql, values)
     }
 
-    fn transaction(&self, work: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+    fn transaction(
+        &self,
+        work: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         self.file.transaction(&mut || {
             work()?;
             self.step();
@@ -177,7 +180,7 @@ impl Sql for Mortal {
         })
     }
 
-    fn sync(&self) -> LocalBoxFuture<'_, Result<(), String>> {
+    fn sync(&self) -> LocalBoxFuture<'_, Result<(), StorageError>> {
         self.step();
         self.syncs.set(true);
         until(&self.all_came).map(Ok).boxed_local()

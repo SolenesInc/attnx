@@ -1,4 +1,4 @@
-use attnx_kernel::{Sql, SqlValue};
+use attnx_kernel::{Sql, SqlValue, StorageError};
 
 /// Panics when the SQL of a host does not keep what `Sql` promises. The storage cases cannot tell,
 /// because a storage checks a batch before it writes any of it. Runs on a new, empty database.
@@ -13,9 +13,9 @@ pub fn check_sql(sql: &dyn Sql) {
 
     let failed = sql.transaction(&mut || {
         insert(1, SqlValue::Null)?;
-        Err("stop".into())
+        Err(StorageError::Failed("stop".into()))
     });
-    assert!(failed.unwrap_err().contains("stop"));
+    assert!(failed.unwrap_err().to_string().contains("stop"));
     assert_eq!(
         run("SELECT number FROM checked").unwrap(),
         Vec::<Vec<_>>::new()

@@ -27,15 +27,18 @@ struct SlowFile {
 }
 
 impl Sql for SlowFile {
-    fn query(&self, sql: &str, values: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, String> {
+    fn query(&self, sql: &str, values: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, StorageError> {
         self.file.query(sql, values)
     }
 
-    fn transaction(&self, work: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+    fn transaction(
+        &self,
+        work: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         self.file.transaction(work)
     }
 
-    fn sync(&self) -> LocalBoxFuture<'_, Result<(), String>> {
+    fn sync(&self) -> LocalBoxFuture<'_, Result<(), StorageError>> {
         self.calls.set(self.calls.get() + 1);
         after(self.latency).map(Ok).boxed_local()
     }

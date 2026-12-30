@@ -1,6 +1,6 @@
 use attnx_kernel::{
-    ConversationId, DocumentId, EntryId, MAX_NUMBER, Point, ROOT_CONVERSATION, RawId, RecordKind,
-    Refusal, StorageError, SubmissionId, TaskId, TaskQuery,
+    ConversationId, DocumentId, EntryId, EntryQuery, MAX_NUMBER, Point, ROOT_CONVERSATION, RawId,
+    RecordKind, Refusal, ScanOrder, StorageError, SubmissionId, TaskId, TaskQuery, Write,
 };
 use serde_json::json;
 
@@ -209,9 +209,125 @@ pub async fn every_kind_of_record_shares_one_id_space(p: Probe<'_>) {
     }
 }
 
+pub async fn session_initialized_starts_false_and_turns_true_on_committed_conversation(
+    p: Probe<'_>,
+) {
+    assert!(!p.0.session_initialized().await.unwrap());
+
+    // A refused batch containing a conversation must not mark the session initialized.
+    let refused = vec![
+        conversation(json!({"id": ROOT_CONVERSATION})),
+        Write::RetireDocument(DocumentId(99)),
+    ];
+    assert_eq!(
+        p.refused(refused).await,
+        Refusal::UnknownDocument(DocumentId(99))
+    );
+    assert!(!p.0.session_initialized().await.unwrap());
+
+    // Committing a conversation marks the session initialized.
+    p.root().await;
+    assert!(p.0.session_initialized().await.unwrap());
+}
+
+pub async fn concurrent_reads_and_writes(p: Probe<'_>) {
+    use futures::future::join;
+
+    let root = p.root().await;
+    let first: EntryId = p.id().await;
+    p.commit(vec![entry(first, root)]).await;
+    let fork: ConversationId = p.id().await;
+    p.commit(vec![conversation(json!({
+        "id": fork,
+        "parent": {"conversationId": root, "at": first},
+    }))])
+    .await;
+
+    let mut current_doc: DocumentId = p.id().await;
+    let make_doc = |id: DocumentId| {
+        json!({
+            "id": id,
+            "kind": "live.concurrent",
+            "history": "latest",
+            "fork": "initial",
+            "scope": {"kind": "conversation", "conversationId": root},
+        })
+    };
+    p.commit(vec![create(make_doc(current_doc), 1, json!({"round": 0}))])
+        .await;
+
+    let mut committed_entries = vec![first];
+    for round in 1..=20u64 {
+        let entry_id: EntryId = p.id().await;
+        let next_doc: DocumentId = p.id().await;
+        let batch = vec![
+            entry(entry_id, fork),
+            Write::RetireDocument(current_doc),
+            create(make_doc(next_doc), 1, json!({"round": round})),
+        ];
+        let reading_doc = current_doc;
+        let query = EntryQuery {
+            conversation: fork,
+            oldest: None,
+            newest: None,
+            order: Some(ScanOrder::Ascending),
+        };
+        let batches = [batch];
+        let write = p.0.commit(&batches);
+        let reads = async {
+            assert!(p.0.session_initialized().await.unwrap());
+            assert!(p.0.conversation(root).await.unwrap().is_some());
+            assert!(p.0.conversation(fork).await.unwrap().is_some());
+            let page = p.0.scan_entries(query, 100, None).await.unwrap();
+            assert!(!page.items.is_empty());
+            // Reading a non-history document concurrently with a commit that retires it must
+            // either observe the pre-retirement snapshot or `None`, never a partial error.
+            let _ = p.0.document(reading_doc, Point::Current).await.unwrap();
+            let _ =
+                p.0.visible_entry(fork, first)
+                    .await
+                    .unwrap()
+                    .expect("inherited root entry stays visible");
+            p.0.mint_id().await.unwrap()
+        };
+        let (stored, minted) = join(write, reads).await;
+        let stored = stored.unwrap();
+        assert_eq!((stored.seqs.len(), stored.refused), (1, None));
+        assert!(minted.0 > next_doc.0);
+
+        committed_entries.push(entry_id);
+        current_doc = next_doc;
+
+        // Immediately after `commit` resolves, the read path must observe the committed write.
+        let latest = p.0.entry(entry_id).await.unwrap().unwrap();
+        assert_eq!(latest.entry.id, entry_id);
+        assert_eq!(
+            p.value(current_doc, Point::Current).await,
+            Some(json!({"round": round}))
+        );
+    }
+
+    let page =
+        p.0.scan_entries(
+            EntryQuery {
+                conversation: fork,
+                oldest: None,
+                newest: None,
+                order: Some(ScanOrder::Ascending),
+            },
+            100,
+            None,
+        )
+        .await
+        .unwrap();
+    let seen: Vec<EntryId> = page.items.into_iter().map(|e| e.id).collect();
+    assert_eq!(seen, committed_entries);
+}
+
 pub async fn a_closed_storage_answers_nothing(p: Probe<'_>) {
     p.root().await;
     p.0.close().unwrap();
+    assert!(p.0.session_initialized().await.is_err());
     assert!(p.0.conversation(ROOT_CONVERSATION).await.is_err());
     assert!(
         p.0.commit(&[vec![conversation(json!({"id": 2}))]])

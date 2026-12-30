@@ -1,10 +1,47 @@
+use std::path::{Path, PathBuf};
+
 use attnx_kernel::{
     Base, Content, ConversationId, DocumentId, EntryId, Point, ROOT_CONVERSATION, Records, Storage,
     StorageError, Write,
 };
-use attnx_storage_tests::{CASES, check_sql};
+use attnx_storage_tests::{CASES, FileHost, check_file_storage, check_sql};
 use futures::executor::block_on;
 use serde_json::json;
+
+struct SqliteHost;
+
+impl FileHost for SqliteHost {
+    type Storage = attnx_sqlite::Sqlite;
+
+    fn open(&self, path: &Path) -> Result<Self::Storage, StorageError> {
+        attnx_sqlite::open(path)
+    }
+
+    fn lock_path(&self, path: &Path) -> PathBuf {
+        attnx_sqlite::lock_path(path)
+    }
+
+    fn exec_sql(&self, path: &Path, sql: &str) {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(sql).unwrap();
+    }
+
+    fn query_i64(&self, path: &Path, sql: &str) -> i64 {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn query_string(&self, path: &Path, sql: &str) -> String {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+}
+
+#[test]
+fn a_sqlite_file_passes_every_file_storage_case() {
+    let folder = tempfile::tempdir().unwrap();
+    block_on(check_file_storage(&SqliteHost, folder.path()));
+}
 
 #[test]
 fn a_sqlite_file_passes_every_storage_case() {
@@ -91,45 +128,6 @@ fn a_closed_file_can_be_copied_whole() {
 }
 
 #[test]
-fn a_file_of_a_newer_schema_is_refused_unchanged() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("session.db");
-    drop(attnx_sqlite::open(&path).unwrap());
-    let connection = rusqlite::Connection::open(&path).unwrap();
-    connection
-        .execute_batch(
-            "UPDATE session SET schema = 1000;
-             ALTER TABLE session RENAME COLUMN next_id TO next;
-             ALTER TABLE entries RENAME TO items;
-             DROP INDEX tasks_by_kind;",
-        )
-        .unwrap();
-    drop(connection);
-    let schema = || {
-        let connection = rusqlite::Connection::open(&path).unwrap();
-        let mut names = connection
-            .prepare("SELECT group_concat(name || ifnull(sql, '')) FROM sqlite_master")
-            .unwrap();
-        names.query_row([], |row| row.get::<_, String>(0)).unwrap()
-    };
-    let before = schema();
-    let refused = attnx_sqlite::open(&path).err();
-    assert!(matches!(refused, Some(StorageError::Failed(message)) if message.contains("1000")));
-    assert_eq!(schema(), before);
-}
-
-#[test]
-fn a_session_is_open_only_once() {
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("session.db");
-    let first = attnx_sqlite::open(&path).unwrap();
-    let busy = StorageError::Failed("another process works on it".into());
-    assert_eq!(attnx_sqlite::open(&path).err(), Some(busy));
-    drop(first);
-    assert!(attnx_sqlite::open(&path).is_ok());
-}
-
-#[test]
 fn a_sqlite_file_keeps_the_promises_of_sql() {
     let folder = tempfile::tempdir().unwrap();
     check_sql(&attnx_sqlite::File::open(folder.path().join("checked.db")).unwrap());
@@ -139,17 +137,50 @@ fn a_sqlite_file_keeps_the_promises_of_sql() {
 fn forward_only_migrations_upgrade_v1_and_roll_back_on_failure() {
     use attnx_kernel::{SQLITE_MIGRATIONS, SQLITE_SCHEMA_VERSION, SqliteMigration, SqliteStorage};
 
-    // 1. Create a genuine v1 database using only migration 1, write data, then open with full
-    //    migrations and verify it upgrades atomically to SQLITE_SCHEMA_VERSION.
+    // 0. Brand-new database uses WAL + auto_vacuum=INCREMENTAL (2).
     let folder = tempfile::tempdir().unwrap();
+    let fresh = folder.path().join("fresh.db");
+    {
+        let storage = attnx_sqlite::open(&fresh).unwrap();
+        storage.close().unwrap();
+        let conn = rusqlite::Connection::open(&fresh).unwrap();
+        let auto_vacuum: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(auto_vacuum, 2, "fresh DB must use auto_vacuum=INCREMENTAL");
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+    }
+
+    // 1. Create a genuine v1 database using only migration 1, write root + entry + forked
+    //    conversation, then open with full migrations and verify it upgrades atomically to
+    //    SQLITE_SCHEMA_VERSION (backfilling initialized, parent_conversation, prunable, index,
+    //    and switching auto_vacuum to INCREMENTAL).
     let path = folder.path().join("v1.db");
     block_on(async {
         let v1_file = attnx_sqlite::File::open(&path).unwrap();
         let v1_storage =
             SqliteStorage::open_with_migrations(v1_file, &SQLITE_MIGRATIONS[..1]).unwrap();
         let root = serde_json::from_value(json!({"id": ROOT_CONVERSATION})).unwrap();
+        let entry = serde_json::from_value(json!({
+            "id": 2,
+            "conversationId": ROOT_CONVERSATION,
+            "kind": "message",
+        }))
+        .unwrap();
+        let fork = serde_json::from_value(json!({
+            "id": 3,
+            "parent": {"conversationId": ROOT_CONVERSATION, "at": 2},
+        }))
+        .unwrap();
         v1_storage
-            .commit(&[vec![Write::Conversation(root)]])
+            .commit(&[vec![
+                Write::Conversation(root),
+                Write::Entry(entry),
+                Write::Conversation(fork),
+            ]])
             .await
             .unwrap();
         v1_storage.close().unwrap();
@@ -162,12 +193,19 @@ fn forward_only_migrations_upgrade_v1_and_roll_back_on_failure() {
         assert_eq!(version, 1);
     }
 
-    // Reopen with default migrations -> upgrades to v2 and preserves all records.
+    // Reopen with default migrations -> upgrades to v3, preserves all records, backfills columns.
     block_on(async {
         let upgraded = attnx_sqlite::open(&path).unwrap();
         assert!(
             upgraded
                 .conversation(ROOT_CONVERSATION)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            upgraded
+                .conversation(ConversationId(3))
                 .await
                 .unwrap()
                 .is_some()
@@ -180,6 +218,49 @@ fn forward_only_migrations_upgrade_v1_and_roll_back_on_failure() {
             .query_row("SELECT schema FROM session", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, SQLITE_SCHEMA_VERSION);
+        let initialized: i64 = conn
+            .query_row("SELECT initialized FROM session", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(initialized, 1);
+        let parent_conv: Option<i64> = conn
+            .query_row(
+                "SELECT parent_conversation FROM conversations WHERE id = 3",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(parent_conv, Some(ROOT_CONVERSATION.0 as i64));
+        let root_parent: Option<i64> = conn
+            .query_row(
+                "SELECT parent_conversation FROM conversations WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(root_parent, None);
+        let prunable: i64 = conn
+            .query_row(
+                "SELECT prunable FROM conversations WHERE id = 3",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(prunable, 0);
+        let has_parent_idx: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'conversations_by_parent_conversation'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_parent_idx, 1);
+        let auto_vacuum: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            auto_vacuum, 2,
+            "upgraded v1 DB must switch to auto_vacuum=INCREMENTAL"
+        );
         let mut stmt = conn
             .prepare("SELECT version FROM schema_migrations ORDER BY version")
             .unwrap();
@@ -188,7 +269,7 @@ fn forward_only_migrations_upgrade_v1_and_roll_back_on_failure() {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(applied, vec![1, 2]);
+        assert_eq!(applied, vec![1, 2, 3]);
     }
 
     // 2. Reopening at the current schema is idempotent.
@@ -200,10 +281,11 @@ fn forward_only_migrations_upgrade_v1_and_roll_back_on_failure() {
     let failing = [
         SQLITE_MIGRATIONS[0],
         SQLITE_MIGRATIONS[1],
+        SQLITE_MIGRATIONS[2],
         SqliteMigration {
-            version: 3,
+            version: 4,
             statements: &[
-                "CREATE TABLE extra_v3 (id INTEGER PRIMARY KEY) STRICT",
+                "CREATE TABLE extra_v4 (id INTEGER PRIMARY KEY) STRICT",
                 "INSERT INTO nonexistent_table VALUES (1)",
             ],
         },
@@ -219,7 +301,7 @@ fn forward_only_migrations_upgrade_v1_and_roll_back_on_failure() {
         assert_eq!(version, SQLITE_SCHEMA_VERSION);
         let has_extra: i64 = conn
             .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name = 'extra_v3'",
+                "SELECT count(*) FROM sqlite_master WHERE name = 'extra_v4'",
                 [],
                 |row| row.get(0),
             )
@@ -230,7 +312,7 @@ fn forward_only_migrations_upgrade_v1_and_roll_back_on_failure() {
         );
     }
 
-    // 4. Real 0.1.0.db session fixture upgrades from v1 to v2 cleanly.
+    // 4. Real 0.1.0.db session fixture upgrades from v1 to v3 cleanly and marks session initialized.
     let shipped = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../attnx/tests/sessions/0.1.0.db"
@@ -244,4 +326,12 @@ fn forward_only_migrations_upgrade_v1_and_roll_back_on_failure() {
         .query_row("SELECT schema FROM session", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, SQLITE_SCHEMA_VERSION);
+    let initialized: i64 = conn
+        .query_row("SELECT initialized FROM session", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(initialized, 1);
+    let auto_vacuum: i64 = conn
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(auto_vacuum, 2);
 }

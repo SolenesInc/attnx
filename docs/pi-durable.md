@@ -58,7 +58,7 @@ sessions in `tests/pi-durable`.
 | Changes to a document | Recorded as the callback assigns them | The difference between the value before and after the callback, so an assignment that changes nothing stores nothing |
 | What follows from a change to a task: marks on the work below an aborted or failed one, on the rest of a wait that fails fast, and the end of an owner after its last work | Written by later commits, which the next process repeats after a crash | Written by the commit that makes the change |
 | Aborting a task that runs | Its handler gets a signal, and the abort waits until it returns | Its phase is dropped where it waits. Then the abort handler runs |
-| A phase that throws or panics | Faults the task | An error faults the task. A panic is a crash, which counts towards the limit of five restarts |
+| A phase that throws or panics | Faults the task | Both errors and panics fault only that task (via `catch_unwind` around migration, phase execution, and `faulted` settlement, falling back to plain faulting if `faulted` itself panics), so sibling chats in one process keep running |
 | Timers for sleeping tasks | The harness arms them, or asks the host through `onWake` | `Runner::drive` returns the time of the next one, and `Runner::serve` waits for it on the host's clock |
 | A host that stops in the middle of its tasks but lives on | Closes the harness | Can drop `Runner::drive`. That cuts the running tasks off as a crash does, and the next drive takes them over. Closing the session stops them in order |
 | How often in a row a task may be cut off | A setting, five unless the host says otherwise | Five |
@@ -67,7 +67,7 @@ sessions in `tests/pi-durable`.
 | A change that is shown before it is stored (`§4.1`) | A commit marked as deferred, stored after a second, on close, or with the next commit that opens the document | `Session::show`, which changes one document in memory. The next commit that opens the document stores it. Whoever shows changes also decides how often to commit them |
 | What a watch of a document answers (`§9.1`) | A handle that holds the present value and sends changes | `Watch::next`, which returns the whole document once it differs from the last answer |
 | When a document leaves memory after ten idle minutes | A timer, or the next commit | The next commit |
-| Two processes that open one session | Is forbidden, and nothing checks it | The second one cannot open a SQLite file |
+| Two processes that open one session | Is forbidden, and nothing checks it | The second one cannot open a SQLite file, enforced by an advisory `<db>.lock` file that is never unlinked while SQLite uses `locking_mode = NORMAL` for concurrent WAL reads and writes |
 | When a commit to a SQLite file survives a power cut | Later, at the next checkpoint | Before its caller hears that it is stored |
 | What a definition does for a task that ends as faulted | The harness settles what it knows of | `Task::faulted`, which runs in the commit that ends the task |
 
@@ -123,7 +123,7 @@ Code mode (`§7.6`):
 
 | What | pi-durable | attnx |
 | --- | --- | --- |
-| The engine | QuickJS, in a sandbox that the host gives, one for Node and one for Cloudflare | PsychoScript, on the thread of the session and the same everywhere. While it computes, nothing else in the session goes on |
+| The engine | QuickJS, in a sandbox that the host gives, one for Node and one for Cloudflare | PsychoScript, the same everywhere. On native targets each program's stretches compile and run on a dedicated worker thread so long scripts never stall sibling chats on the session thread (cancelling a run sets an atomic flag checked at host calls and detaches a mid-stretch worker without blocking the session thread, letting its step/CPU limit end pure-compute loops); on `wasm32` it runs inline on the session thread |
 | How a program goes on after a crash | From its start, with a journal of every value that it got from outside, and a check that host and engine are the same | From its start, with the kept values as they were when it began and the results that it had heard, in the order and at the times at which it had heard them. Nothing else reaches it |
 | A program that makes other calls after a crash than before | Fails | The same. The model hears of the calls that were made |
 | A program whose calls all wait for a person | Is stopped at once, and starts again when one has ended | The same after a second for legacy calls, so a program that decides for the person costs no start. With `Host::with_movable_programs`, a program host parks as soon as every open nested call is sleeping or waiting (including approvals, deferred bindings, and waited agents), dropping the PsychoScript VM until one ends |

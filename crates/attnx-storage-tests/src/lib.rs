@@ -6,6 +6,8 @@
 
 mod commits;
 mod documents;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod file;
 mod probe;
 mod records;
 mod sql;
@@ -13,6 +15,8 @@ mod sql;
 use attnx_kernel::Storage;
 use futures::future::LocalBoxFuture;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use file::{FileHost, check_file_storage};
 pub use sql::check_sql;
 
 pub struct Case {
@@ -45,6 +49,8 @@ pub const CASES: &[Case] = cases![
     commits::a_batch_that_is_wrong_in_itself_is_refused_like_any_other,
     commits::a_copy_reads_what_the_batches_before_it_left,
     commits::every_kind_of_record_shares_one_id_space,
+    commits::session_initialized_starts_false_and_turns_true_on_committed_conversation,
+    commits::concurrent_reads_and_writes,
     commits::a_closed_storage_answers_nothing,
     records::a_value_is_read_as_it_was_written,
     records::entries_are_ordered_by_id_not_by_commit,

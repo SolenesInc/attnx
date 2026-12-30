@@ -1,27 +1,113 @@
 //! The engine that runs a program. Nothing outside this file knows which one it is.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-thread_local! {
-    static ACTIVE_VMS: Cell<usize> = const { Cell::new(0) };
-}
-
-/// Number of live PsychoScript VM sessions currently resident on this thread.
-/// Drops to 0 when every waiting program has parked or finished.
-pub fn active_vms() -> usize {
-    ACTIVE_VMS.with(Cell::get)
-}
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use attnx_agent::{MAX_STORE_BYTES, MAX_STORE_VALUE_BYTES};
+use futures::FutureExt;
+use futures::future::LocalBoxFuture;
 use psychoscript::{
     Clock, ClockProvider, CompileOptions, CompiledModule, Diagnostic, DiagnosticKind, HostCtx,
     Limits, LiveSession, ProgramOptions, Root, Runtime, SeededRandom, Val,
 };
 use serde_json::{Map, Value};
+
+#[derive(Default)]
+struct ThreadMetrics {
+    active_vms: AtomicUsize,
+    #[cfg(not(target_arch = "wasm32"))]
+    in_flight: std::sync::Mutex<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    in_flight_done: std::sync::Condvar,
+}
+
+thread_local! {
+    static THREAD_METRICS: Arc<ThreadMetrics> = Arc::new(ThreadMetrics::default());
+}
+
+fn current_metrics() -> Arc<ThreadMetrics> {
+    THREAD_METRICS.with(Arc::clone)
+}
+
+/// Number of live PsychoScript VM sessions owned by this session thread (including those running
+/// on off-thread workers). Drops to 0 when every waiting program has parked or finished.
+pub fn active_vms() -> usize {
+    THREAD_METRICS.with(|metrics| metrics.active_vms.load(Ordering::Acquire))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod sync_drain {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{ThreadMetrics, current_metrics};
+
+    /// RAII handle that settles an in-flight stretch at most once, whether the worker finishes,
+    /// panics, or the session-thread future is dropped on cancellation.
+    pub(crate) struct Ticket {
+        metrics: Arc<ThreadMetrics>,
+        settled: Arc<AtomicBool>,
+    }
+
+    impl Ticket {
+        pub fn start(metrics: Arc<ThreadMetrics>) -> (Self, Self) {
+            {
+                let mut count = metrics.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                *count += 1;
+            }
+            let settled = Arc::new(AtomicBool::new(false));
+            (
+                Ticket {
+                    metrics: metrics.clone(),
+                    settled: settled.clone(),
+                },
+                Ticket { metrics, settled },
+            )
+        }
+    }
+
+    impl Drop for Ticket {
+        fn drop(&mut self) {
+            if !self.settled.swap(true, Ordering::AcqRel) {
+                let mut count = self
+                    .metrics
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.metrics.in_flight_done.notify_all();
+                }
+            }
+        }
+    }
+
+    /// Waits until every currently awaited off-thread code-mode stretch started by this thread
+    /// finishes, returning whether any stretch was in flight. For synchronous
+    /// `LocalPool::run_until_stalled` test harnesses that need to wake on off-thread completions
+    /// without sleeping.
+    pub fn wait_for_stretches() -> bool {
+        let metrics = current_metrics();
+        let mut count = metrics.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if *count == 0 {
+            return false;
+        }
+        while *count > 0 {
+            count = metrics
+                .in_flight_done
+                .wait(count)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        true
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use sync_drain::wait_for_stretches;
 
 /// How many steps a program computes until its next call. The largest healthy one that was measured, a
 /// diff of 1,500 by 1,500 lines, takes 117 million. A loop without an end reaches the limit after
@@ -46,7 +132,7 @@ const PRELUDE: &str = include_str!("prelude.js");
 
 /// A program that runs. What it does follows from its code, the tools, its start values, the time,
 /// the seed and what it hears, and from nothing else.
-pub(crate) struct Machine {
+struct Machine {
     engine: LiveSession,
     /// The functions of the prelude.
     start: Root,
@@ -55,6 +141,7 @@ pub(crate) struct Machine {
     told: Told,
     open: Rc<RefCell<Open>>,
     store: Rc<RefCell<StoreState>>,
+    metrics: Arc<ThreadMetrics>,
 }
 
 struct StoreState {
@@ -169,6 +256,8 @@ pub(crate) struct Stretch {
     pub lines: Vec<String>,
     /// What it returned, or why it failed.
     pub end: Option<Result<Option<String>, String>>,
+    /// Store mutations collected once the program ends with `Ok`.
+    pub store_updates: BTreeMap<String, Option<Value>>,
 }
 
 type Told = Rc<RefCell<Stretch>>;
@@ -184,13 +273,18 @@ impl ClockProvider for Time {
 
 impl Machine {
     /// Takes the body of an async function. Fails when that is no program.
-    pub fn new(
+    fn new(
         code: &str,
-        tools: &[&str],
+        tools: &[String],
         start_values: &BTreeMap<String, Value>,
         now: u64,
         seed: u64,
+        cancelled: Arc<AtomicBool>,
+        metrics: Arc<ThreadMetrics>,
     ) -> Result<Self, String> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
         let time = Arc::new(AtomicU64::new(now));
         let limits = Limits {
             max_steps: Some(STEPS),
@@ -213,11 +307,18 @@ impl Machine {
         let options = ProgramOptions::default();
         let mut engine = LiveSession::start_boot_only(&runtime, &options).map_err(why)?;
         let roots = engine.enter(|cx| {
-            let roots = set_up(cx, &prelude, &program, tools, (&told, &open, &store));
+            let roots = set_up(
+                cx,
+                &prelude,
+                &program,
+                tools,
+                (&told, &open, &store),
+                &cancelled,
+            );
             roots.map_err(|error| cx.format_val(error))
         });
         let (start, hear) = roots.map_err(why)??;
-        ACTIVE_VMS.with(|count| count.set(count.get() + 1));
+        metrics.active_vms.fetch_add(1, Ordering::AcqRel);
         Ok(Machine {
             engine,
             start,
@@ -226,21 +327,17 @@ impl Machine {
             told,
             open,
             store,
+            metrics,
         })
     }
 
-    /// Per-key store mutations made by this program.
-    pub fn take_store_updates(&mut self) -> BTreeMap<String, Option<Value>> {
-        self.store.borrow_mut().take_updates()
-    }
-
     /// Runs the program until it waits or ends.
-    pub fn start(&mut self) -> Stretch {
+    fn start(&mut self) -> Stretch {
         self.run(self.start, |_| Vec::new())
     }
 
     /// Gives the program the result of its call, and runs it until it waits again or ends.
-    pub fn hear(&mut self, call: usize, at: u64, result: Result<Value, String>) -> Stretch {
+    fn hear(&mut self, call: usize, at: u64, result: Result<Value, String>) -> Stretch {
         self.time.store(at, Ordering::Relaxed);
         self.open.borrow_mut().end(call);
         self.run(self.hear, |cx| {
@@ -284,13 +381,268 @@ impl Machine {
         if let Err(error) = ran.map_err(why).flatten() {
             stretch.end = Some(Err(error));
         }
+        if matches!(stretch.end, Some(Ok(_))) {
+            stretch.store_updates = self.store.borrow_mut().take_updates();
+        }
         stretch
     }
 }
 
 impl Drop for Machine {
     fn drop(&mut self) {
-        ACTIVE_VMS.with(|count| count.set(count.get().saturating_sub(1)));
+        self.metrics.active_vms.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Drives a program's stretches off the session thread on native targets (with atomic
+/// cancellation) and inline on `wasm32`.
+pub(crate) struct Worker {
+    #[cfg(not(target_arch = "wasm32"))]
+    inner: NativeWorker,
+    #[cfg(target_arch = "wasm32")]
+    machine: Option<Machine>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct NativeWorker {
+    cmd_tx: Option<std::sync::mpsc::Sender<WorkerCmd>>,
+    cancelled: Arc<AtomicBool>,
+    in_flight: bool,
+    metrics: Arc<ThreadMetrics>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum WorkerCmd {
+    Hear {
+        call: usize,
+        at: u64,
+        result: Result<Value, String>,
+        reply: futures::channel::oneshot::Sender<Stretch>,
+        ticket: sync_drain::Ticket,
+    },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for NativeWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        // Dropping `cmd_tx` wakes an idle worker blocked on `cmd_rx.recv()`.
+        drop(self.cmd_tx.take());
+        // If no stretch is currently running (normal completion or VM parking), join so the VM
+        // has finished dropping (`active_vms()` reflects 0) before drop returns. If a stretch is
+        // actively running when cancelled, never stall the session thread waiting on it: the
+        // worker observes `cancelled` at host callbacks (or its CPU/step limit) and exits on its
+        // own.
+        if !self.in_flight
+            && let Some(thread) = self.thread.take()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_or_reply(
+    machine: &mut Option<Machine>,
+    stretch: Stretch,
+    send: impl FnOnce(Stretch) -> bool,
+    ticket: sync_drain::Ticket,
+    cancelled: &AtomicBool,
+) -> bool {
+    let finished = stretch.end.is_some();
+    if finished {
+        // Drop the VM before replying so `active_vms()` is already decremented when the reply
+        // arrives on the session thread.
+        drop(machine.take());
+    }
+    let sent = send(stretch);
+    drop(ticket);
+    !finished && sent && !cancelled.load(Ordering::Acquire)
+}
+
+impl Worker {
+    /// Compiles and runs the program's first stretch.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start(
+        code: String,
+        tools: Vec<String>,
+        start_values: BTreeMap<String, Value>,
+        now: u64,
+        seed: u64,
+    ) -> LocalBoxFuture<'static, Result<(Self, Stretch), String>> {
+        let metrics = current_metrics();
+        async move {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let worker_cancelled = cancelled.clone();
+            let worker_metrics = metrics.clone();
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<WorkerCmd>();
+            let (first_tx, first_rx) =
+                futures::channel::oneshot::channel::<Result<Stretch, String>>();
+            let (session_ticket, worker_ticket) = sync_drain::Ticket::start(metrics.clone());
+
+            let thread = std::thread::Builder::new()
+                .name("attnx-codemode".into())
+                .spawn(move || {
+                    let first_ticket = worker_ticket;
+                    let mut machine = match Machine::new(
+                        &code,
+                        &tools,
+                        &start_values,
+                        now,
+                        seed,
+                        worker_cancelled.clone(),
+                        worker_metrics,
+                    ) {
+                        Ok(machine) => Some(machine),
+                        Err(why) => {
+                            let _ = first_tx.send(Err(why));
+                            drop(first_ticket);
+                            return;
+                        }
+                    };
+                    if worker_cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let first = machine.as_mut().unwrap().start();
+                    if !finish_or_reply(
+                        &mut machine,
+                        first,
+                        |s| first_tx.send(Ok(s)).is_ok(),
+                        first_ticket,
+                        &worker_cancelled,
+                    ) {
+                        return;
+                    }
+                    while let Ok(WorkerCmd::Hear {
+                        call,
+                        at,
+                        result,
+                        reply,
+                        ticket,
+                    }) = cmd_rx.recv()
+                    {
+                        if worker_cancelled.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let stretch = machine.as_mut().unwrap().hear(call, at, result);
+                        if !finish_or_reply(
+                            &mut machine,
+                            stretch,
+                            |s| reply.send(s).is_ok(),
+                            ticket,
+                            &worker_cancelled,
+                        ) {
+                            return;
+                        }
+                    }
+                })
+                .map_err(|error| format!("Could not start the program worker: {error}"))?;
+
+            let mut worker = Worker {
+                inner: NativeWorker {
+                    cmd_tx: Some(cmd_tx),
+                    cancelled,
+                    in_flight: true,
+                    metrics,
+                    thread: Some(thread),
+                },
+            };
+
+            let outcome = first_rx
+                .await
+                .map_err(|_| "The program worker stopped unexpectedly.".to_owned())?;
+            worker.inner.in_flight = false;
+            drop(session_ticket);
+            let stretch = outcome?;
+            Ok((worker, stretch))
+        }
+        .boxed_local()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn hear<'a>(
+        &'a mut self,
+        call: usize,
+        at: u64,
+        result: Result<Value, String>,
+    ) -> LocalBoxFuture<'a, Result<Stretch, String>> {
+        async move {
+            let Some(cmd_tx) = self.inner.cmd_tx.as_ref() else {
+                return Err("The program worker is no longer running.".into());
+            };
+            let (reply_tx, reply_rx) = futures::channel::oneshot::channel();
+            let (session_ticket, worker_ticket) =
+                sync_drain::Ticket::start(self.inner.metrics.clone());
+            self.inner.in_flight = true;
+            if cmd_tx
+                .send(WorkerCmd::Hear {
+                    call,
+                    at,
+                    result,
+                    reply: reply_tx,
+                    ticket: worker_ticket,
+                })
+                .is_err()
+            {
+                self.inner.in_flight = false;
+                drop(session_ticket);
+                return Err("The program worker stopped unexpectedly.".into());
+            }
+            let stretch = reply_rx
+                .await
+                .map_err(|_| "The program worker stopped unexpectedly.".to_owned())?;
+            self.inner.in_flight = false;
+            drop(session_ticket);
+            Ok(stretch)
+        }
+        .boxed_local()
+    }
+
+    /// Compiles and runs the program's first stretch inline on `wasm32`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn start(
+        code: String,
+        tools: Vec<String>,
+        start_values: BTreeMap<String, Value>,
+        now: u64,
+        seed: u64,
+    ) -> LocalBoxFuture<'static, Result<(Self, Stretch), String>> {
+        let outcome = Machine::new(
+            &code,
+            &tools,
+            &start_values,
+            now,
+            seed,
+            Arc::new(AtomicBool::new(false)),
+            current_metrics(),
+        )
+        .map(|mut machine| {
+            let stretch = machine.start();
+            let machine = stretch.end.is_none().then_some(machine);
+            (Worker { machine }, stretch)
+        });
+        futures::future::ready(outcome).boxed_local()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn hear<'a>(
+        &'a mut self,
+        call: usize,
+        at: u64,
+        result: Result<Value, String>,
+    ) -> LocalBoxFuture<'a, Result<Stretch, String>> {
+        let outcome = match self.machine.as_mut() {
+            Some(machine) => {
+                let stretch = machine.hear(call, at, result);
+                if stretch.end.is_some() {
+                    self.machine = None;
+                }
+                Ok(stretch)
+            }
+            None => Err("The program worker is no longer running.".into()),
+        };
+        futures::future::ready(outcome).boxed_local()
     }
 }
 
@@ -318,13 +670,17 @@ fn set_up<'a>(
     cx: &mut HostCtx<'a>,
     prelude: &CompiledModule,
     program: &CompiledModule,
-    tools: &[&str],
+    tools: &[String],
     (told, open, store): (&Told, &Rc<RefCell<Open>>, &Rc<RefCell<StoreState>>),
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<(Root, Root), Val<'a>> {
     let names: Vec<Val> = tools.iter().map(|name| cx.string(name)).collect();
     let names = cx.array(&names);
-    let (calls, open) = (told.clone(), open.clone());
+    let (calls, open, ask_cancel) = (told.clone(), open.clone(), cancelled.clone());
     let ask = cx.local_fn("ask", move |cx, args| {
+        if ask_cancel.load(Ordering::Acquire) {
+            return Err(cx.error("cancelled"));
+        }
         let tool = text(cx, args.get(0)).unwrap_or_default();
         let arguments = text(cx, args.get(1)).unwrap_or_default();
         let read = serde_json::from_str(&arguments);
@@ -345,8 +701,11 @@ fn set_up<'a>(
         });
         Ok(Val::undefined())
     })?;
-    let put_store = store.clone();
+    let (put_store, put_cancel) = (store.clone(), cancelled.clone());
     let put = cx.local_fn("put", move |cx, args| {
+        if put_cancel.load(Ordering::Acquire) {
+            return Err(cx.error("cancelled"));
+        }
         let key = text(cx, args.get(0)).unwrap_or_default();
         match text(cx, args.get(1)) {
             None => {
@@ -362,8 +721,11 @@ fn set_up<'a>(
             }
         }
     })?;
-    let get_store = store.clone();
+    let (get_store, get_cancel) = (store.clone(), cancelled.clone());
     let get = cx.local_fn("get", move |cx, args| {
+        if get_cancel.load(Ordering::Acquire) {
+            return Err(cx.error("cancelled"));
+        }
         let key = text(cx, args.get(0)).unwrap_or_default();
         let state = get_store.borrow();
         match state.values.get(&key) {

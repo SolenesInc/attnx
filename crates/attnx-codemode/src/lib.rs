@@ -15,8 +15,11 @@ use futures::future::LocalBoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::machine::Machine;
 pub use crate::machine::active_vms;
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use crate::machine::wait_for_stretches;
+use crate::machine::{Stretch, Worker};
 
 /// How many calls and notes the model hears of at the end.
 const TOLD: usize = 20;
@@ -137,23 +140,25 @@ impl Tool for CodeMode {
             } else {
                 call.arguments::<Arguments>()?.code
             };
-            let tools: Vec<&str> = call.tools().map(|tool| tool.name.as_str()).collect();
+            let tools: Vec<String> = call.tools().map(|tool| tool.name.clone()).collect();
             let mut calls = call.calls().await?;
             // Two programs that begin at the same time get different numbers.
             let seed = (calls.began_at() << 20) ^ call.number();
             let mut notes = Vec::new();
-            let (end, store_updates) =
-                match Machine::new(&code, &tools, calls.start_values(), calls.began_at(), seed) {
-                    Ok(mut machine) => {
-                        let end = follow(&mut machine, call, &mut calls, &mut notes).await;
-                        let updates = match &end {
-                            Ok(_) => machine.take_store_updates(),
-                            Err(_) => BTreeMap::new(),
-                        };
-                        (end, updates)
-                    }
-                    Err(why) => (Err(why), BTreeMap::new()),
-                };
+            let (end, store_updates) = match Worker::start(
+                code,
+                tools,
+                calls.start_values().clone(),
+                calls.began_at(),
+                seed,
+            )
+            .await
+            {
+                Ok((mut worker, first)) => {
+                    follow(&mut worker, first, call, &mut calls, &mut notes).await
+                }
+                Err(why) => (Err(why), BTreeMap::new()),
+            };
             calls.stop().await?;
             result(end, store_updates, call, &calls, notes).await
         }
@@ -163,12 +168,15 @@ impl Tool for CodeMode {
 
 /// Runs the program to its end, and collects what the tools say about their output.
 async fn follow(
-    machine: &mut Machine,
+    worker: &mut Worker,
+    mut stretch: Stretch,
     call: &Call<'_>,
     calls: &mut Calls<'_>,
     notes: &mut Vec<String>,
-) -> Result<Option<String>, String> {
-    let mut stretch = machine.start();
+) -> (
+    Result<Option<String>, String>,
+    BTreeMap<String, Option<Value>>,
+) {
     loop {
         for line in stretch.lines {
             call.put_out(&(line + "\n"));
@@ -177,13 +185,19 @@ async fn follow(
             calls.make(tool, arguments);
         }
         if let Some(end) = stretch.end {
-            return end;
+            return (end, stretch.store_updates);
         }
-        let heard = calls.hear().await.map_err(|error| match error {
-            ToolError::Failed(why) | ToolError::Arguments(why) => why,
-        })?;
-        let Some(heard) = heard else {
-            return Err("It waited for something that no call brings.".into());
+        let heard = match calls.hear().await {
+            Ok(Some(heard)) => heard,
+            Ok(None) => {
+                return (
+                    Err("It waited for something that no call brings.".into()),
+                    BTreeMap::new(),
+                );
+            }
+            Err(ToolError::Failed(why) | ToolError::Arguments(why)) => {
+                return (Err(why), BTreeMap::new());
+            }
         };
         let output = heard.found.output;
         let result = if calls.structured()
@@ -198,7 +212,10 @@ async fn follow(
             notes.extend(said.map(|note| format!("{what}: {}", start_of(note, NOTE))));
             Ok(Value::String(text(output.content)))
         };
-        stretch = machine.hear(heard.number, heard.at, result);
+        stretch = match worker.hear(heard.number, heard.at, result).await {
+            Ok(stretch) => stretch,
+            Err(why) => return (Err(why), BTreeMap::new()),
+        };
     }
 }
 

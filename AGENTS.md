@@ -7,9 +7,11 @@ A durable coding agent as a Rust library. Read [README.md](README.md) first, and
 
 - The core does no I/O. It is every crate except `attnx`, `attnx-sqlite` and the tests. It reaches
   the world only through traits that the host implements, and it builds for
-  `wasm32-unknown-unknown`. Never call the system clock, threads, files or the network from it. The
-  engine of code mode does two of these itself, outside of wasm: it measures how long a program
-  computes, and it compiles deeply nested code on a thread that it waits for.
+  `wasm32-unknown-unknown`. Never call the system clock, threads, files or the network from it.
+  Outside of wasm, code mode is the sole exception: `attnx-codemode` runs each program's
+  PsychoScript stretches on a dedicated worker thread so long scripts never stall sibling chats on
+  the session thread, and PsychoScript itself measures how long a program computes and compiles
+  deeply nested code on a thread that it waits for.
 - Sessions run on one thread. Use `Rc` and local futures, not `Arc` and `Send`.
 - A caller hears that a commit is stored only after it is durable.
 - A Durable Object has no savepoints and no SQL transaction statements. Check a batch before you

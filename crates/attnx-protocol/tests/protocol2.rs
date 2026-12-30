@@ -335,6 +335,7 @@ impl Rig {
         binding: AgentBinding,
         skills: Option<SkillFinder>,
     ) -> Self {
+        machine::set_work_drain(attnx_codemode::wait_for_stretches);
         let client: Rc<RefCell<ProtoClient>> = Rc::default();
         let (echo, actors) = EchoActor::new();
         let clock = Rc::new(machine.clock());

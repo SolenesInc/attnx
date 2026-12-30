@@ -52,8 +52,11 @@ pub async fn run(sql: ObjectSql, code: String) -> Result<String, SessionError> {
 
 /// The numbers that were marked, in order.
 pub fn marks(sql: &ObjectSql) -> Result<Vec<i64>, String> {
-    sql.query("CREATE TABLE IF NOT EXISTS marks (number INTEGER)", &[])?;
-    let rows = sql.query("SELECT number FROM marks ORDER BY rowid", &[])?;
+    sql.query("CREATE TABLE IF NOT EXISTS marks (number INTEGER)", &[])
+        .map_err(|error| error.to_string())?;
+    let rows = sql
+        .query("SELECT number FROM marks ORDER BY rowid", &[])
+        .map_err(|error| error.to_string())?;
     let numbers = rows.into_iter().flatten().filter_map(|value| match value {
         SqlValue::Integer(number) => Some(number),
         _ => None,
@@ -83,7 +86,7 @@ impl Tool for Mark {
             let Number { number } = call.arguments()?;
             let mark = "INSERT INTO marks VALUES (?)";
             let marked = self.0.query(mark, &[SqlValue::Integer(number)]);
-            marked.map_err(ToolError::Failed)?;
+            marked.map_err(|error| ToolError::Failed(error.to_string()))?;
             Ok(ToolOutput::text("marked"))
         }
         .boxed_local()

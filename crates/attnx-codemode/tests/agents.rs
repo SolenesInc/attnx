@@ -19,10 +19,12 @@ use lab::*;
 use serde_json::json;
 
 fn with_agents(host: Host) -> Host {
+    set_work_drain(attnx_codemode::wait_for_stretches);
     host.tool(CodeMode).with_agents(AgentBinding::Immediate)
 }
 
 fn with_deferred_agents(host: Host) -> Host {
+    set_work_drain(attnx_codemode::wait_for_stretches);
     host.tool(CodeMode).with_agents(AgentBinding::Deferred)
 }
 
@@ -175,6 +177,7 @@ impl RoutedLab {
         binding: AgentBinding,
         queues: impl IntoIterator<Item = (&'static str, Vec<Turn>)>,
     ) -> Self {
+        set_work_drain(attnx_codemode::wait_for_stretches);
         let machine = Machine::new();
         let record = Record::default();
         let provider = Rc::new(RoutedProvider::new(queues));
@@ -362,6 +365,7 @@ impl Tool for ForgerTool {
 }
 
 fn with_agents_and_forger(host: Host) -> Host {
+    set_work_drain(attnx_codemode::wait_for_stretches);
     host.tool(CodeMode)
         .tool(ForgerTool)
         .with_agents(AgentBinding::Immediate)
@@ -3053,6 +3057,7 @@ fn update_freezes_model_and_effort_for_current_turn_and_applies_next_turn() {
             call("w1", "mid-turn"),
         ],
     ));
+    set_work_drain(attnx_codemode::wait_for_stretches);
     let machine = Machine::new();
     let record = Record::default();
     let host = Host::default()

@@ -16,6 +16,14 @@ pub enum StorageError {
     /// The caller asked for something that cannot be read. Only this call fails.
     #[error("{0}")]
     Request(String),
+    /// The database is corrupt or is not a valid SQLite database.
+    #[error("{0}")]
+    Corrupt(String),
+    /// The database uses a schema version newer than this build supports.
+    #[error(
+        "This session file uses schema version {found}, which is newer than the maximum version ({supported}) this version of attnx supports. Update attnx to open it."
+    )]
+    NewerSchema { found: i64, supported: i64 },
     /// Nothing is known about what the call did, so the session ends and is opened again.
     #[error("{0}")]
     Failed(String),
@@ -33,6 +41,9 @@ pub struct Stored {
 /// Everything that a storage can be asked. It answers with what is stored, and never waits for a
 /// commit that is on the way.
 pub trait Records {
+    /// Whether this session has already been initialized, even if conversation 1 was later deleted.
+    fn session_initialized(&self) -> Call<'_, bool>;
+
     fn conversation(&self, id: ConversationId) -> Call<'_, Option<ConversationRecord>>;
     fn scan_conversations(
         &self,

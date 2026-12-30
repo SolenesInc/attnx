@@ -25,6 +25,7 @@ use crate::storage::{
 pub struct MemoryStorage(RefCell<Option<State>>);
 
 struct State {
+    initialized: bool,
     next_id: u64,
     next_seq: u64,
     check: CheckState,
@@ -42,6 +43,7 @@ struct State {
 impl Default for MemoryStorage {
     fn default() -> Self {
         MemoryStorage(RefCell::new(Some(State {
+            initialized: false,
             next_id: 2,
             next_seq: 1,
             check: CheckState::default(),
@@ -114,6 +116,10 @@ impl Storage for MemoryStorage {
 }
 
 impl Records for MemoryStorage {
+    fn session_initialized(&self) -> Call<'_, bool> {
+        self.read(|state| Ok(state.initialized))
+    }
+
     fn conversation(&self, id: ConversationId) -> Call<'_, Option<ConversationRecord>> {
         self.read(|state| Ok(state.conversations.get(&id).cloned()))
     }
@@ -342,6 +348,7 @@ impl State {
     fn write_record(&mut self, write: &Write, seq: Seq) {
         match write {
             Write::Conversation(record) => {
+                self.initialized = true;
                 self.conversations.insert(record.id, record.clone());
             }
             Write::Entry(record) => {

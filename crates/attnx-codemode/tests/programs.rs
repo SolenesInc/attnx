@@ -20,12 +20,14 @@ use lab::*;
 use serde_json::json;
 
 fn with_movable(host: Host) -> Host {
+    set_work_drain(attnx_codemode::wait_for_stretches);
     host.tool(CodeMode)
         .with_agents(AgentBinding::Immediate)
         .with_movable_programs()
 }
 
 fn with_movable_deferred(host: Host) -> Host {
+    set_work_drain(attnx_codemode::wait_for_stretches);
     host.tool(CodeMode)
         .with_agents(AgentBinding::Deferred)
         .with_movable_programs()
@@ -191,6 +193,7 @@ impl RoutedLab {
         binding: AgentBinding,
         queues: impl IntoIterator<Item = (&'static str, Vec<Turn>)>,
     ) -> Self {
+        set_work_drain(attnx_codemode::wait_for_stretches);
         let machine = Machine::new();
         let record = Record::default();
         let provider = Rc::new(RoutedProvider::new(queues));
@@ -2853,7 +2856,10 @@ fn r4_nested_goes_on_inside_background_program_runs_and_keeps_origin_generation(
 fn r5_turn_stop_preview_finds_legacy_codemode_skips_self_and_lists_subagent_fg_programs() {
     // Part A: Non-movable (legacy) codemode spawning an agent MUST appear in StopScope::Turn!
     let lab = Lab::with(
-        |h| h.tool(CodeMode).with_agents(AgentBinding::Immediate),
+        |h| {
+            set_work_drain(attnx_codemode::wait_for_stretches);
+            h.tool(CodeMode).with_agents(AgentBinding::Immediate)
+        },
         [
             Turn::call(
                 "cm",

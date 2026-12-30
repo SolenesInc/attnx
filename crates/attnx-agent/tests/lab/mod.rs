@@ -17,7 +17,8 @@ use attnx_models::*;
 use attnx_telemetry::{Event, Telemetry};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
-pub use machine::Host as Machine;
+#[allow(unused_imports)]
+pub use machine::{Host as Machine, set_work_drain};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

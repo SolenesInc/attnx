@@ -7,13 +7,25 @@ use std::future::{Future, poll_fn};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use attnx_kernel::{Clock, Session, SessionError, Sql, SqlValue, SqliteStorage, Storage};
+use attnx_kernel::{
+    Clock, Session, SessionError, Sql, SqlValue, SqliteStorage, Storage, StorageError,
+};
 use attnx_sqlite::File;
 use futures::FutureExt;
 use futures::executor::LocalPool;
 use futures::future::{LocalBoxFuture, RemoteHandle};
 use futures::task::LocalSpawnExt;
 use tempfile::TempDir;
+
+thread_local! {
+    static WORK_DRAIN: Cell<Option<fn() -> bool>> = const { Cell::new(None) };
+}
+
+/// Registers an off-thread drain callback for synchronous `LocalPool::run_until_stalled` test
+/// harnesses on this thread.
+pub fn set_work_drain(drain: fn() -> bool) {
+    WORK_DRAIN.with(|slot| slot.set(Some(drain)));
+}
 
 pub struct Host {
     folder: TempDir,
@@ -146,7 +158,12 @@ impl Host {
     }
 
     pub fn work(&self) {
-        self.pool.borrow_mut().run_until_stalled();
+        loop {
+            self.pool.borrow_mut().run_until_stalled();
+            if !WORK_DRAIN.with(|slot| slot.get().is_some_and(|drain| drain())) {
+                break;
+            }
+        }
     }
 
     pub fn pass(&self, milliseconds: u64) {
@@ -198,26 +215,33 @@ impl Host {
 }
 
 impl Sql for SlowFile {
-    fn query(&self, sql: &str, values: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, String> {
+    fn query(&self, sql: &str, values: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, StorageError> {
         if self.1.unreadable.get() {
-            return Err("the disk cannot be read".into());
+            return Err(StorageError::Failed("the disk cannot be read".into()));
         }
         let file = self.0.borrow();
-        file.as_ref().ok_or(GONE)?.query(sql, values)
+        file.as_ref()
+            .ok_or_else(|| StorageError::Failed(GONE.into()))?
+            .query(sql, values)
     }
 
-    fn transaction(&self, work: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+    fn transaction(
+        &self,
+        work: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
         let file = self.0.borrow();
-        file.as_ref().ok_or(GONE)?.transaction(work)
+        file.as_ref()
+            .ok_or_else(|| StorageError::Failed(GONE.into()))?
+            .transaction(work)
     }
 
-    fn sync(&self) -> LocalBoxFuture<'_, Result<(), String>> {
+    fn sync(&self) -> LocalBoxFuture<'_, Result<(), StorageError>> {
         let disk = self.1.clone();
         let sync = disk.syncs.get() + 1;
         disk.syncs.set(sync);
         poll_fn(move |context| {
             if disk.broken.get() {
-                return Poll::Ready(Err(GONE.into()));
+                return Poll::Ready(Err(StorageError::Failed(GONE.into())));
             }
             if !disk.held.get() || sync <= disk.finished.get() {
                 return Poll::Ready(Ok(()));

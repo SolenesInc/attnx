@@ -12,7 +12,8 @@ use crate::batch::{
     replay,
 };
 use crate::ids::{
-    ConversationId, DocumentId, EntryId, MAX_NUMBER, RawId, Seq, SubmissionId, TaskId,
+    ConversationId, DocumentId, EntryId, MAX_NUMBER, ROOT_CONVERSATION, RawId, Seq, SubmissionId,
+    TaskId,
 };
 use crate::records::{
     ConversationRecord, DocumentAddress, DocumentRecord, EntryRecord, Point, Scope,
@@ -50,20 +51,43 @@ pub const SQLITE_MIGRATIONS: &[SqliteMigration] = &[
             "CREATE INDEX tasks_by_background ON tasks (background, id)",
         ],
     },
+    SqliteMigration {
+        version: 3,
+        statements: &[
+            "ALTER TABLE session ADD COLUMN initialized INTEGER NOT NULL DEFAULT 0",
+            "UPDATE session SET initialized = 1 WHERE EXISTS (SELECT 1 FROM conversations)",
+            "ALTER TABLE conversations ADD COLUMN parent_conversation INTEGER",
+            "ALTER TABLE conversations ADD COLUMN prunable INTEGER NOT NULL DEFAULT 0",
+            "UPDATE conversations SET parent_conversation = CAST(json_extract(record, '$.parent.conversationId') AS INTEGER) WHERE json_extract(record, '$.parent.conversationId') IS NOT NULL",
+            "CREATE INDEX conversations_by_parent_conversation ON conversations (parent_conversation, id)",
+        ],
+    },
 ];
 
 /// The latest SQLite schema version understood by this build.
-pub const SQLITE_SCHEMA_VERSION: i64 = 2;
+pub const SQLITE_SCHEMA_VERSION: i64 = 3;
 
 /// The SQLite that a host has: a file, or the database of a Durable Object.
 pub trait Sql {
-    fn query(&self, sql: &str, values: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, String>;
+    fn query(&self, sql: &str, values: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>, StorageError>;
 
     /// Runs `work` in one transaction and undoes all of it when `work` fails.
-    fn transaction(&self, work: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String>;
+    fn transaction(
+        &self,
+        work: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<(), StorageError>;
+
+    /// Runs a multi-statement read inside one consistent snapshot when supported by the host.
+    /// Hosts without concurrent writers (such as a Durable Object) run `work` directly.
+    fn read_transaction(
+        &self,
+        work: &mut dyn FnMut() -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        work()
+    }
 
     /// Resolves once every transaction before it survives a crash.
-    fn sync(&self) -> LocalBoxFuture<'_, Result<(), String>>;
+    fn sync(&self) -> LocalBoxFuture<'_, Result<(), StorageError>>;
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,12 +158,44 @@ impl<D: Sql> SqliteStorage<D> {
         sql: D,
         migrations: &[SqliteMigration],
     ) -> Result<Self, StorageError> {
-        let tables = Tables(sql);
-        let next_id = tables.set_up(migrations).map_err(StorageError::Failed)?;
+        let mut tables = Tables { sql, schema: 0 };
+        let (next_id, schema) = tables.set_up(migrations)?;
+        tables.schema = schema;
         Ok(SqliteStorage {
             tables: RefCell::new(Some(Rc::new(tables))),
             next_id: Cell::new(next_id),
         })
+    }
+
+    /// Opens a read-only view of an already-migrated SQLite database without writing to it.
+    pub fn open_read_only(sql: D) -> Self {
+        SqliteStorage {
+            tables: RefCell::new(Some(Rc::new(Tables {
+                sql,
+                schema: SQLITE_SCHEMA_VERSION,
+            }))),
+            next_id: Cell::new(0),
+        }
+    }
+
+    /// The next ID above every stored and minted one.
+    pub fn next_id(&self) -> u64 {
+        self.next_id.get()
+    }
+
+    /// Stores `batches` synchronously using `minted` as the floor for `session.next_id`.
+    /// Intended for hosts whose `Sql::transaction` commit is already durable (e.g. a dedicated
+    /// SQLite writer thread with `synchronous = FULL`).
+    pub fn commit_sync(
+        &self,
+        batches: &[Batch],
+        minted: u64,
+    ) -> Result<(Stored, u64), StorageError> {
+        let tables = self.tables()?;
+        let floor = self.next_id.get().max(minted);
+        let (stored, next_id) = tables.store(batches, floor)?;
+        self.next_id.set(next_id);
+        Ok((stored, next_id))
     }
 
     fn tables(&self) -> Result<Rc<Tables<D>>, StorageError> {
@@ -157,59 +213,66 @@ impl<D: Sql> SqliteStorage<D> {
 
 type Row = Vec<SqlValue>;
 
-struct Tables<D>(D);
+struct Tables<D> {
+    sql: D,
+    schema: i64,
+}
 
 impl<D: Sql> Tables<D> {
     /// Creates or migrates the tables of a session in strict ascending version order and returns
-    /// the next ID. Refuses a database written by a newer schema without mutating anything.
-    fn set_up(&self, migrations: &[SqliteMigration]) -> Result<u64, String> {
-        let target = migrations
-            .last()
-            .map(|m| m.version)
-            .ok_or("SQLite storage requires at least one migration.")?;
+    /// `(next_id, schema_version)`. Refuses a database written by a newer schema without mutating
+    /// anything.
+    fn set_up(&self, migrations: &[SqliteMigration]) -> Result<(u64, i64), StorageError> {
+        let target = migrations.last().map(|m| m.version).ok_or_else(|| {
+            StorageError::Failed("SQLite storage requires at least one migration.".into())
+        })?;
         for (index, migration) in migrations.iter().enumerate() {
             let expected = (index as i64) + 1;
             if migration.version != expected {
-                return Err(format!(
+                return Err(StorageError::Failed(format!(
                     "SQLite migrations must be numbered sequentially starting at 1. Expected version {expected}, got {}.",
                     migration.version
-                ));
+                )));
             }
         }
         // Inspect existing schema before starting any mutating transaction so a newer schema is
         // refused with zero writes.
         let created = "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session'";
-        let current = if self.0.query(created, &[])?.is_empty() {
+        let current = if self.sql.query(created, &[])?.is_empty() {
             0
         } else {
-            let schema = self.0.query("SELECT schema FROM session", &[])?;
-            let version = integer(schema.first().ok_or("the session row is missing")?, 0)? as i64;
+            let schema = self.sql.query("SELECT schema FROM session", &[])?;
+            let row = schema
+                .first()
+                .ok_or_else(|| StorageError::Failed("the session row is missing".into()))?;
+            let version = integer(row, 0).map_err(StorageError::Failed)? as i64;
             if version > target {
-                return Err(format!(
-                    "This session file uses schema version {version}, which is newer than the maximum version ({target}) this version of attnx supports. Update attnx to open it."
-                ));
+                return Err(StorageError::NewerSchema {
+                    found: version,
+                    supported: target,
+                });
             }
             if version < 1 {
-                return Err(format!(
+                return Err(StorageError::Failed(format!(
                     "This session file has an invalid schema version ({version}). Expected version 1 through {target}."
-                ));
+                )));
             }
             version
         };
         if current < target {
-            self.0.transaction(&mut || {
+            self.sql.transaction(&mut || {
                 for migration in migrations.iter().filter(|m| m.version > current) {
                     for chunk in migration.statements {
                         for statement in chunk.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                            self.0.query(statement, &[])?;
+                            self.sql.query(statement, &[])?;
                         }
                     }
                     if migration.version >= 2 {
-                        self.0.query(
+                        self.sql.query(
                             "INSERT INTO schema_migrations (version) VALUES (?)",
                             &[SqlValue::Integer(migration.version)],
                         )?;
-                        self.0.query(
+                        self.sql.query(
                             "UPDATE session SET schema = ?",
                             &[SqlValue::Integer(migration.version)],
                         )?;
@@ -218,12 +281,28 @@ impl<D: Sql> Tables<D> {
                 Ok(())
             })?;
         }
-        let row = self.0.query("SELECT next_id FROM session", &[])?;
-        integer(row.first().ok_or("the session row is missing")?, 0)
+        let row = self.sql.query("SELECT next_id FROM session", &[])?;
+        let first = row
+            .first()
+            .ok_or_else(|| StorageError::Failed("the session row is missing".into()))?;
+        let next_id = integer(first, 0).map_err(StorageError::Failed)?;
+        Ok((next_id, target))
+    }
+
+    fn read_snapshot<T>(
+        &self,
+        mut work: impl FnMut() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut result = None;
+        self.sql.read_transaction(&mut || {
+            result = Some(work()?);
+            Ok(())
+        })?;
+        result.ok_or_else(|| StorageError::Failed("the read transaction did not run".into()))
     }
 
     fn rows(&self, sql: &str, values: &[SqlValue]) -> Result<Vec<Row>, StorageError> {
-        self.0.query(sql, values).map_err(StorageError::Failed)
+        self.sql.query(sql, values)
     }
 
     fn record<T: DeserializeOwned>(
@@ -259,22 +338,33 @@ impl<D: Sql> Tables<D> {
     }
 
     /// Returns the next ID as well, which is above every minted and every stored one.
-    fn store(&self, batches: &[Batch], minted: u64) -> Result<(Stored, u64), String> {
+    fn store(&self, batches: &[Batch], minted: u64) -> Result<(Stored, u64), StorageError> {
         let mut result = None;
-        self.0.transaction(&mut || {
-            let rows = self.0.query("SELECT next_id, next_seq FROM session", &[])?;
-            let row = rows.first().ok_or("the session row is missing")?;
-            let mut next_id = integer(row, 0)?.max(minted);
-            let mut next_seq = integer(row, 1)?;
+        self.sql.transaction(&mut || {
+            let rows = self
+                .sql
+                .query("SELECT next_id, next_seq FROM session", &[])?;
+            let row = rows
+                .first()
+                .ok_or_else(|| StorageError::Failed("the session row is missing".into()))?;
+            let mut next_id = integer(row, 0).map_err(StorageError::Failed)?.max(minted);
+            let mut next_seq = integer(row, 1).map_err(StorageError::Failed)?;
             let mut stored = Stored {
                 seqs: Vec::with_capacity(batches.len()),
                 refused: None,
             };
+            let mut wrote_conversation = false;
             for batch in batches {
                 match self.store_batch(batch, Seq(next_seq))? {
                     Ok(()) => {
                         stored.seqs.push(Seq(next_seq));
                         next_seq += 1;
+                        if batch
+                            .iter()
+                            .any(|write| matches!(write, Write::Conversation(_)))
+                        {
+                            wrote_conversation = true;
+                        }
                         let claimed = batch.iter().filter_map(claim).map(|(id, _)| id.0 + 1);
                         next_id = claimed.fold(next_id, u64::max);
                     }
@@ -284,18 +374,25 @@ impl<D: Sql> Tables<D> {
                     }
                 }
             }
-            self.0.query(
-                "UPDATE session SET next_id = ?, next_seq = ?",
-                &[RawId(next_id).into(), Seq(next_seq).into()],
-            )?;
+            if self.schema >= 3 && wrote_conversation {
+                self.sql.query(
+                    "UPDATE session SET next_id = ?, next_seq = ?, initialized = 1",
+                    &[RawId(next_id).into(), Seq(next_seq).into()],
+                )?;
+            } else {
+                self.sql.query(
+                    "UPDATE session SET next_id = ?, next_seq = ?",
+                    &[RawId(next_id).into(), Seq(next_seq).into()],
+                )?;
+            }
             result = Some((stored, next_id));
             Ok(())
         })?;
-        result.ok_or_else(|| "the transaction did not run".into())
+        result.ok_or_else(|| StorageError::Failed("the transaction did not run".into()))
     }
 
     /// Checks the whole batch before it writes any of it, because a Durable Object has no savepoints.
-    fn store_batch(&self, batch: &Batch, seq: Seq) -> Result<Result<(), Refusal>, String> {
+    fn store_batch(&self, batch: &Batch, seq: Seq) -> Result<Result<(), Refusal>, StorageError> {
         let mut actions = match actions(batch) {
             Ok(actions) => actions,
             Err(refusal) => return Ok(Err(refusal)),
@@ -307,7 +404,11 @@ impl<D: Sql> Tables<D> {
         for action in actions.values_mut() {
             if let Some(Change::Copy(document, source, at)) = action.change {
                 let found = match self.read_document(source, at) {
-                    Err(StorageError::Failed(error)) => return Err(error),
+                    Err(
+                        error @ (StorageError::Failed(_)
+                        | StorageError::Corrupt(_)
+                        | StorageError::NewerSchema { .. }),
+                    ) => return Err(error),
                     found => found,
                 };
                 match copied(document, source, found) {
@@ -330,28 +431,38 @@ impl<D: Sql> Tables<D> {
         Ok(Ok(()))
     }
 
-    fn read_check_state(&self, batch: &Batch, actions: &Actions<'_>) -> Result<CheckState, String> {
+    fn read_check_state(
+        &self,
+        batch: &Batch,
+        actions: &Actions<'_>,
+    ) -> Result<CheckState, StorageError> {
         let mut state = CheckState::default();
         for (id, _) in batch.iter().filter_map(claim) {
             let sql = "SELECT kind FROM record_ids WHERE id = ?";
-            if let Some(row) = self.0.query(sql, &[id.into()])?.first() {
-                state.claimed.insert(id, named(row, 0)?);
+            if let Some(row) = self.sql.query(sql, &[id.into()])?.first() {
+                state
+                    .claimed
+                    .insert(id, named(row, 0).map_err(StorageError::Failed)?);
             }
         }
         for (id, action) in actions {
             let sql = "SELECT record FROM documents WHERE id = ?";
-            if let Some(row) = self.0.query(sql, &[(*id).into()])?.first() {
-                state.documents.insert(*id, json(row, 0)?);
+            if let Some(row) = self.sql.query(sql, &[(*id).into()])?.first() {
+                state
+                    .documents
+                    .insert(*id, json(row, 0).map_err(StorageError::Failed)?);
             }
             let sql = "SELECT version FROM document_contents WHERE document = ? ORDER BY seq DESC LIMIT 1";
-            if let Some(row) = self.0.query(sql, &[(*id).into()])?.first() {
-                state.versions.insert(*id, integer(row, 0)? as u32);
+            if let Some(row) = self.sql.query(sql, &[(*id).into()])?.first() {
+                state
+                    .versions
+                    .insert(*id, integer(row, 0).map_err(StorageError::Failed)? as u32);
             }
             let created = action.change.as_ref().and_then(Change::created);
             if let Some(address) = created.map(|document| document.address()) {
                 let (sql, values) = at_address(&address, Point::Current);
-                if let Some(row) = self.0.query(&sql, &values)?.first() {
-                    let current: DocumentRecord = json(row, 0)?;
+                if let Some(row) = self.sql.query(&sql, &values)?.first() {
+                    let current: DocumentRecord = json(row, 0).map_err(StorageError::Failed)?;
                     state.current.insert(address, current.document.id);
                 }
             }
@@ -365,55 +476,67 @@ impl<D: Sql> Tables<D> {
         Ok(state)
     }
 
-    fn write_record(&self, write: &Write, seq: Seq) -> Result<(), String> {
+    fn write_record(&self, write: &Write, seq: Seq) -> Result<(), StorageError> {
         if let Some((id, kind)) = claim(write) {
-            self.0.query(
+            self.sql.query(
                 "INSERT OR IGNORE INTO record_ids (id, kind) VALUES (?, ?)",
-                &[id.into(), name(&kind)?.into()],
+                &[id.into(), name(&kind).map_err(StorageError::Failed)?.into()],
             )?;
         }
         match write {
-            Write::Conversation(record) => self.0.query(
+            Write::Conversation(record) if self.schema >= 3 => self.sql.query(
+                "INSERT INTO conversations (id, owner_conversation, owner_task, parent_conversation, record) VALUES (?, ?, ?, ?, ?)",
+                &[
+                    record.id.into(),
+                    record.owner.map(|owner| owner.conversation_id).into(),
+                    record.owner.map(|owner| owner.task_id).into(),
+                    record.parent.map(|parent| parent.conversation_id).into(),
+                    text(record).map_err(StorageError::Failed)?,
+                ],
+            )?,
+            Write::Conversation(record) => self.sql.query(
                 "INSERT INTO conversations (id, owner_conversation, owner_task, record) VALUES (?, ?, ?, ?)",
                 &[
                     record.id.into(),
                     record.owner.map(|owner| owner.conversation_id).into(),
                     record.owner.map(|owner| owner.task_id).into(),
-                    text(record)?,
+                    text(record).map_err(StorageError::Failed)?,
                 ],
             )?,
-            Write::Entry(record) => self.0.query(
+            Write::Entry(record) => self.sql.query(
                 "INSERT INTO entries (id, conversation, head, commit_seq, record) VALUES (?, ?, ?, ?, ?)",
                 &[
                     record.id.into(),
                     record.conversation_id.into(),
                     record.head.into(),
                     seq.into(),
-                    text(record)?,
+                    text(record).map_err(StorageError::Failed)?,
                 ],
             )?,
-            Write::Task(record) => self.0.query(
+            Write::Task(record) => self.sql.query(
                 "INSERT OR REPLACE INTO tasks (id, conversation, kind, status, abort_requested, background, record)
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
                 &[
                     record.id.into(),
                     record.conversation_id.into(),
                     record.kind.as_str().into(),
-                    name(&record.state.status())?.into(),
+                    name(&record.state.status())
+                        .map_err(StorageError::Failed)?
+                        .into(),
                     record.abort_requested.into(),
                     record.background.into(),
-                    text(record)?,
+                    text(record).map_err(StorageError::Failed)?,
                 ],
             )?,
-            Write::Submission(record) => self.0.query(
+            Write::Submission(record) => self.sql.query(
                 "INSERT OR REPLACE INTO submissions (id, conversation, request, status, record)
                  VALUES (?, ?, ?, ?, ?)",
                 &[
                     record.id.into(),
                     record.conversation_id.into(),
                     record.request_id.as_deref().into(),
-                    name(&record.status())?.into(),
-                    text(record)?,
+                    name(&record.status()).map_err(StorageError::Failed)?.into(),
+                    text(record).map_err(StorageError::Failed)?,
                 ],
             )?,
             Write::CreateDocument(..)
@@ -430,12 +553,12 @@ impl<D: Sql> Tables<D> {
         change: Option<&Change<'_>>,
         retire: bool,
         seq: Seq,
-    ) -> Result<(), String> {
+    ) -> Result<(), StorageError> {
         let id = record.document.id;
         let created = change.and_then(Change::created).is_some();
         if created || retire {
             let (scope, owner) = scope_columns(record.document.lifetime.scope());
-            self.0.query(
+            self.sql.query(
                 "INSERT OR REPLACE INTO documents (id, kind, key, scope, owner, created_at, retired_at, record)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
@@ -446,23 +569,29 @@ impl<D: Sql> Tables<D> {
                     owner,
                     record.created_at.into(),
                     record.retired_at.into(),
-                    text(record)?,
+                    text(record).map_err(StorageError::Failed)?,
                 ],
             )?;
         }
         let content = match change {
-            Some(Change::Create(_, base)) => Some((true, base.version, text(&base.value)?)),
-            Some(Change::Content(Content::Base(base))) => {
-                Some((true, base.version, text(&base.value)?))
-            }
+            Some(Change::Create(_, base)) => Some((
+                true,
+                base.version,
+                text(&base.value).map_err(StorageError::Failed)?,
+            )),
+            Some(Change::Content(Content::Base(base))) => Some((
+                true,
+                base.version,
+                text(&base.value).map_err(StorageError::Failed)?,
+            )),
             Some(Change::Content(Content::Delta { version, ops })) => {
-                Some((false, *version, text(ops)?))
+                Some((false, *version, text(ops).map_err(StorageError::Failed)?))
             }
             Some(Change::Copy(..)) | None => None,
         };
         let replaces_the_past = matches!(content, Some((true, ..))) && !created;
         if (retire || replaces_the_past) && !record.document.lifetime.keeps_history() {
-            self.0.query(
+            self.sql.query(
                 "DELETE FROM document_contents WHERE document = ?",
                 &[id.into()],
             )?;
@@ -471,7 +600,7 @@ impl<D: Sql> Tables<D> {
             }
         }
         if let Some((is_base, version, content)) = content {
-            self.0.query(
+            self.sql.query(
                 "INSERT INTO document_contents (document, seq, is_base, version, content) VALUES (?, ?, ?, ?, ?)",
                 &[
                     id.into(),
@@ -591,11 +720,9 @@ impl<D: Sql> Storage for SqliteStorage<D> {
     fn commit<'a>(&'a self, batches: &'a [Batch]) -> Call<'a, Stored> {
         async move {
             let tables = self.tables()?;
-            let (stored, next_id) = tables
-                .store(batches, self.next_id.get())
-                .map_err(StorageError::Failed)?;
+            let (stored, next_id) = tables.store(batches, self.next_id.get())?;
             self.next_id.set(next_id);
-            tables.0.sync().await.map_err(StorageError::Failed)?;
+            tables.sql.sync().await?;
             Ok(stored)
         }
         .boxed_local()
@@ -619,6 +746,25 @@ impl<D: Sql> Storage for SqliteStorage<D> {
 }
 
 impl<D: Sql> Records for SqliteStorage<D> {
+    fn session_initialized(&self) -> Call<'_, bool> {
+        self.read(|tables| {
+            if tables.schema >= 3 {
+                let rows = tables.rows("SELECT initialized FROM session", &[])?;
+                let row = rows
+                    .first()
+                    .ok_or_else(|| StorageError::Failed("the session row is missing".into()))?;
+                Ok(integer(row, 0).map_err(StorageError::Failed)? != 0)
+            } else {
+                Ok(tables
+                    .record::<ConversationRecord>(
+                        "SELECT record FROM conversations WHERE id = ?",
+                        &[ROOT_CONVERSATION.into()],
+                    )?
+                    .is_some())
+            }
+        })
+    }
+
     fn conversation(&self, id: ConversationId) -> Call<'_, Option<ConversationRecord>> {
         let sql = "SELECT record FROM conversations WHERE id = ?";
         self.read(|tables| tables.record(sql, &[id.into()]))
@@ -655,14 +801,16 @@ impl<D: Sql> Records for SqliteStorage<D> {
         id: EntryId,
     ) -> Call<'_, Option<StoredEntry>> {
         self.read(|tables| {
-            let segments = tables.segments(conversation, Some(id), Some(id))?;
-            let stored = tables.read_entry(id)?;
-            Ok(stored.filter(|stored| {
-                let holder = stored.entry.conversation_id;
-                segments
-                    .iter()
-                    .any(|(conversation, _)| *conversation == holder)
-            }))
+            tables.read_snapshot(|| {
+                let segments = tables.segments(conversation, Some(id), Some(id))?;
+                let stored = tables.read_entry(id)?;
+                Ok(stored.filter(|stored| {
+                    let holder = stored.entry.conversation_id;
+                    segments
+                        .iter()
+                        .any(|(conversation, _)| *conversation == holder)
+                }))
+            })
         })
     }
 
@@ -672,17 +820,19 @@ impl<D: Sql> Records for SqliteStorage<D> {
         cutoff: Option<EntryId>,
     ) -> Call<'_, Option<EntryRecord>> {
         self.read(|tables| {
-            for (conversation, newest) in tables.segments(conversation, None, cutoff)? {
-                let marker = tables.record(
-                    "SELECT record FROM entries WHERE conversation = ? AND id <= ?
-                     AND head IS NOT NULL ORDER BY id DESC LIMIT 1",
-                    &[conversation.into(), newest.into()],
-                )?;
-                if marker.is_some() {
-                    return Ok(marker);
+            tables.read_snapshot(|| {
+                for (conversation, newest) in tables.segments(conversation, None, cutoff)? {
+                    let marker = tables.record(
+                        "SELECT record FROM entries WHERE conversation = ? AND id <= ?
+                         AND head IS NOT NULL ORDER BY id DESC LIMIT 1",
+                        &[conversation.into(), newest.into()],
+                    )?;
+                    if marker.is_some() {
+                        return Ok(marker);
+                    }
                 }
-            }
-            Ok(None)
+                Ok(None)
+            })
         })
     }
 
@@ -692,7 +842,7 @@ impl<D: Sql> Records for SqliteStorage<D> {
         limit: usize,
         cursor: Option<Cursor>,
     ) -> Call<'_, Page<EntryRecord>> {
-        self.read(|tables| tables.read_entries(query, limit, cursor))
+        self.read(|tables| tables.read_snapshot(|| tables.read_entries(query, limit, cursor)))
     }
 
     fn task(&self, id: TaskId) -> Call<'_, Option<TaskRecord>> {
@@ -765,7 +915,7 @@ impl<D: Sql> Records for SqliteStorage<D> {
     }
 
     fn document(&self, id: DocumentId, at: Point) -> Call<'_, Option<StoredDocument>> {
-        self.read(|tables| tables.read_document(id, at))
+        self.read(|tables| tables.read_snapshot(|| tables.read_document(id, at)))
     }
 
     fn scan_documents(

@@ -1,6 +1,8 @@
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::{pending, poll_fn};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::task::Poll;
 
@@ -206,10 +208,15 @@ impl Host {
             self.end_faulted(&definition, &task, error).await?;
             return Ok(None);
         }
-        let migrated = match definition.read(&task) {
-            Ok(None) => return Ok(Some((definition, task))),
-            Ok(Some(migrated)) => Ok(migrated),
-            Err(blocked) => Err(blocked),
+        let migrated = match catch_unwind(AssertUnwindSafe(|| definition.read(&task))) {
+            Ok(Ok(None)) => return Ok(Some((definition, task))),
+            Ok(Ok(Some(migrated))) => Ok(migrated),
+            Ok(Err(blocked)) => Err(blocked),
+            Err(payload) => {
+                self.end_faulted(&definition, &task, panic_error(payload))
+                    .await?;
+                return Ok(None);
+            }
         };
         self.session
             .commit(async |tx| match migrated {
@@ -255,16 +262,22 @@ impl Host {
         let id = task.id;
         loop {
             give_way().await;
-            let phase = definition.clone().phase(self.session.clone(), task.clone());
+            let phase =
+                AssertUnwindSafe(definition.clone().phase(self.session.clone(), task.clone()))
+                    .catch_unwind();
             let result = if task.abort_requested {
-                phase.await
+                match phase.await {
+                    Ok(result) => result,
+                    Err(payload) => Err(panic_error(payload)),
+                }
             } else {
                 let aborted = self.session.0.task_until(id, |live| {
                     live.is_some_and(|live| live.record.abort_requested)
                 });
-                match select(aborted.boxed_local(), phase).await {
+                match select(aborted.boxed_local(), phase.boxed_local()).await {
                     Either::Left((stopped, _)) => return stopped,
-                    Either::Right((result, _)) => result,
+                    Either::Right((Ok(result), _)) => result,
+                    Either::Right((Err(payload), _)) => Err(panic_error(payload)),
                 }
             };
             let now = match self.session.stored_task(id).await? {
@@ -306,12 +319,29 @@ impl Host {
             tx.end_task(task.id, TaskOutcome::Faulted { error });
             Ok(())
         };
-        match self.session.commit(async |tx| end(tx, true).await).await {
-            Err(SessionError::Rejected(_)) => {
+        let first = AssertUnwindSafe(self.session.commit(async |tx| end(tx, true).await))
+            .catch_unwind()
+            .await;
+        match first {
+            Ok(Err(SessionError::Rejected(_))) | Err(_) => {
                 self.session.commit(async |tx| end(tx, false).await).await
             }
-            ended => ended,
+            Ok(ended) => ended,
         }
+    }
+}
+
+fn panic_error(payload: Box<dyn Any + Send>) -> TaskError {
+    let detail = if let Some(message) = payload.downcast_ref::<&'static str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_owned()
+    };
+    TaskError {
+        message: format!("task panicked: {detail}"),
+        detail: Some(json!({"reason": "panic"})),
     }
 }
 

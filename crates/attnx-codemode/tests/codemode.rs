@@ -13,6 +13,7 @@ use lab::*;
 use serde_json::json;
 
 fn with_code_mode(host: Host) -> Host {
+    set_work_drain(attnx_codemode::wait_for_stretches);
     host.tool(CodeMode)
 }
 
@@ -989,6 +990,7 @@ fn tools_lookup_tolerates_unambiguous_casing_and_punctuation_and_delivers_progra
         };
     "#;
     let program = Turn::call("p", "codemode", json!({"code": code}));
+    set_work_drain(attnx_codemode::wait_for_stretches);
     let lab = Lab::with(host, [program, Turn::say("Done.")]);
     let id = lab.say("go");
     assert_eq!(

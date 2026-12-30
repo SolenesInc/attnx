@@ -5,7 +5,6 @@ mod host;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::pending;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Wake, Waker};
@@ -1600,17 +1599,16 @@ impl Task for Careless {
 }
 
 #[test]
-fn a_migration_that_panics_does_not_crash_every_process_for_ever() {
+fn a_migration_that_panics_faults_only_that_task_without_crashing() {
     let host = Host::new();
     let id = host.create_in_root(&host.open(), "hangs");
-    let boot = || host.boot_with(Tasks::default().with(Careless));
-    for _ in 0..5 {
-        catch_unwind(AssertUnwindSafe(boot)).err().unwrap();
-        host.crash();
-    }
-    let outcome = host.outcome(&boot(), id);
+    let session = host.boot_with(Tasks::default().with(Careless));
+    let outcome = host.outcome(&session, id);
     assert!(
-        matches!(outcome, Some(TaskOutcome::Faulted { .. })),
+        matches!(
+            &outcome,
+            Some(TaskOutcome::Faulted { error }) if error.message.contains("task panicked:")
+        ),
         "{outcome:?}"
     );
 }
@@ -2156,4 +2154,164 @@ fn a_task_settles_what_it_leaves_in_the_commit_that_faults_it() {
             "{outcome:?}"
         );
     }
+}
+
+#[derive(Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+struct SharedCounter {
+    count: u64,
+}
+
+impl Document for SharedCounter {
+    const KIND: &'static str = "panic.counter";
+    const VERSION: u32 = 1;
+    type Of = ConversationId;
+
+    fn place(of: ConversationId) -> Place {
+        Place::conversation(of, History::Latest(LatestFork::Initial))
+    }
+
+    fn checkpoint(&self, _: &[attnx_kernel::delta::Op], _: usize) -> bool {
+        false
+    }
+}
+
+struct Panicking;
+
+impl Task for Panicking {
+    const KIND: &'static str = "panicking";
+    const VERSION: u32 = 1;
+    type Input = String;
+    type Checkpoint = ();
+    type Output = ();
+
+    fn start(_: &String) {}
+
+    async fn run(&self, run: &Run<Self>, (): ()) -> Ended {
+        match run.input().as_str() {
+            "mid-commit" => {
+                run.commit::<SessionError>(async |tx| {
+                    tx.doc(ROOT, SharedCounter::default).await?.count += 100;
+                    say(tx, "uncommitted-from-panic").await?;
+                    panic!("mid-commit boom");
+                })
+                .await?;
+            }
+            "mid-show" => {
+                run.session()
+                    .show::<SharedCounter>(ROOT, |doc| {
+                        doc.count += 500;
+                        panic!("mid-show boom");
+                    })
+                    .await?;
+            }
+            "faulted-panics" => {
+                panic!("phase boom before faulted panic");
+            }
+            "healthy" => {
+                run.commit(async |tx| {
+                    tx.doc(ROOT, SharedCounter::default).await?.count += 1;
+                    say(tx, "healthy-ran").await?;
+                    Ok::<_, SessionError>(Step::Done(()))
+                })
+                .await?;
+            }
+            other => panic!("unexpected mode: {other}"),
+        }
+        Ok(())
+    }
+
+    async fn abort(&self, _: &Run<Self>, (): ()) -> Ended {
+        Ok(())
+    }
+
+    async fn faulted(
+        &self,
+        tx: &mut Tx<'_>,
+        task: &TaskRecord,
+        error: &TaskError,
+    ) -> Result<(), SessionError> {
+        if task.input == json!("faulted-panics") {
+            tx.doc(ROOT, SharedCounter::default).await?.count += 999;
+            panic!("faulted handler boom");
+        }
+        say(tx, &format!("settled: {}", error.message)).await?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_panicking_task_faults_itself_keeps_shared_state_consistent_and_lets_sibling_tasks_finish() {
+    let host = Host::new();
+    let tasks = Tasks::default().with(Panicking);
+    let session = host.boot_with(tasks);
+
+    // Seed SharedCounter so `Session::show` has an existing document.
+    host.run(session.commit(async |tx| {
+        tx.doc(ROOT, SharedCounter::default).await?.count = 1;
+        Ok::<_, SessionError>(())
+    }))
+    .unwrap();
+
+    let ids = host
+        .run(session.commit(async |tx| {
+            let root = TaskOwner::Conversation(ROOT);
+            let mid_commit = tx
+                .create_task::<Panicking>(root, "mid-commit".into())
+                .await?;
+            let mid_show = tx.create_task::<Panicking>(root, "mid-show".into()).await?;
+            let faulted_panics = tx
+                .create_task::<Panicking>(root, "faulted-panics".into())
+                .await?;
+            let healthy = tx.create_task::<Panicking>(root, "healthy".into()).await?;
+            Ok::<_, SessionError>((mid_commit, mid_show, faulted_panics, healthy))
+        }))
+        .unwrap();
+    host.work();
+
+    // Every panicking task faulted without killing the Runner or stalling `session.line`.
+    for (id, expected_msg) in [
+        (ids.0, "mid-commit boom"),
+        (ids.1, "mid-show boom"),
+        (ids.2, "phase boom before faulted panic"),
+    ] {
+        let outcome = host.outcome(&session, id);
+        assert!(
+            matches!(
+                &outcome,
+                Some(TaskOutcome::Faulted { error }) if error.message.contains(expected_msg)
+            ),
+            "expected fault containing {expected_msg:?}, got {outcome:?}"
+        );
+    }
+
+    // Sibling healthy task completed cleanly.
+    assert!(matches!(
+        host.outcome(&session, ids.3),
+        Some(TaskOutcome::Completed { .. })
+    ));
+
+    // Shared document state stayed completely consistent: initial 1 + healthy 1 = 2.
+    // None of the panicked mid-commit (+100), mid-show (+500), or panicked faulted (+999) writes
+    // leaked into memory or storage.
+    let counter = host.run(session.snapshot::<SharedCounter>(ROOT)).unwrap();
+    assert_eq!(counter, Some(SharedCounter { count: 2 }));
+
+    // Uncommitted entry from the mid-commit panic was discarded; healthy and non-panicking
+    // faulted settlements committed cleanly.
+    let said = host.said(&session);
+    assert!(
+        !said.iter().any(|s| s == "uncommitted-from-panic"),
+        "{said:?}"
+    );
+    assert!(said.iter().any(|s| s == "healthy-ran"), "{said:?}");
+    assert!(
+        said.iter()
+            .any(|s| s.contains("settled: task panicked: mid-commit boom")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|s| s.contains("settled: task panicked: mid-show boom")),
+        "{said:?}"
+    );
 }

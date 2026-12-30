@@ -26,6 +26,7 @@ fn a_program_that_makes_long_texts_and_drops_them_stays_small() {
         return "made 600 MB";
     "#;
     let program = Turn::call("p", "codemode", json!({"code": code}));
+    set_work_drain(attnx_codemode::wait_for_stretches);
     let lab = Lab::with(
         |host: Host| host.tool(CodeMode),
         [program, Turn::say("Done.")],
