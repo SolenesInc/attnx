@@ -1201,7 +1201,7 @@ async fn handle_follow<'a>(
         return Ok(CommandEffect::NotFollowed {
             subject,
             why: format!(
-                "This session does not contain conversation {conversation}. Reopen from the start or check that this is the right session file."
+                "Conversation {conversation} is not in this database. Start a new conversation instead."
             ),
         });
     }
@@ -1219,7 +1219,7 @@ async fn handle_follow<'a>(
         return Ok(CommandEffect::NotFollowed {
             subject,
             why: format!(
-                "This session does not contain position {at} in conversation {conversation}. Reopen from the start or check that this is the right session file."
+                "Conversation {conversation} does not have position {at}. Reopen it from the start to load what is saved."
             ),
         });
     }
@@ -1256,7 +1256,7 @@ async fn handle_follow_program<'a>(
         return Ok(CommandEffect::NotFollowed {
             subject,
             why: format!(
-                "This session does not contain program {program}. Reopen from the start or check that this is the right session file."
+                "Program {program} is not in this database. Reopen the conversation to see its current programs."
             ),
         });
     };
@@ -1275,7 +1275,7 @@ async fn handle_follow_program<'a>(
         return Ok(CommandEffect::NotFollowed {
             subject,
             why: format!(
-                "This session does not contain program {program}. Reopen from the start or check that this is the right session file."
+                "Program {program} is not in this database. Reopen the conversation to see its current programs."
             ),
         });
     }
@@ -1292,7 +1292,7 @@ async fn handle_follow_program<'a>(
         return Ok(CommandEffect::NotFollowed {
             subject,
             why: format!(
-                "This session does not contain position {at} in program {program}. Reopen from the start or check that this is the right session file."
+                "Program {program} does not have position {at}. Reopen it from the start to load what is saved."
             ),
         });
     }
@@ -1468,7 +1468,7 @@ async fn handle_work<'a>(
         Operation::AskBeside { question } => {
             if let Subject::Program { program: pid } = subject {
                 reject(format!(
-                    "Program {pid} cannot answer side questions (askBeside). Send askBeside to a conversation."
+                    "Program {pid} cannot answer side questions. Send askBeside to a conversation."
                 ));
                 return Ok(CommandEffect::None);
             }
@@ -1483,13 +1483,13 @@ async fn handle_work<'a>(
                 match &rec.binding {
                     AgentBindingState::Pending { .. } => {
                         reject(format!(
-                            "Agent {target_conv} is not ready yet (waiting to be bound). Try again once it starts."
+                            "Agent {target_conv} is still starting. Try again in a moment."
                         ));
                         return Ok(CommandEffect::None);
                     }
                     AgentBindingState::Refused { .. } => {
                         reject(format!(
-                            "Agent {target_conv} never started because host binding was refused."
+                            "Agent {target_conv} did not start because its session was refused."
                         ));
                         return Ok(CommandEffect::None);
                     }
@@ -1498,7 +1498,7 @@ async fn handle_work<'a>(
             }
             if reg.is_archived(target_conv) {
                 reject(format!(
-                    "Agent {target_conv} is archived. Restore it before asking a side question."
+                    "Conversation {target_conv} is archived. Restore it before asking a side question."
                 ));
                 return Ok(CommandEffect::None);
             }
@@ -1537,7 +1537,7 @@ async fn handle_work<'a>(
         Operation::Submit { content, mode } => {
             if let Some(pid) = target_program {
                 reject(format!(
-                    "Program {pid} cannot accept messages (submit). Send messages to a conversation."
+                    "Program {pid} cannot accept messages. Send submit to a conversation."
                 ));
                 return Ok(CommandEffect::None);
             }
@@ -1563,7 +1563,7 @@ async fn handle_work<'a>(
         Operation::Configure { setup } => {
             if let Some(pid) = target_program {
                 reject(format!(
-                    "Program {pid} cannot be reconfigured (configure). Configure a conversation instead."
+                    "Program {pid} cannot be reconfigured. Send configure to a conversation."
                 ));
                 return Ok(CommandEffect::None);
             }
@@ -1580,7 +1580,7 @@ async fn handle_work<'a>(
         Operation::Compact { instructions } => {
             if let Some(pid) = target_program {
                 reject(format!(
-                    "Program {pid} cannot be compacted (compact). Compact a conversation instead."
+                    "Program {pid} cannot be compacted. Send compact to a conversation."
                 ));
                 return Ok(CommandEffect::None);
             }
@@ -1595,7 +1595,7 @@ async fn handle_work<'a>(
         Operation::Continue => {
             if let Some(pid) = target_program {
                 reject(format!(
-                    "Program {pid} cannot be continued (continue). Continue a conversation instead."
+                    "Program {pid} cannot be continued. Send continue to a conversation."
                 ));
                 return Ok(CommandEffect::None);
             }
@@ -1628,7 +1628,7 @@ async fn handle_work<'a>(
         Operation::Move => {
             let Some(pid) = target_program else {
                 reject(
-                    "Only a running program can be moved to the background (move requires a program subject)."
+                    "Only a running program can be moved to the background. Send move to a program."
                         .into(),
                 );
                 return Ok(CommandEffect::None);
@@ -1641,8 +1641,7 @@ async fn handle_work<'a>(
         Operation::Archive => {
             let Subject::Conversation { conversation } = subject else {
                 reject(
-                    "Only a conversation can be archived (archive requires a conversation subject)."
-                        .into(),
+                    "Only a conversation can be archived. Send archive to a conversation.".into(),
                 );
                 return Ok(CommandEffect::None);
             };
@@ -1653,8 +1652,7 @@ async fn handle_work<'a>(
         Operation::Restore { name } => {
             let Subject::Conversation { conversation } = subject else {
                 reject(
-                    "Only a conversation can be restored (restore requires a conversation subject)."
-                        .into(),
+                    "Only a conversation can be restored. Send restore to a conversation.".into(),
                 );
                 return Ok(CommandEffect::None);
             };
@@ -1785,7 +1783,7 @@ fn resolve_stop_scope(
             program,
         }),
         (Subject::Program { .. }, Some(PreviewScope::Family)) => Err(
-            "Stopping the whole conversation family (scope: family) must target a root conversation."
+            "Stopping a conversation and its agents works only on a root conversation. Send scope \"family\" to a root conversation."
                 .into(),
         ),
         (Subject::Conversation { conversation }, None | Some(PreviewScope::Turn)) => {
@@ -1794,7 +1792,7 @@ fn resolve_stop_scope(
         (Subject::Conversation { conversation }, Some(PreviewScope::Family)) => {
             if conversation != root {
                 return Err(
-                    "Stopping the whole conversation family (scope: family) must target a root conversation."
+                    "Stopping a conversation and its agents works only on a root conversation. Send scope \"family\" to a root conversation."
                         .into(),
                 );
             }

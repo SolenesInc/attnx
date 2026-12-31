@@ -21,7 +21,7 @@ pub enum StorageError {
     Corrupt(String),
     /// The database uses a schema version newer than this build supports.
     #[error(
-        "This session file uses schema version {found}, which is newer than the maximum version ({supported}) this version of attnx supports. Update attnx to open it."
+        "This database uses schema version {found}, and this attnx supports up to version {supported}. Nothing is lost. Update attnx to open it."
     )]
     NewerSchema { found: i64, supported: i64 },
     /// Nothing is known about what the call did, so the session ends and is opened again.

@@ -271,7 +271,7 @@ impl<D: Sql> Tables<D> {
             }
             if version < 1 {
                 return Err(StorageError::Failed(format!(
-                    "This session file has an invalid schema version ({version}). Expected version 1 through {target}."
+                    "This database has an invalid schema version ({version}). Expected version 1 through {target}."
                 )));
             }
             version

@@ -238,7 +238,7 @@ fn probe_existing_schema(path: &Path) -> Result<bool, StorageError> {
         }
         if schema < 1 {
             return Err(StorageError::Failed(format!(
-                "This session file has an invalid schema version ({schema}). Expected version 1 through {SQLITE_SCHEMA_VERSION}."
+                "This database has an invalid schema version ({schema}). Expected version 1 through {SQLITE_SCHEMA_VERSION}."
             )));
         }
     }

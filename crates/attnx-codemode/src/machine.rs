@@ -537,7 +537,7 @@ impl Worker {
                         }
                     }
                 })
-                .map_err(|error| format!("Could not start the program worker: {error}"))?;
+                .map_err(|error| format!("Could not start the program: {error}"))?;
 
             let mut worker = Worker {
                 inner: NativeWorker {
@@ -551,7 +551,7 @@ impl Worker {
 
             let outcome = first_rx
                 .await
-                .map_err(|_| "The program worker stopped unexpectedly.".to_owned())?;
+                .map_err(|_| "The program stopped unexpectedly.".to_owned())?;
             worker.inner.in_flight = false;
             drop(session_ticket);
             let stretch = outcome?;
@@ -569,7 +569,7 @@ impl Worker {
     ) -> LocalBoxFuture<'a, Result<Stretch, String>> {
         async move {
             let Some(cmd_tx) = self.inner.cmd_tx.as_ref() else {
-                return Err("The program worker is no longer running.".into());
+                return Err("The program is no longer running.".into());
             };
             let (reply_tx, reply_rx) = futures::channel::oneshot::channel();
             let (session_ticket, worker_ticket) =
@@ -587,11 +587,11 @@ impl Worker {
             {
                 self.inner.in_flight = false;
                 drop(session_ticket);
-                return Err("The program worker stopped unexpectedly.".into());
+                return Err("The program stopped unexpectedly.".into());
             }
             let stretch = reply_rx
                 .await
-                .map_err(|_| "The program worker stopped unexpectedly.".to_owned())?;
+                .map_err(|_| "The program stopped unexpectedly.".to_owned())?;
             self.inner.in_flight = false;
             drop(session_ticket);
             Ok(stretch)
@@ -640,7 +640,7 @@ impl Worker {
                 }
                 Ok(stretch)
             }
-            None => Err("The program worker is no longer running.".into()),
+            None => Err("The program is no longer running.".into()),
         };
         futures::future::ready(outcome).boxed_local()
     }

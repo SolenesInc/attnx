@@ -177,9 +177,11 @@ negotiated `protocol` and current `models`). `subscribeProfile` sends a full `re
 (`full: true`, `revision: 1`) of every live or registered conversation and program across the profile —
 including `root`, `phase`, `run`, active `holds` (`call` and `task`), `bindRequest`, and each
 conversation's durable `lastEntry` — followed by incremental `registry` deltas (`full: false`) as
-durable state changes. A chat whose state cannot be read is not in `changed` but in `unreadable`, as
-`{"subject": ..., "why": "..."}`, until a later `registry` message has it in `changed` or `removed`. A full
-snapshot lists every such chat.
+durable state changes.
+If a conversation's state cannot be read, attnx reports it in `unreadable` as
+`{"subject": ..., "why": "..."}` instead of `changed`. It stays unreadable until a later `registry`
+message lists it in `changed` or `removed`, and every full snapshot includes all unreadable
+conversations.
 
 ### Reopen, follow, and recover from a loss
 
@@ -197,16 +199,15 @@ belongs to another profile), attnx sends `lost` (naming the missing `conversatio
 `subject`) followed by `followEnded`. Do not treat that file as the old session: open the right file, or
 follow without the missing cursor if you intend to replay what this file holds from its start.
 
-`{"type": "followEnded", "subject": ..., "why": "..."}` says that this connection does not follow the
-subject (any more), because `follow` or `followProgram` failed or because its stream could not go on.
-This also ends an earlier follow of the same subject on this connection. The subject's work goes on, and
-you can follow it again. attnx does not send `followEnded` after `leave`, or when a program's stream is
-complete.
+`{"type": "followEnded", "subject": ..., "why": "..."}` means this connection is not following the
+subject, because `follow` or `followProgram` failed or because the stream could not continue. A failed
+`follow` or `followProgram` also ends any earlier follow of the same subject on this connection. The
+subject's work continues, and you can follow it again. attnx does not send `followEnded` after `leave`
+or when a program's stream is complete.
 
-When a
-streamed answer is cut off before committing and the retried generation ends without committing an
-answer, attnx emits `{"type": "answer", "answer": <generation>, "texts": 0}` before the `end` item so
-reconnecting clients clear any unstored partial text.
+When a streamed answer is cut off before committing and the retried generation ends without committing
+an answer, attnx emits `{"type": "answer", "answer": <generation>, "texts": 0}` before the `end` item
+so reconnecting clients clear any unstored partial text.
 
 ### Receipts and retries
 

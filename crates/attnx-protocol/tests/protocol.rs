@@ -1040,7 +1040,7 @@ fn a_session_that_was_lost_is_not_taken_for_the_old_one() {
     let after = lab.client.borrow().after.unwrap();
     let lab = Lab::open(Machine::new(), lab.client, []);
     let why = format!(
-        "This session does not contain position {after} in conversation 1. Reopen from the start or check that this is the right session file."
+        "Conversation 1 does not have position {after}. Reopen it from the start to load what is saved."
     );
     let ended = json!({"type": "followEnded", "subject": {"conversation": 1}, "why": why});
     let mut heard = lab.heard();

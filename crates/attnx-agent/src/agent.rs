@@ -495,7 +495,7 @@ impl Conversation {
                 .is_some_and(|reg| reg.is_archived(self.id))
             {
                 return Err(SessionError::Rejected(format!(
-                    "Agent {} is archived. Restore it before sending new work.",
+                    "Conversation {} is archived. Restore it before sending new work.",
                     self.id
                 )));
             }
@@ -524,7 +524,7 @@ impl Conversation {
                 .is_some_and(|reg| reg.is_archived(self.id))
             {
                 return Err(SessionError::Rejected(format!(
-                    "Agent {} is archived. Restore it before sending new work.",
+                    "Conversation {} is archived. Restore it before sending new work.",
                     self.id
                 )));
             }

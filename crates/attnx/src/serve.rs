@@ -70,13 +70,13 @@ async fn open_server(session: &Path) -> Result<Opened, Box<dyn Error>> {
         }
         Err(StorageError::NewerSchema { found, supported }) => {
             eprintln!(
-                "attnx: newer schema: This session file uses schema version {found}, which is newer than the maximum version ({supported}) this version of attnx supports. Update attnx to open it."
+                "attnx: newer schema: This database uses schema version {found}, and this attnx supports up to version {supported}. Nothing is lost. Update attnx to open it."
             );
             return Ok(Opened::Exit(ExitCode::from(EXIT_NEWER_SCHEMA)));
         }
         Err(error) => {
             return Err(
-                format!("could not open the session {}: {error}", session.display()).into(),
+                format!("could not open the database {}: {error}", session.display()).into(),
             );
         }
     };
@@ -205,7 +205,7 @@ pub async fn serve_socket(socket: &Path, session: &Path) -> Result<ExitCode, Box
                     }
                 }
                 Err(err) => {
-                    eprintln!("attnx: socket accept error: {err}");
+                    eprintln!("attnx: could not accept a client connection: {err}");
                     let _ = accept_err_tx.send(err);
                     break;
                 }
@@ -245,7 +245,7 @@ pub async fn serve_socket(socket: &Path, session: &Path) -> Result<ExitCode, Box
     config.account().settle();
 
     if let Some(err) = accept_failed {
-        return Err(format!("socket accept error: {err}").into());
+        return Err(format!("could not accept a client connection: {err}").into());
     }
     finalize_outcome(outcome, close_res)
 }

@@ -311,7 +311,7 @@ pub(crate) async fn create_root(
                             conversation: from,
                             after: Some(at),
                             why: format!(
-                                "This session does not contain conversation {from}. Reopen from the start or check that this is the right session file."
+                                "Conversation {from} is not in this database. Start a new conversation instead."
                             ),
                         });
                     }
@@ -321,7 +321,7 @@ pub(crate) async fn create_root(
                             conversation: from,
                             after: Some(at),
                             why: format!(
-                                "This session does not contain position {at} in conversation {from}. Reopen from the start or check that this is the right session file."
+                                "Conversation {from} does not have position {at}. Fork from a position in this conversation, or start a new one."
                             ),
                         });
                     }
@@ -597,12 +597,12 @@ async fn ensure_agent_writable(
         match &rec.binding {
             AgentBindingState::Pending { .. } => {
                 return Ok(Err(WorkReceipt::rejected(format!(
-                    "Agent {conversation} is not ready yet (waiting to be bound). Try again once it starts."
+                    "Agent {conversation} is still starting. Try again in a moment."
                 ))));
             }
             AgentBindingState::Refused { .. } => {
                 return Ok(Err(WorkReceipt::rejected(format!(
-                    "Agent {conversation} never started because host binding was refused."
+                    "Agent {conversation} did not start because its session was refused."
                 ))));
             }
             AgentBindingState::Bound { .. } => {}
@@ -610,7 +610,7 @@ async fn ensure_agent_writable(
     }
     if reg.is_some_and(|reg| reg.is_archived(conversation)) {
         return Ok(Err(WorkReceipt::rejected(format!(
-            "Agent {conversation} is archived. Restore it before sending new work."
+            "Conversation {conversation} is archived. Restore it before sending new work."
         ))));
     }
     Ok(Ok(()))

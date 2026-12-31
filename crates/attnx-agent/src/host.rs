@@ -298,7 +298,7 @@ impl Host {
         }
         .ok_or_else(|| {
             format!(
-                "Provider {:?} is not configured for model {}. Choose a model from a configured provider.",
+                "Provider {:?} is not configured, so model {} cannot be used. Choose a model from a configured provider.",
                 model_ref.provider, model_ref.model
             )
         })?;

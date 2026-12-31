@@ -2191,7 +2191,7 @@ pub(crate) async fn restore_agent_in_tx(
     if target == root {
         if new_name.is_some() {
             return Err(SessionError::Rejected(
-                "The root agent cannot be renamed on restore. Omit the name.".into(),
+                "A root conversation cannot be renamed on restore. Omit the name.".into(),
             ));
         }
         reg.root_archived = false;
@@ -2205,7 +2205,7 @@ pub(crate) async fn restore_agent_in_tx(
     };
     if matches!(existing.binding, AgentBindingState::Refused { .. }) {
         return Err(SessionError::Rejected(format!(
-            "Agent {target} never started because host binding was refused, so it cannot be restored."
+            "Agent {target} did not start because its session was refused, so it cannot be restored."
         )));
     }
     let desired = match new_name {
@@ -3498,7 +3498,7 @@ async fn handle_send(
                     };
                     if matches!(target.binding, AgentBindingState::Refused { .. }) {
                         immediate = Some(Err(ToolError::Failed(format!(
-                            "Agent {id:?} failed host binding and cannot receive messages. Spawn a new agent instead."
+                            "Agent {id:?} did not start because its session was refused, so it cannot receive messages. Spawn a new agent instead."
                         ))));
                         return Ok(Step::Stay);
                     }
@@ -4048,7 +4048,7 @@ fn resolve_managed_child(
             };
             if matches!(rec.binding, AgentBindingState::Refused { .. }) {
                 return Err(ToolError::Failed(format!(
-                    "Agent {id:?} failed host binding and never started, so it cannot be updated or stopped."
+                    "Agent {id:?} did not start because its session was refused, so it cannot be updated or stopped."
                 )));
             }
             if rec.parent != sender {
