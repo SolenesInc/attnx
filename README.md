@@ -135,14 +135,19 @@ own MCP server entry so attnx sends `_meta["attn/actor"]` (`root`, `conversation
 optional `anchor`) on each tool call from conversations with a stored actor (`create.actor`,
 `follow.actor`, or a bound agent). Servers without `"attn": true` never receive it.
 
-`"withheld": ["say"]` in a server's entry keeps its tool `say` from every conversation except those whose
-`setup` names it: `"extraTools": ["mcp__notes__say"]`. For all others there is no such tool, neither in the
-model's list nor in code mode, and a call of it is refused as a call of an unknown tool is. An agent does
-not get the extra tools of the conversation that started it, and one with a `tools` list has only what the
-list holds. A new conversation of `attnx run` has none of them. `extraTools` does not replace `freeTools`: a
-call still waits for a decision unless `freeTools` allows it. Every conversation still reads the server's
-instructions, so do not describe a withheld tool there. attnx reports a `problem` for a withheld name that
-the server has no tool for.
+To restrict specific tools of an MCP server to selected conversations, list them in the server's entry
+by the server's own tool names, such as `"withheld": ["say"]`. A conversation gets a withheld tool
+only when its `setup` lists the full tool name, such as `"extraTools": ["mcp__notes__say"]`.
+
+- For all other conversations, a withheld tool is absent from the model's tool list and from code
+  mode, and calls to it fail as unknown tools. A new `attnx run` conversation starts with no
+  `extraTools`.
+- An agent does not inherit `extraTools` from the conversation that started it, and an agent with a
+  `tools` list gets only what that list holds.
+- `extraTools` does not replace `freeTools`: a call still waits for a decision unless `freeTools`
+  allows it.
+- Every conversation still gets the server's instructions, so do not describe a withheld tool there.
+- If `withheld` names a tool that the server does not offer, attnx reports a `problem`.
 
 ## Use it from another program
 

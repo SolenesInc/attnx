@@ -102,7 +102,9 @@ impl McpServer {
         let is_there = |name: &String| tools.iter().any(|tool| tool.name == name.as_str());
         let in_vain = self.withheld().iter().filter(|name| !is_there(name));
         in_vain
-            .map(|name| format!("it has no tool {name} to withhold"))
+            .map(|name| {
+                format!("cannot withhold tool {name:?} because the server does not offer it")
+            })
             .collect()
     }
 }

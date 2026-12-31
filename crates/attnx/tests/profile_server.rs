@@ -2032,6 +2032,9 @@ fn a_withheld_name_that_no_tool_of_the_server_has_is_a_problem() {
     let problem = problems.next().unwrap();
     assert_eq!(problem["server"], "attn");
     let why = problem["why"].as_str().unwrap();
-    assert!(why.contains("no tool mcp__attn__say to withhold"), "{why}");
+    assert_eq!(
+        why,
+        "cannot withhold tool \"mcp__attn__say\" because the server does not offer it"
+    );
     assert_eq!(problems.next(), None);
 }
