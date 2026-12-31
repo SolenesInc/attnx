@@ -209,6 +209,10 @@ pub struct Settings {
     /// The tools that run without a person's word. None means that every tool does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_tools: Option<Vec<String>>,
+    /// The withheld tools (`Tool::is_withheld`) that this conversation has. An agent that it starts
+    /// does not get them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_tools: Vec<String>,
     /// What the model is told beside the host's sections. It can change at any time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,

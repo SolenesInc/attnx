@@ -761,7 +761,7 @@ impl Carrier {
             if existing.is_none() {
                 let has_agent_tool = if input.first {
                     let registry = tx.existing_doc::<Registry>(input.root).await?.cloned();
-                    effective_tool_names(&self.0, registry.as_ref(), input.to)
+                    grantable_tool_names(&self.0, registry.as_ref(), input.to)
                         .iter()
                         .any(|tool| tool == AGENT_TOOL)
                 } else {
@@ -1597,14 +1597,25 @@ pub(crate) async fn actor_for_session(
     }))
 }
 
-/// Computes the effective allowed tool names for `conversation` (excluding `reply`), intersecting
-/// every ancestor's allowlist down from root with `host.tools`.
-pub(crate) fn effective_tool_names(
+/// The tools that `conversation` can hand to an agent: all of its own without the withheld ones.
+fn grantable_tool_names(
     host: &Host,
     registry: Option<&Registry>,
     conversation: ConversationId,
 ) -> Vec<String> {
-    let mut allowed: Vec<String> = host.tool_names();
+    effective_tool_names(host, registry, conversation, &[])
+}
+
+/// Computes the effective allowed tool names for `conversation` (excluding `reply`), intersecting
+/// every ancestor's allowlist down from root with the tools of the host. `extra` is
+/// `Settings::extra_tools` of `conversation`.
+pub(crate) fn effective_tool_names(
+    host: &Host,
+    registry: Option<&Registry>,
+    conversation: ConversationId,
+    extra: &[String],
+) -> Vec<String> {
+    let mut allowed: Vec<String> = host.tool_names(extra);
     let Some(registry) = registry else {
         return allowed;
     };
@@ -1636,7 +1647,9 @@ pub(crate) async fn effective_tools_for_session(
 ) -> Result<Vec<ToolSpec>, SessionError> {
     let root = root_of_session(session, conversation).await?;
     let registry = session.snapshot::<Registry>(root).await?;
-    let names = effective_tool_names(host, registry.as_ref(), conversation);
+    let settings = session.snapshot::<Settings>(conversation).await?;
+    let extra = settings.unwrap_or_default().extra_tools;
+    let names = effective_tool_names(host, registry.as_ref(), conversation, &extra);
     let mut specs: Vec<ToolSpec> = names
         .into_iter()
         .filter_map(|name| host.effective_spec(&name))
@@ -1659,7 +1672,9 @@ pub(crate) async fn is_tool_allowed(
     }
     let root = root_of_session(session, conversation).await?;
     let registry = session.snapshot::<Registry>(root).await?;
-    let names = effective_tool_names(host, registry.as_ref(), conversation);
+    let settings = session.snapshot::<Settings>(conversation).await?;
+    let extra = settings.unwrap_or_default().extra_tools;
+    let names = effective_tool_names(host, registry.as_ref(), conversation, &extra);
     Ok(names.iter().any(|n| n == tool_name))
 }
 
@@ -1897,7 +1912,7 @@ pub(crate) async fn summarize_record(
         .await?
         .unwrap_or_default();
     let state = state_of_live(&live);
-    let mut tools = effective_tool_names(host, Some(registry), rec.id);
+    let mut tools = effective_tool_names(host, Some(registry), rec.id, &settings.extra_tools);
     if rec.has_reply_schema {
         tools.push(REPLY_TOOL.into());
     }
@@ -1931,7 +1946,7 @@ async fn summarize_record_tx(
         .cloned()
         .unwrap_or_default();
     let state = state_of_live(&live);
-    let mut tools = effective_tool_names(host, Some(registry), rec.id);
+    let mut tools = effective_tool_names(host, Some(registry), rec.id, &settings.extra_tools);
     if rec.has_reply_schema {
         tools.push(REPLY_TOOL.into());
     }
@@ -2085,7 +2100,7 @@ async fn summarize_root_tx(
         .cloned()
         .unwrap_or_default();
     let state = state_of_live(&live);
-    let tools = effective_tool_names(host, Some(registry), root);
+    let tools = effective_tool_names(host, Some(registry), root, &settings.extra_tools);
     Ok(AgentSummary {
         id: root.0.to_string(),
         name: "main".into(),
@@ -3066,7 +3081,7 @@ async fn handle_spawn(
         }
 
         // Validate requested tools against caller's current grantable authority.
-        let parent_allowed = effective_tool_names(host, Some(&registry_snapshot), sender);
+        let parent_allowed = grantable_tool_names(host, Some(&registry_snapshot), sender);
         let tools_override = match &args.tools {
             None => None,
             Some(requested) => {
@@ -3088,7 +3103,7 @@ async fn handle_spawn(
         };
 
         // Determine effective child tools in canonical `parent_allowed` order (matching
-        // `effective_tool_names` and `Setup.tools`) so reordering does not bust prompt caches.
+        // `grantable_tool_names` and `Setup.tools`) so reordering does not bust prompt caches.
         let mut child_tools = match &tools_override {
             None => parent_allowed.clone(),
             Some(list) => parent_allowed
@@ -3184,9 +3199,12 @@ async fn handle_spawn(
         };
 
         // 3. Configure child's Settings (inheriting cwd, free_tools, instructions; resolving model/effort/cache_key).
+        // It gets no `extra_tools`: those are for the parent alone.
         let now = tx.now();
         let model_changed = parent_settings.model.as_ref() != Some(&resolved_model.model);
-        let mut parent_effective = parent_allowed.clone();
+        let extra = &parent_settings.extra_tools;
+        let mut parent_effective =
+            effective_tool_names(host, Some(&registry_snapshot), sender, extra);
         if parent_has_reply {
             parent_effective.push(REPLY_TOOL.into());
         }
@@ -3205,6 +3223,7 @@ async fn handle_spawn(
             effort: resolved_model.effort.clone(),
             cwd: parent_settings.cwd.clone(),
             free_tools: parent_settings.free_tools.clone(),
+            extra_tools: Vec::new(),
             instructions: parent_settings.instructions.clone(),
             cache_key,
         };
@@ -3788,7 +3807,7 @@ async fn handle_list(
             agents.push(summarize_record(session, host, &registry, rec).await?);
         }
     }
-    let tools = effective_tool_names(host, Some(&registry), sender);
+    let tools = grantable_tool_names(host, Some(&registry), sender);
     Ok(AgentToolStep::immediate(Ok(structured_output(json!({
         "agents": agents,
         "tools": tools,
@@ -3937,7 +3956,7 @@ async fn handle_update(
             }
         };
 
-        let parent_allowed = effective_tool_names(host, Some(&registry), sender);
+        let parent_allowed = grantable_tool_names(host, Some(&registry), sender);
         let next_tools_override = match &args.tools {
             Patch::Keep => existing.tools_override.clone(),
             Patch::Reset => None,

@@ -366,6 +366,10 @@ pub struct Setup {
     /// `*` stands for every tool.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub free_tools: Vec<String>,
+    /// The withheld tools of MCP servers that this conversation gets, by the names that the model
+    /// knows them by. An agent that it starts does not get them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_tools: Vec<String>,
 }
 
 /// One live or registered work item in `Message::Registry`.

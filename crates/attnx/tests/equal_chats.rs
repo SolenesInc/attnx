@@ -667,6 +667,7 @@ fn c18_multi_root_isolation_names_cross_tree_refusals_and_stores() {
                     effort: None,
                     instructions: None,
                     free_tools: None,
+                    extra_tools: Vec::new(),
                 },
             ),
             (
@@ -1378,6 +1379,7 @@ fn c20_prune_150_closed_chats_forked_ancestor_aged_receipts_and_shrink() {
                         effort: None,
                         instructions: None,
                         free_tools: None,
+                        extra_tools: Vec::new(),
                     },
                 )
                 .await
@@ -1398,6 +1400,7 @@ fn c20_prune_150_closed_chats_forked_ancestor_aged_receipts_and_shrink() {
                         effort: None,
                         instructions: None,
                         free_tools: None,
+                        extra_tools: Vec::new(),
                     },
                 )
                 .await
@@ -1440,6 +1443,7 @@ fn c20_prune_150_closed_chats_forked_ancestor_aged_receipts_and_shrink() {
                         effort: None,
                         instructions: None,
                         free_tools: None,
+                        extra_tools: Vec::new(),
                     },
                 )
                 .await
@@ -1458,6 +1462,7 @@ fn c20_prune_150_closed_chats_forked_ancestor_aged_receipts_and_shrink() {
                         effort: None,
                         instructions: None,
                         free_tools: None,
+                        extra_tools: Vec::new(),
                     },
                 )
                 .await

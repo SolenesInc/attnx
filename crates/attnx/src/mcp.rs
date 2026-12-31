@@ -63,6 +63,10 @@ enum McpServer {
         /// Explicitly marks attn's own MCP server so per-call `_meta["attn/actor"]` is attached.
         #[serde(default)]
         attn: bool,
+        /// The tools, by the server's own names, that only the conversations have whose
+        /// `Setup::extra_tools` name them.
+        #[serde(default)]
+        withheld: Vec<String>,
     },
     Program {
         command: String,
@@ -73,6 +77,10 @@ enum McpServer {
         /// Explicitly marks attn's own MCP server so per-call `_meta["attn/actor"]` is attached.
         #[serde(default)]
         attn: bool,
+        /// The tools, by the server's own names, that only the conversations have whose
+        /// `Setup::extra_tools` name them.
+        #[serde(default)]
+        withheld: Vec<String>,
     },
 }
 
@@ -81,6 +89,21 @@ impl McpServer {
         match self {
             McpServer::Http { attn, .. } | McpServer::Program { attn, .. } => *attn,
         }
+    }
+
+    fn withheld(&self) -> &[String] {
+        match self {
+            McpServer::Http { withheld, .. } | McpServer::Program { withheld, .. } => withheld,
+        }
+    }
+
+    /// A misspelled name would leave the tool that it means to every conversation.
+    fn withheld_in_vain(&self, tools: &[rmcp::model::Tool]) -> Vec<String> {
+        let is_there = |name: &String| tools.iter().any(|tool| tool.name == name.as_str());
+        let in_vain = self.withheld().iter().filter(|name| !is_there(name));
+        in_vain
+            .map(|name| format!("it has no tool {name} to withhold"))
+            .collect()
     }
 }
 
@@ -226,6 +249,9 @@ impl McpServers {
                     continue;
                 }
             };
+            how.withheld_in_vain(&tools)
+                .into_iter()
+                .for_each(&mut problem);
             let instructions = running
                 .peer_info()
                 .and_then(|info| info.instructions.clone());
@@ -576,7 +602,13 @@ impl McpManager {
         let mut seen = HashSet::new();
         let mut installed: Vec<Rc<dyn Tool>> = Vec::new();
         let mut tool_names: Vec<String> = Vec::new();
-        let mut problems: Vec<McpProblem> = Vec::new();
+        let in_vain = server.how.withheld_in_vain(&tools).into_iter();
+        let mut problems: Vec<McpProblem> = in_vain
+            .map(|why| McpProblem {
+                server: name.to_owned(),
+                why,
+            })
+            .collect();
 
         for tool in tools {
             let full = full_name(name, &tool.name);
@@ -907,6 +939,10 @@ struct McpTool {
 impl Tool for McpTool {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
+    }
+
+    fn is_withheld(&self) -> bool {
+        self.server.how.withheld().contains(&self.name)
     }
 
     fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {

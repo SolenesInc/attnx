@@ -33,6 +33,7 @@ pub struct CreateSetup {
     pub effort: Option<String>,
     pub instructions: Option<String>,
     pub free_tools: Option<Vec<String>>,
+    pub extra_tools: Vec<String>,
 }
 
 /// Outcome of an atomic, idempotent [`Agent::create_root_with_receipt`] call.
@@ -152,6 +153,7 @@ pub enum WorkAction {
         effort: Option<String>,
         instructions: Option<String>,
         free_tools: Option<Vec<String>>,
+        extra_tools: Vec<String>,
     },
     Continue {
         conversation: ConversationId,
@@ -368,6 +370,7 @@ pub(crate) async fn create_root(
             settings.effort = setup.effort;
             settings.instructions = setup.instructions;
             settings.free_tools = setup.free_tools;
+            settings.extra_tools = setup.extra_tools;
 
             if let Some(actor) = actor {
                 agents::set_main_actor_in_tx(tx, conversation, Some(actor)).await?;
@@ -728,6 +731,7 @@ async fn run_action(
             effort,
             instructions,
             free_tools,
+            extra_tools,
         } => {
             if let Err(rejected) = ensure_agent_writable(tx, root, conversation).await? {
                 return Ok(rejected);
@@ -746,6 +750,7 @@ async fn run_action(
             settings.effort = effort;
             settings.instructions = instructions;
             settings.free_tools = free_tools;
+            settings.extra_tools = extra_tools;
             Ok(WorkReceipt::accepted(None))
         }
         WorkAction::Continue { conversation } => {

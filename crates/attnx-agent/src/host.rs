@@ -183,12 +183,21 @@ impl Host {
         self
     }
 
-    /// All currently registered tool names (built-ins followed by connected MCP servers).
-    pub(crate) fn tool_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.tools.keys().cloned().collect();
+    /// The names of all tools that are registered now (built-ins followed by connected MCP servers),
+    /// without the withheld ones that are not among `extra`.
+    pub(crate) fn tool_names(&self, extra: &[String]) -> Vec<String> {
+        let is_offered = |name: &String, tool: &Rc<dyn Tool>| {
+            !tool.is_withheld() || extra.iter().any(|extra| extra == name)
+        };
+        let mut names = Vec::new();
+        for (name, (_, tool)) in &self.tools {
+            if is_offered(name, tool) {
+                names.push(name.clone());
+            }
+        }
         for overlay in self.mcp.borrow().values() {
-            for name in overlay.tools.keys() {
-                if !self.tools.contains_key(name) {
+            for (name, (_, tool)) in &overlay.tools {
+                if !self.tools.contains_key(name) && is_offered(name, tool) {
                     names.push(name.clone());
                 }
             }

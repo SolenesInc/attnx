@@ -1142,6 +1142,7 @@ async fn handle_create(
         effort: setup.effort,
         instructions: setup.instructions,
         free_tools: (!is_every).then_some(setup.free_tools),
+        extra_tools: setup.extra_tools,
     };
     let fork_pair = fork.map(|ForkSpec { from, after }| (from, after));
     match agent
@@ -1575,6 +1576,7 @@ async fn handle_work<'a>(
                 effort: setup.effort,
                 instructions: setup.instructions,
                 free_tools: (!is_every).then_some(setup.free_tools),
+                extra_tools: setup.extra_tools,
             }
         }
         Operation::Compact { instructions } => {
@@ -1874,6 +1876,7 @@ async fn configure(agent: &Agent, chat: &Conversation, setup: Setup) -> Result<(
             effort,
             instructions,
             free_tools,
+            extra_tools,
         } = setup;
         settings.cwd = cwd;
         settings.model = model.or_else(|| agent.first_model());
@@ -1881,6 +1884,7 @@ async fn configure(agent: &Agent, chat: &Conversation, setup: Setup) -> Result<(
         settings.instructions = instructions;
         let is_every = free_tools.iter().any(|tool| tool == EVERY_TOOL);
         settings.free_tools = (!is_every).then_some(free_tools);
+        settings.extra_tools = extra_tools;
     })
     .await
 }

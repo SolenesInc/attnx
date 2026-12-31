@@ -37,6 +37,12 @@ pub trait Tool {
         false
     }
 
+    /// Whether only the conversations whose `Settings::extra_tools` name the tool have it. For every
+    /// other one there is no such tool.
+    fn is_withheld(&self) -> bool {
+        false
+    }
+
     /// Dropping the future aborts the call. What the call started must end then, and also when the
     /// process of the host ends.
     fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>>;
@@ -78,6 +84,10 @@ impl<T: Tool + ?Sized> Tool for Rc<T> {
 
     fn can_repeat(&self) -> bool {
         (**self).can_repeat()
+    }
+
+    fn is_withheld(&self) -> bool {
+        (**self).is_withheld()
     }
 
     fn run<'a>(&'a self, call: &'a Call<'a>) -> LocalBoxFuture<'a, Result<ToolOutput, ToolError>> {

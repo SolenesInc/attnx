@@ -335,7 +335,11 @@ struct TestHttpMcp {
 }
 
 impl TestHttpMcp {
-    fn start(name: &'static str, tool_name: &'static str, answer_text: &'static str) -> Self {
+    fn start(
+        name: &'static str,
+        tool_names: &'static [&'static str],
+        answer_text: &'static str,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let init_count = Arc::new(AtomicUsize::new(0));
@@ -363,9 +367,12 @@ impl TestHttpMcp {
                             "instructions": format!("Use {name} tools."),
                         }})
                     }
-                    "tools/list" => json!({"result": {"tools": [
-                        {"name": tool_name, "description": format!("{name} tool"), "inputSchema": {"type": "object"}},
-                    ]}}),
+                    "tools/list" => {
+                        let tools = tool_names.iter().map(|tool_name| {
+                            json!({"name": tool_name, "description": format!("{name} tool"), "inputSchema": {"type": "object"}})
+                        });
+                        json!({"result": {"tools": tools.collect::<Vec<_>>()}})
+                    }
                     "tools/call" => {
                         let called_name = asked["params"]["name"].as_str().unwrap_or("").to_owned();
                         calls_c
@@ -1059,7 +1066,7 @@ fn c22_hanging_mcp_live_config_sigterm_and_ping() {
     // 1. New API key (`key-live-2`)
     // 2. Custom catalog JSON containing `"live-custom-model"`
     // 3. MCP servers replacing `hanging` with `alpha`
-    let alpha = TestHttpMcp::start("alpha", "ping_alpha", "pong-from-alpha");
+    let alpha = TestHttpMcp::start("alpha", &["ping_alpha"], "pong-from-alpha");
     let mut custom_catalog = serde_json::to_value(attnx_models::Catalog::shipped()).unwrap();
     let sample_fact = custom_catalog["openai"]["facts"]
         .as_object()
@@ -1735,4 +1742,296 @@ fn c22_mcp_retry_failed_and_graceful_drain_on_update_config() {
 
     drop(c1);
     assert!(server.sigterm().success());
+}
+
+/// attn's MCP server, with a tool for every chat and one that is withheld.
+fn start_attn() -> TestHttpMcp {
+    TestHttpMcp::start("attn", &["look", "say"], "attn-ok")
+}
+
+fn attn_servers(attn: &TestHttpMcp, withheld: &[&str]) -> Value {
+    json!({"servers": {"attn": {"url": attn.url, "attn": true, "withheld": withheld}}})
+}
+
+/// The tools of attn's MCP server that a request offers to the model.
+fn offered(request: &Value) -> Vec<&str> {
+    let tools = request["tools"].as_array().unwrap().iter();
+    let names = tools.map(|tool| tool["name"].as_str().unwrap());
+    names.filter(|name| name.starts_with("mcp__")).collect()
+}
+
+/// What the model hears of its call with this ID.
+fn result_of(requests: &[Value], call: &str) -> String {
+    let items = requests
+        .iter()
+        .flat_map(|request| request["input"].as_array().unwrap());
+    let mut results = items.filter(|item| item["type"] == "function_call_output");
+    let result = results.find(|item| item["call_id"] == call);
+    let result = result.unwrap_or_else(|| panic!("no result of {call} in {requests:?}"));
+    result["output"].to_string()
+}
+
+/// What code mode has of attn's MCP server, and what a call of the withheld tool brings there.
+const SEEN_BY_CODE: &str = r#"
+    const names = Object.keys(tools).filter((name) => name.startsWith("mcp__"));
+    let said;
+    try { said = await tools.mcp__attn__say({}); } catch (error) { said = "refused"; }
+    return names.join(" ") + " | " + typeof tools.McpAttnSay + " | " + said;
+"#;
+
+#[test]
+fn only_a_conversation_whose_setup_names_a_withheld_tool_has_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let attn = start_attn();
+    let probe = |id: &str| {
+        whole([
+            called(&format!("{id}-say"), "mcp__attn__say", json!({"by": id})),
+            called(&format!("{id}-look"), "mcp__attn__look", json!({"by": id})),
+            called(
+                &format!("{id}-code"),
+                "codemode",
+                json!({"code": SEEN_BY_CODE}),
+            ),
+        ])
+    };
+    let spawn = |id: &str, more: Value| {
+        let mut arguments = json!({"action": "spawn", "name": id});
+        let more = more.as_object().unwrap().clone();
+        arguments.as_object_mut().unwrap().extend(more);
+        called(id, "agent", arguments)
+    };
+    let hand_on = json!({"action": "update", "name": "fresh", "tools": ["mcp__attn__say"]});
+    let (release, released) = channel();
+    let service = Service::routed([
+        ("ORDINARY", vec![probe("ordinary"), whole([said("Done.")])]),
+        (
+            "BOT_CHAT",
+            vec![
+                whole([said("Hello.")]),
+                whole([
+                    spawn("fresh", json!({"task": "FRESH_AGENT"})),
+                    spawn("forked", json!({"task": "FORKED_AGENT", "context": "fork"})),
+                    spawn("given", json!({"task": "x", "tools": ["mcp__attn__say"]})),
+                    called("list", "agent", json!({"action": "list"})),
+                ]),
+                whole([
+                    called("updated", "agent", hand_on),
+                    called("bot-say", "mcp__attn__say", json!({"by": "bot"})),
+                    called("bot-look", "mcp__attn__look", json!({"by": "bot"})),
+                    called("bot-code", "codemode", json!({"code": SEEN_BY_CODE})),
+                ]),
+                slow_completed(said("Do"), released, Vec::new()),
+            ],
+        ),
+        ("FRESH_AGENT", vec![probe("fresh"), whole([said("Done.")])]),
+        (
+            "FORKED_AGENT",
+            vec![probe("forked"), whole([said("Done.")])],
+        ),
+    ]);
+    let mut server = ProfileServer::spawn(
+        &folder,
+        folder.path().join("attnx.sock"),
+        folder.path().join("profile.db"),
+        [
+            ("OPENAI_API_KEY", "test-key".into()),
+            ("OPENAI_BASE_URL", service.url.clone()),
+        ],
+    );
+    let mut client = server.connect();
+    client.hello_and_subscribe();
+    client.send(json!({"type": "updateConfig", "mcp": attn_servers(&attn, &["say"])}));
+    client.until(|m| m["type"] == "mcpReady");
+
+    let setup = json!({
+        "cwd": folder.path(),
+        "model": {"provider": "openai", "model": "gpt-6-luna"},
+        "freeTools": ["*"],
+    });
+    let mut bot_setup = setup.clone();
+    bot_setup["extraTools"] = json!(["mcp__attn__say"]);
+    let ordinary = client.create_root("ordinary", setup, None, None);
+    let bot = client.create_root("bot", bot_setup, None, None);
+    client.follow(bot, None, None);
+    client.submit(bot, "hello", "BOT_CHAT");
+    client.until(|m| m["frame"]["item"]["kind"] == "end");
+    service.requests.recv().unwrap();
+
+    client.submit(bot, "go", "Go on.");
+    client.submit(ordinary, "go", "ORDINARY");
+    let mut bound = 0;
+    while bound < 2 {
+        let message = client.next_msg();
+        for work in message["changed"].as_array().into_iter().flatten() {
+            if work["phase"] == "binding" {
+                client.send(json!({
+                    "type": "bind",
+                    "conversation": work["subject"]["conversation"],
+                    "request": work["bindRequest"],
+                    "session": work["title"],
+                }));
+                bound += 1;
+            }
+        }
+    }
+    // The run of the bot's chat goes on until all others have ended.
+    let requests: Vec<Value> = (0..9).map(|_| service.requests.recv().unwrap()).collect();
+    release.send(()).unwrap();
+
+    for id in ["ordinary", "bot", "fresh", "forked"] {
+        // The last request of each conversation holds the results of its probe.
+        let has_probe = |request: &&Value| {
+            let mut items = request["input"].as_array().unwrap().iter();
+            items.any(|item| item["call_id"] == format!("{id}-code"))
+        };
+        let own: Vec<Value> = requests.iter().filter(has_probe).cloned().collect();
+        let [last] = own.as_slice() else {
+            panic!("not one request with the results of {id}: {own:?}");
+        };
+        let say = result_of(&own, &format!("{id}-say"));
+        let code = result_of(&own, &format!("{id}-code"));
+        assert!(result_of(&own, &format!("{id}-look")).contains("attn-ok"));
+        if id == "bot" {
+            assert_eq!(offered(last), ["mcp__attn__look", "mcp__attn__say"]);
+            assert!(say.contains("attn-ok"), "{say}");
+            assert!(
+                code.contains("mcp__attn__look mcp__attn__say | function | attn-ok"),
+                "{code}"
+            );
+        } else {
+            assert_eq!(offered(last), ["mcp__attn__look"], "{id}");
+            assert!(
+                say.contains("There is no tool mcp__attn__say."),
+                "{id}: {say}"
+            );
+            assert!(
+                code.contains("\"mcp__attn__look | undefined | refused\""),
+                "{id}: {code}"
+            );
+        }
+    }
+    for call in ["given", "updated"] {
+        let refused = result_of(&requests, call);
+        let (why, grantable) = refused.split_once("Choose from: ").unwrap();
+        assert!(why.contains("is not available to grant"), "{refused}");
+        assert!(!grantable.contains("mcp__attn__say"), "{refused}");
+    }
+    assert!(!result_of(&requests, "list").contains("mcp__attn__say"));
+
+    let calls = attn.tool_calls.lock().unwrap();
+    let mut said: Vec<&Value> = calls
+        .iter()
+        .filter(|(tool, _)| tool == "say")
+        .map(|(_, arguments)| arguments)
+        .collect();
+    said.sort_by_key(|arguments| arguments.to_string());
+    assert_eq!(said, [&json!({"by": "bot"}), &json!({})]);
+    client.dump_fixture_if_requested("ATTNX_WITHHELD_FIXTURE");
+}
+
+/// What the next answer in the chat could use of attn's MCP server.
+fn offered_next(
+    client: &mut SocketClient,
+    service: &Service,
+    chat: u64,
+    request: &str,
+) -> Vec<String> {
+    client.submit(chat, request, "Hello?");
+    // The last position comes before the chat is idle.
+    client
+        .until(|m| m["subject"] == json!({"conversation": chat}) && m["frame"]["working"] == false);
+    let asked = service.requests.recv().unwrap();
+    offered(&asked).into_iter().map(Into::into).collect()
+}
+
+#[test]
+fn the_choice_of_withheld_tools_changes_live_and_survives_a_restart() {
+    let folder = tempfile::tempdir().unwrap();
+    let attn = start_attn();
+    let service = Service::routed([]);
+    let envs = [
+        ("OPENAI_API_KEY", "test-key".to_owned()),
+        ("OPENAI_BASE_URL", service.url.clone()),
+    ];
+    let sock = folder.path().join("attnx.sock");
+    let db = folder.path().join("profile.db");
+    let setup = |extra: &[&str]| {
+        json!({
+            "cwd": folder.path(),
+            "model": {"provider": "openai", "model": "one"},
+            "extraTools": extra,
+        })
+    };
+    let update = |client: &mut SocketClient, withheld: &[&str]| {
+        client.send(json!({"type": "updateConfig", "mcp": attn_servers(&attn, withheld)}));
+        client.until(|m| m["type"] == "mcpReady");
+    };
+    let all = ["mcp__attn__look", "mcp__attn__say"];
+    let ordinary = ["mcp__attn__look"];
+
+    let mut server = ProfileServer::spawn(&folder, sock.clone(), db.clone(), envs.clone());
+    let mut client = server.connect();
+    client.hello_and_subscribe();
+    update(&mut client, &["say"]);
+    let chat = client.create_root("chat", setup(&[]), None, None);
+    client.follow(chat, None, None);
+    assert_eq!(offered_next(&mut client, &service, chat, "1"), ordinary);
+    let configure = |client: &mut SocketClient, request, extra| {
+        let op = json!({"op": "configure", "setup": setup(extra)});
+        client.work(json!({"conversation": chat}), request, op);
+        let receipt = client.until(|m| m["type"] == "receipt" && m["request"] == request);
+        assert_eq!(receipt.last().unwrap()["accepted"], true);
+    };
+    configure(&mut client, "give", &["mcp__attn__say"]);
+    assert_eq!(offered_next(&mut client, &service, chat, "2"), all);
+    configure(&mut client, "take", &[]);
+    assert_eq!(offered_next(&mut client, &service, chat, "3"), ordinary);
+    let after = client.positions[&chat].clone();
+    client.follow(chat, Some(&after), Some(setup(&["mcp__attn__say"])));
+    assert_eq!(offered_next(&mut client, &service, chat, "4"), all);
+    client.dump_fixture_if_requested("ATTNX_WITHHELD_SETUP_FIXTURE");
+
+    drop(client);
+    assert!(server.sigterm().success());
+    let mut server = ProfileServer::spawn(&folder, sock, db, envs);
+    let mut client = server.connect();
+    client.hello_and_subscribe();
+    update(&mut client, &["say"]);
+    client.follow(chat, None, None);
+    assert_eq!(offered_next(&mut client, &service, chat, "5"), all);
+
+    // A fork has what its own create command names, and not what the other conversation has.
+    let after = client.positions[&chat].clone();
+    let fork = Some(json!({"from": chat, "after": after}));
+    let fork = client.create_root("fork", setup(&[]), None, fork);
+    client.follow(fork, None, None);
+    assert_eq!(offered_next(&mut client, &service, fork, "6"), ordinary);
+    update(&mut client, &[]);
+    assert_eq!(offered_next(&mut client, &service, fork, "7"), all);
+    update(&mut client, &["say", "look"]);
+    assert!(offered_next(&mut client, &service, fork, "8").is_empty());
+    assert_eq!(
+        offered_next(&mut client, &service, chat, "9"),
+        ["mcp__attn__say"]
+    );
+}
+
+#[test]
+fn a_withheld_name_that_no_tool_of_the_server_has_is_a_problem() {
+    let folder = tempfile::tempdir().unwrap();
+    let attn = start_attn();
+    let sock = folder.path().join("attnx.sock");
+    let db = folder.path().join("profile.db");
+    let mut server = ProfileServer::spawn(&folder, sock, db, []);
+    let mut client = server.connect();
+    client.hello_and_subscribe();
+    let servers = attn_servers(&attn, &["say", "mcp__attn__say"]);
+    client.send(json!({"type": "updateConfig", "mcp": servers}));
+    let messages = client.until(|m| m["type"] == "mcpReady");
+    let mut problems = messages.iter().filter(|m| m["type"] == "problem");
+    let problem = problems.next().unwrap();
+    assert_eq!(problem["server"], "attn");
+    let why = problem["why"].as_str().unwrap();
+    assert!(why.contains("no tool mcp__attn__say to withhold"), "{why}");
+    assert_eq!(problems.next(), None);
 }

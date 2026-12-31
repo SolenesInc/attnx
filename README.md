@@ -135,6 +135,15 @@ own MCP server entry so attnx sends `_meta["attn/actor"]` (`root`, `conversation
 optional `anchor`) on each tool call from conversations with a stored actor (`create.actor`,
 `follow.actor`, or a bound agent). Servers without `"attn": true` never receive it.
 
+`"withheld": ["say"]` in a server's entry keeps its tool `say` from every conversation except those whose
+`setup` names it: `"extraTools": ["mcp__notes__say"]`. For all others there is no such tool, neither in the
+model's list nor in code mode, and a call of it is refused as a call of an unknown tool is. An agent does
+not get the extra tools of the conversation that started it, and one with a `tools` list has only what the
+list holds. A new conversation of `attnx run` has none of them. `extraTools` does not replace `freeTools`: a
+call still waits for a decision unless `freeTools` allows it. Every conversation still reads the server's
+instructions, so do not describe a withheld tool there. attnx reports a `problem` for a withheld name that
+the server has no tool for.
+
 ## Use it from another program
 
 `attnx serve --socket SOCKET --session FILE` serves every chat of a profile over one Unix domain socket
