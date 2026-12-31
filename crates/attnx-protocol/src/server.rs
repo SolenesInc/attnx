@@ -1,15 +1,15 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::pin;
 use std::rc::Rc;
 
 use attnx_agent::{
-    Agent, AgentBindingState, AgentRecord, BindDecision, Compact, Conversation, CreateOutcome,
-    CreateSetup, ExpectedStopTarget, Input, Live, LiveProgram, MainActor, ProgramState, Registry,
-    Settings, Skill, SlotStatus, StopScope, StopSelection, WorkAction,
+    Agent, AgentBindingState, BindDecision, Compact, Conversation, CreateOutcome, CreateSetup,
+    ExpectedStopTarget, Input, MainActor, Registry, Settings, Skill, StopScope, StopSelection,
+    WorkAction,
 };
 use attnx_kernel::{
-    ConversationId, ConversationQuery, Document as _, EntryId, EntryQuery, InputProgress,
-    ScanOrder, SessionChanges, SessionError, SubmissionProgress, TaskId,
+    ChangeWatch, ConversationId, EntryId, InputProgress, SessionChanges, SessionError,
+    SubmissionProgress, TaskId,
 };
 use futures::channel::oneshot;
 use futures::future::{Either, LocalBoxFuture, pending, select};
@@ -18,19 +18,17 @@ use futures::{FutureExt, Stream, StreamExt};
 use serde_json::{Value, json};
 
 use crate::program_view::ProgramView;
-use crate::view::{Frames, View, call_id, is_program_owned};
+use crate::registry::{
+    ProfileRegistry, REGISTRY_DOCUMENT_KINDS, RegistrySyncFuture, RegistrySyncResult,
+    maybe_start_registry_sync,
+};
+use crate::view::{Frames, View};
 use crate::wire::{
-    AuthConfig, BesideEnd, Command, ForkSpec, Frame, HoldRef, Item, McpConfig, Message, Operation,
-    PreviewScope, Setup, Subject, VERSION, Work, WorkOrigin, WorkPhase,
+    AuthConfig, BesideEnd, Command, ForkSpec, Frame, Item, McpConfig, Message, Operation,
+    PreviewScope, Setup, Subject, VERSION,
 };
 
 const EVERY_TOOL: &str = "*";
-const REGISTRY_DOCUMENT_KINDS: &[&str] =
-    &[Registry::KIND, Live::KIND, Settings::KIND, MainActor::KIND];
-/// Yield interval while scanning conversations/entries during initial `SubscribeProfile` or
-/// multi-conversation incremental registry syncs so streaming chats and `Ping` never stall.
-const REGISTRY_YIELD_EVERY: usize = 32;
-
 /// Host hook for live credential, catalog, and MCP server configuration updates.
 pub trait ConfigHandler {
     /// Applies any provided `auth`, `catalog`, and/or `mcp` updates without interrupting active
@@ -97,6 +95,10 @@ enum CommandEffect<'a> {
     Left {
         subject: Subject,
     },
+    NotFollowed {
+        subject: Subject,
+        why: String,
+    },
     RefreshSkills {
         conversation: ConversationId,
         skills: Vec<Skill>,
@@ -111,29 +113,22 @@ enum CommandEffect<'a> {
     },
 }
 
-struct RegistrySyncResult {
-    cache: RegistryCache,
-    is_initial: bool,
-    changed: Vec<Work>,
-    removed: Vec<Subject>,
-    rejections: Vec<String>,
-}
-
 type ChatEvent = (u64, u64, ConversationId, View, Result<Frames, SessionError>);
 type ProgramEvent = (u64, u64, TaskId, ProgramView, Result<Frames, SessionError>);
+type ChangesFuture = LocalBoxFuture<'static, (ChangeWatch, Result<SessionChanges, SessionError>)>;
 type LineFuture = LocalBoxFuture<'static, (u64, Option<String>, LocalBoxStream<'static, String>)>;
 type CommandFuture<'a> = LocalBoxFuture<'a, (Lane, u64, Result<CommandEffect<'a>, SessionError>)>;
-type RegistrySyncFuture<'a> = LocalBoxFuture<'a, Result<RegistrySyncResult, SessionError>>;
 type ChatFuture = LocalBoxFuture<'static, Option<ChatEvent>>;
 type ProgramFuture = LocalBoxFuture<'static, Option<ProgramEvent>>;
 type BesideFuture<'a> = LocalBoxFuture<'a, (u64, Result<Vec<Message>, SessionError>)>;
-type SkillsFuture<'a> = LocalBoxFuture<'a, (u64, ConversationId, Result<Vec<Skill>, SessionError>)>;
-
-/// Yields once through the host clock so timers, streaming views, `Ping`, and sibling tasks get a
-/// turn on single-threaded executors (including `tokio::task::LocalSet`) during multi-item reads.
-async fn yield_now(agent: &Agent) {
-    agent.session().sleep_until(0).await;
-}
+type SkillsEvent = (
+    u64,
+    u64,
+    ConversationId,
+    View,
+    Result<Vec<Skill>, SessionError>,
+);
+type SkillsFuture = LocalBoxFuture<'static, SkillsEvent>;
 
 /// Thin single-connection adapter without live config or external broadcast events.
 pub async fn serve(
@@ -189,7 +184,9 @@ pub async fn serve_profile(
     let mut clients: HashMap<u64, ClientState> = HashMap::new();
     let mut registry = ProfileRegistry::default();
     let mut registry_sync: Option<RegistrySyncFuture<'_>> = None;
-    let mut change_watch = agent.session().watch_changes(REGISTRY_DOCUMENT_KINDS);
+    // Lives on while other events are handled. Started again for each of them, it would wait for
+    // commits that are newer each time, and never answer while chats are busy.
+    let mut next_changes = drive_changes(agent.session().watch_changes(REGISTRY_DOCUMENT_KINDS));
 
     let mut lane_queues: HashMap<Lane, VecDeque<Command>> = HashMap::new();
     let mut busy_lanes: HashSet<Lane> = HashSet::new();
@@ -199,7 +196,7 @@ pub async fn serve_profile(
     let mut chat_futures: FuturesUnordered<ChatFuture> = FuturesUnordered::new();
     let mut program_futures: FuturesUnordered<ProgramFuture> = FuturesUnordered::new();
     let mut questions: FuturesUnordered<BesideFuture<'_>> = FuturesUnordered::new();
-    let mut skill_futures: FuturesUnordered<SkillsFuture<'_>> = FuturesUnordered::new();
+    let mut skill_futures: FuturesUnordered<SkillsFuture> = FuturesUnordered::new();
 
     let talk = async {
         loop {
@@ -269,12 +266,12 @@ pub async fn serve_profile(
                 External(Option<Message>),
                 Line(u64, Option<String>, LocalBoxStream<'static, String>),
                 CommandDone(Lane, u64, Result<CommandEffect<'a>, SessionError>),
-                Changes(Result<SessionChanges, SessionError>),
+                Changes(ChangeWatch, Result<SessionChanges, SessionError>),
                 RegistrySyncDone(Result<RegistrySyncResult, SessionError>),
                 Chat(Option<ChatEvent>),
                 Program(Option<ProgramEvent>),
                 Beside(u64, Result<Vec<Message>, SessionError>),
-                Skills(u64, ConversationId, Result<Vec<Skill>, SessionError>),
+                Skills(SkillsEvent),
             }
 
             let event = {
@@ -282,7 +279,7 @@ pub async fn serve_profile(
                 let f_ext = pin!(next_ext);
                 let f_line = pin!(next_line);
                 let f_cmd = pin!(next_cmd);
-                let f_chg = pin!(change_watch.next());
+                let f_chg = &mut next_changes;
                 let f_reg = pin!(next_reg_sync);
                 let f_chat = pin!(next_chat);
                 let f_prog = pin!(next_prog);
@@ -309,8 +306,8 @@ pub async fn serve_profile(
                         Either::Left((Either::Right((Either::Right(((lane, id, res), _)), _)), _)),
                         _,
                     )) => Event::CommandDone(lane, id, res),
-                    Either::Left((Either::Right((Either::Left((ch, _)), _)), _)) => {
-                        Event::Changes(ch)
+                    Either::Left((Either::Right((Either::Left(((watch, ch), _)), _)), _)) => {
+                        Event::Changes(watch, ch)
                     }
                     Either::Left((Either::Right((Either::Right((rs, _)), _)), _)) => {
                         Event::RegistrySyncDone(rs)
@@ -324,8 +321,8 @@ pub async fn serve_profile(
                     Either::Right((Either::Right((Either::Left(((id, ans), _)), _)), _)) => {
                         Event::Beside(id, ans)
                     }
-                    Either::Right((Either::Right((Either::Right(((id, cid, sk), _)), _)), _)) => {
-                        Event::Skills(id, cid, sk)
+                    Either::Right((Either::Right((Either::Right((skills, _)), _)), _)) => {
+                        Event::Skills(skills)
                     }
                 }
             };
@@ -351,7 +348,7 @@ pub async fn serve_profile(
                     }
                 }
                 Event::Line(conn_id, None, _) => {
-                    disconnect_client(conn_id, &mut clients, &mut registry, &mut lane_queues);
+                    disconnect_client(conn_id, &mut clients, &mut registry);
                 }
                 Event::Line(conn_id, Some(line), stream) => {
                     let keep_open = handle_incoming_line(
@@ -369,7 +366,7 @@ pub async fn serve_profile(
                     if keep_open && clients.contains_key(&conn_id) {
                         client_lines.push(drive_line(conn_id, stream));
                     } else {
-                        disconnect_client(conn_id, &mut clients, &mut registry, &mut lane_queues);
+                        disconnect_client(conn_id, &mut clients, &mut registry);
                     }
                 }
                 Event::CommandDone(lane, conn_id, res) => {
@@ -396,9 +393,9 @@ pub async fn serve_profile(
                         &mut command_futures,
                     );
                 }
-                Event::Changes(changes) => {
-                    let changes = changes?;
-                    registry.merge_changes(changes);
+                Event::Changes(watch, changes) => {
+                    registry.merge_changes(changes?, registry_sync.is_some());
+                    next_changes = drive_changes(watch);
                     maybe_start_registry_sync(agent, &mut registry, &mut registry_sync);
                 }
                 Event::RegistrySyncDone(res) => {
@@ -419,10 +416,10 @@ pub async fn serve_profile(
                     });
                     let frames = match res {
                         Ok(frames) => frames,
-                        Err(SessionError::Rejected(_)) => {
+                        Err(SessionError::Rejected(why)) => {
                             if is_current && let Some(client) = clients.get_mut(&conn_id) {
-                                client.followed_chats.remove(&conv_id);
-                                client.last_skills.remove(&conv_id);
+                                let conversation = conv_id;
+                                client.end_follow(Subject::Conversation { conversation }, why);
                             }
                             continue;
                         }
@@ -451,12 +448,23 @@ pub async fn serve_profile(
                         send(Message::Stream { subject, frame });
                     }
                     if saw_end {
+                        // The client hears of changed skills before it hears that the chat is idle,
+                        // so the view goes on after them.
                         let chat = agent.conversation(conv_id);
-                        skill_futures.push(
-                            async move { (conn_id, conv_id, chat.skills().await) }.boxed_local(),
+                        let skills = async move {
+                            let skills = chat.skills().await;
+                            (conn_id, follow_id, conv_id, view, skills)
+                        };
+                        skill_futures.push(skills.boxed_local());
+                    } else {
+                        client.start_chat_view(
+                            conn_id,
+                            follow_id,
+                            conv_id,
+                            view,
+                            &mut chat_futures,
                         );
                     }
-                    client.rearm_chat_view(conn_id, follow_id, conv_id, view, &mut chat_futures);
                 }
                 Event::Program(None) => {}
                 Event::Program(Some((conn_id, follow_id, pid, view, res))) => {
@@ -467,9 +475,9 @@ pub async fn serve_profile(
                     });
                     let frames = match res {
                         Ok(frames) => frames,
-                        Err(SessionError::Rejected(_)) => {
+                        Err(SessionError::Rejected(why)) => {
                             if is_current && let Some(client) = clients.get_mut(&conn_id) {
-                                client.followed_programs.remove(&pid);
+                                client.end_follow(Subject::Program { program: pid }, why);
                             }
                             continue;
                         }
@@ -490,7 +498,7 @@ pub async fn serve_profile(
                     if terminal {
                         client.followed_programs.remove(&pid);
                     } else {
-                        client.rearm_program_view(
+                        client.start_program_view(
                             conn_id,
                             follow_id,
                             pid,
@@ -507,17 +515,30 @@ pub async fn serve_profile(
                         }
                     }
                 }
-                Event::Skills(conn_id, conv_id, res) => match res {
-                    Ok(skills) => {
-                        if let Some(client) = clients.get_mut(&conn_id)
-                            && client.followed_chats.contains_key(&conv_id)
-                        {
+                Event::Skills((conn_id, follow_id, conv_id, view, res)) => {
+                    let is_current = clients.get(&conn_id).is_some_and(|c| {
+                        c.followed_chats
+                            .get(&conv_id)
+                            .is_some_and(|(id, _)| *id == follow_id)
+                    });
+                    let skills = match res {
+                        Ok(skills) => Some(skills),
+                        Err(SessionError::Rejected(_)) => None,
+                        Err(fatal) => return Err(fatal),
+                    };
+                    if is_current && let Some(client) = clients.get_mut(&conn_id) {
+                        if let Some(skills) = skills {
                             emit_skills_if_changed(client, conv_id, skills);
                         }
+                        client.start_chat_view(
+                            conn_id,
+                            follow_id,
+                            conv_id,
+                            view,
+                            &mut chat_futures,
+                        );
                     }
-                    Err(SessionError::Rejected(_)) => {}
-                    Err(fatal) => return Err(fatal),
-                },
+                }
             }
         }
     };
@@ -528,9 +549,9 @@ pub async fn serve_profile(
     }
 }
 
-struct ClientState {
+pub(crate) struct ClientState {
     hello_done: bool,
-    send: Rc<dyn Fn(Message)>,
+    pub(crate) send: Rc<dyn Fn(Message)>,
     followed_chats: HashMap<ConversationId, (u64, oneshot::Sender<()>)>,
     followed_programs: HashMap<TaskId, (u64, oneshot::Sender<()>)>,
     last_skills: HashMap<ConversationId, Vec<Skill>>,
@@ -547,6 +568,24 @@ impl ClientState {
         }
     }
 
+    fn unfollow(&mut self, subject: Subject) {
+        match subject {
+            Subject::Conversation { conversation } => {
+                self.followed_chats.remove(&conversation);
+                self.last_skills.remove(&conversation);
+            }
+            Subject::Program { program } => {
+                self.followed_programs.remove(&program);
+            }
+        }
+    }
+
+    /// Stops following and says why, so the client does not take the silence for a quiet chat.
+    fn end_follow(&mut self, subject: Subject, why: String) {
+        self.unfollow(subject);
+        (self.send)(Message::FollowEnded { subject, why });
+    }
+
     fn start_chat_view(
         &mut self,
         conn_id: u64,
@@ -558,17 +597,6 @@ impl ClientState {
         let (tx, rx) = oneshot::channel();
         self.followed_chats.insert(conv_id, (follow_id, tx));
         chat_futures.push(drive_chat_view(conn_id, follow_id, conv_id, view, rx));
-    }
-
-    fn rearm_chat_view(
-        &mut self,
-        conn_id: u64,
-        follow_id: u64,
-        conv_id: ConversationId,
-        view: View,
-        chat_futures: &mut FuturesUnordered<ChatFuture>,
-    ) {
-        self.start_chat_view(conn_id, follow_id, conv_id, view, chat_futures);
     }
 
     fn start_program_view(
@@ -583,238 +611,27 @@ impl ClientState {
         self.followed_programs.insert(pid, (follow_id, tx));
         program_futures.push(drive_program_view(conn_id, follow_id, pid, view, rx));
     }
-
-    fn rearm_program_view(
-        &mut self,
-        conn_id: u64,
-        follow_id: u64,
-        pid: TaskId,
-        view: ProgramView,
-        program_futures: &mut FuturesUnordered<ProgramFuture>,
-    ) {
-        self.start_program_view(conn_id, follow_id, pid, view, program_futures);
-    }
 }
 
+/// Forgets a client. What it asked for before it left is still carried out.
 fn disconnect_client(
     conn_id: u64,
     clients: &mut HashMap<u64, ClientState>,
     registry: &mut ProfileRegistry,
-    lane_queues: &mut HashMap<Lane, VecDeque<Command>>,
 ) {
     clients.remove(&conn_id);
     registry.subscribers.remove(&conn_id);
     registry
         .pending_subscribers
         .retain(|(id, _)| *id != conn_id);
-    lane_queues.retain(|lane, _| match lane {
-        Lane::Control(id) | Lane::Subject(id, _) | Lane::Prune(id) => *id != conn_id,
-    });
 }
 
-#[derive(Default)]
-struct RegistryCache {
-    works: BTreeMap<Subject, Work>,
-    registries: HashMap<ConversationId, Registry>,
-    root_of_conv: HashMap<ConversationId, ConversationId>,
-    programs_of_conv: HashMap<ConversationId, BTreeSet<TaskId>>,
-}
-
-impl RegistryCache {
-    fn remove_conversation(
-        &mut self,
-        conv_id: ConversationId,
-        removed: &mut BTreeSet<Subject>,
-        changed: &mut BTreeMap<Subject, Work>,
-    ) {
-        let sub = Subject::Conversation {
-            conversation: conv_id,
-        };
-        if self.works.remove(&sub).is_some() {
-            removed.insert(sub);
-        }
-        changed.remove(&sub);
-        if let Some(progs) = self.programs_of_conv.remove(&conv_id) {
-            for pid in progs {
-                let psub = Subject::Program { program: pid };
-                if self.works.remove(&psub).is_some() {
-                    removed.insert(psub);
-                }
-                changed.remove(&psub);
-            }
-        }
-        self.registries.remove(&conv_id);
-        if let Some(root) = self.root_of_conv.remove(&conv_id)
-            && root != conv_id
-            && let Some(reg) = self.registries.get_mut(&root)
-        {
-            reg.agents.remove(&conv_id);
-        }
+fn drive_changes(mut watch: ChangeWatch) -> ChangesFuture {
+    async move {
+        let changes = watch.next().await;
+        (watch, changes)
     }
-
-    fn upsert_work(
-        &mut self,
-        work: Work,
-        changed: &mut BTreeMap<Subject, Work>,
-        removed: &mut BTreeSet<Subject>,
-    ) {
-        let sub = work.subject;
-        removed.remove(&sub);
-        if self.works.get(&sub) != Some(&work) {
-            self.works.insert(sub, work.clone());
-            changed.insert(sub, work);
-        }
-    }
-
-    fn sync_programs_for_conv(
-        &mut self,
-        root: ConversationId,
-        conv_id: ConversationId,
-        programs: &[LiveProgram],
-        changed: &mut BTreeMap<Subject, Work>,
-        removed: &mut BTreeSet<Subject>,
-    ) {
-        let mut next_pids = BTreeSet::new();
-        for prog in programs {
-            next_pids.insert(prog.task);
-            let work = work_for_program(root, conv_id, prog);
-            self.upsert_work(work, changed, removed);
-        }
-        if let Some(prev_pids) = self.programs_of_conv.get(&conv_id) {
-            for &old_pid in prev_pids {
-                if !next_pids.contains(&old_pid) {
-                    let psub = Subject::Program { program: old_pid };
-                    if self.works.remove(&psub).is_some() {
-                        removed.insert(psub);
-                    }
-                    changed.remove(&psub);
-                }
-            }
-        }
-        if next_pids.is_empty() {
-            self.programs_of_conv.remove(&conv_id);
-        } else {
-            self.programs_of_conv.insert(conv_id, next_pids);
-        }
-    }
-}
-
-#[derive(Default)]
-struct ProfileRegistry {
-    initialized: bool,
-    revision: u64,
-    /// `None` while a `RegistrySyncFuture` owns the cache during an async sync.
-    cache: Option<RegistryCache>,
-    queued_changes: SessionChanges,
-    subscribers: HashSet<u64>,
-    /// Subscribers waiting for the current initial/catch-up sync to finish before receiving their
-    /// full `Registry` snapshot (keeping `Lane::Control` ordered behind `SubscribeProfile`).
-    pending_subscribers: Vec<(u64, oneshot::Sender<()>)>,
-}
-
-impl ProfileRegistry {
-    fn merge_changes(&mut self, incoming: SessionChanges) {
-        if !self.initialized && self.pending_subscribers.is_empty() {
-            // Initial load hasn't started yet; when it starts, it reads current durable state.
-            return;
-        }
-        self.queued_changes
-            .conversations
-            .extend(incoming.conversations);
-        self.queued_changes.entries.extend(incoming.entries);
-        self.queued_changes.documents.extend(incoming.documents);
-    }
-
-    fn has_queued_changes(&self) -> bool {
-        !self.queued_changes.conversations.is_empty()
-            || !self.queued_changes.entries.is_empty()
-            || !self.queued_changes.documents.is_empty()
-    }
-
-    fn snapshot_message(&self) -> Message {
-        let works = self
-            .cache
-            .as_ref()
-            .map(|c| c.works.values().cloned().collect())
-            .unwrap_or_default();
-        Message::Registry {
-            revision: self.revision,
-            full: true,
-            changed: works,
-            removed: Vec::new(),
-        }
-    }
-
-    fn finish_sync(&mut self, synced: RegistrySyncResult, clients: &HashMap<u64, ClientState>) {
-        self.cache = Some(synced.cache);
-        if synced.is_initial {
-            self.initialized = true;
-            if self.revision == 0 {
-                self.revision = 1;
-            }
-        } else if !synced.changed.is_empty() || !synced.removed.is_empty() {
-            self.revision += 1;
-            let msg = Message::Registry {
-                revision: self.revision,
-                full: false,
-                changed: synced.changed,
-                removed: synced.removed,
-            };
-            for &conn_id in &self.subscribers {
-                if let Some(client) = clients.get(&conn_id) {
-                    (client.send)(msg.clone());
-                }
-            }
-        }
-
-        // Deliver initial full snapshots to any clients waiting on `SubscribeProfile`.
-        let pending = std::mem::take(&mut self.pending_subscribers);
-        if !pending.is_empty() {
-            let full_msg = self.snapshot_message();
-            for (conn_id, done_tx) in pending {
-                if let Some(client) = clients.get(&conn_id) {
-                    self.subscribers.insert(conn_id);
-                    (client.send)(full_msg.clone());
-                }
-                let _ = done_tx.send(());
-            }
-        }
-
-        if !synced.rejections.is_empty() {
-            for why in synced.rejections {
-                let msg = Message::Refused { why, request: None };
-                for &conn_id in &self.subscribers {
-                    if let Some(client) = clients.get(&conn_id) {
-                        (client.send)(msg.clone());
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn maybe_start_registry_sync<'a>(
-    agent: &'a Agent,
-    registry: &mut ProfileRegistry,
-    registry_sync: &mut Option<RegistrySyncFuture<'a>>,
-) {
-    if registry_sync.is_some() {
-        return;
-    }
-    if !registry.initialized {
-        if !registry.pending_subscribers.is_empty() {
-            registry.queued_changes = SessionChanges::default();
-            *registry_sync = Some(load_initial_registry(agent).boxed_local());
-        }
-        return;
-    }
-    if (!registry.subscribers.is_empty() || !registry.pending_subscribers.is_empty())
-        && registry.has_queued_changes()
-    {
-        let cache = registry.cache.take().unwrap_or_default();
-        let changes = std::mem::take(&mut registry.queued_changes);
-        *registry_sync = Some(sync_incremental_registry(agent, cache, changes).boxed_local());
-    }
+    .boxed_local()
 }
 
 fn drive_line(conn_id: u64, mut stream: LocalBoxStream<'static, String>) -> LineFuture {
@@ -1045,16 +862,18 @@ fn advance_lane<'a>(
     busy_lanes: &mut HashSet<Lane>,
     command_futures: &mut FuturesUnordered<CommandFuture<'a>>,
 ) {
-    let Some(send) = clients.get(&conn_id).map(|c| c.send.clone()) else {
-        busy_lanes.remove(&lane);
-        lane_queues.remove(&lane);
-        return;
-    };
-    let next_cmd = lane_queues.get_mut(&lane).and_then(VecDeque::pop_front);
+    let queue = lane_queues.get_mut(&lane);
+    let next_cmd = queue.and_then(|queue| match clients.contains_key(&conn_id) {
+        true => queue.pop_front(),
+        // Nobody is there to subscribe any more.
+        false => std::iter::from_fn(|| queue.pop_front())
+            .find(|cmd| !matches!(cmd, Command::SubscribeProfile)),
+    });
     if let Some(cmd) = next_cmd {
-        if lane_queues.get(&lane).is_some_and(VecDeque::is_empty) {
-            lane_queues.remove(&lane);
-        }
+        let send = match clients.get(&conn_id) {
+            Some(client) => client.send.clone(),
+            None => Rc::new(|_| {}),
+        };
         let fut = start_command(
             agent,
             config,
@@ -1105,15 +924,12 @@ fn apply_command_effect<'a>(
         }
         CommandEffect::Left { subject } => {
             if let Some(client) = clients.get_mut(&conn_id) {
-                match subject {
-                    Subject::Conversation { conversation } => {
-                        client.followed_chats.remove(&conversation);
-                        client.last_skills.remove(&conversation);
-                    }
-                    Subject::Program { program } => {
-                        client.followed_programs.remove(&program);
-                    }
-                }
+                client.unfollow(subject);
+            }
+        }
+        CommandEffect::NotFollowed { subject, why } => {
+            if let Some(client) = clients.get_mut(&conn_id) {
+                client.end_follow(subject, why);
             }
         }
         CommandEffect::RefreshSkills {
@@ -1154,7 +970,10 @@ fn apply_command_effect<'a>(
                     }
                 }
             }
-            if let Some(fut) = beside {
+            // The answer to a question is not stored, so it is of no use without its client.
+            if let Some(fut) = beside
+                && clients.contains_key(&conn_id)
+            {
                 questions.push(fut);
             }
         }
@@ -1202,21 +1021,19 @@ async fn run_command<'a>(
             setup,
             actor,
         } => match handle_follow(agent, conversation, after, setup, actor, &send).await {
-            Ok(effect) => Ok(effect),
-            Err(SessionError::Rejected(why)) => {
-                send(Message::Refused { why, request: None });
-                Ok(CommandEffect::None)
-            }
-            Err(fatal) => Err(fatal),
+            Err(SessionError::Rejected(why)) => Ok(CommandEffect::NotFollowed {
+                subject: Subject::Conversation { conversation },
+                why,
+            }),
+            other => other,
         },
         Command::FollowProgram { program, after } => {
             match handle_follow_program(agent, program, after, &send).await {
-                Ok(effect) => Ok(effect),
-                Err(SessionError::Rejected(why)) => {
-                    send(Message::Refused { why, request: None });
-                    Ok(CommandEffect::None)
-                }
-                Err(fatal) => Err(fatal),
+                Err(SessionError::Rejected(why)) => Ok(CommandEffect::NotFollowed {
+                    subject: Subject::Program { program },
+                    why,
+                }),
+                other => other,
             }
         }
         Command::Leave { subject } => Ok(CommandEffect::Left { subject }),
@@ -1381,13 +1198,12 @@ async fn handle_follow<'a>(
             after,
             subject: Some(subject),
         });
-        send(Message::Refused {
+        return Ok(CommandEffect::NotFollowed {
+            subject,
             why: format!(
                 "This session does not contain conversation {conversation}. Reopen from the start or check that this is the right session file."
             ),
-            request: None,
         });
-        return Ok(CommandEffect::None);
     }
 
     let chat = agent.conversation(conversation);
@@ -1400,13 +1216,12 @@ async fn handle_follow<'a>(
             after: Some(at),
             subject: Some(subject),
         });
-        send(Message::Refused {
+        return Ok(CommandEffect::NotFollowed {
+            subject,
             why: format!(
                 "This session does not contain position {at} in conversation {conversation}. Reopen from the start or check that this is the right session file."
             ),
-            request: None,
         });
-        return Ok(CommandEffect::None);
     }
 
     // Only update durable actor if explicitly provided; omitting `actor` preserves the stored one.
@@ -1438,13 +1253,12 @@ async fn handle_follow_program<'a>(
             after,
             subject: Some(subject),
         });
-        send(Message::Refused {
+        return Ok(CommandEffect::NotFollowed {
+            subject,
             why: format!(
                 "This session does not contain program {program}. Reopen from the start or check that this is the right session file."
             ),
-            request: None,
         });
-        return Ok(CommandEffect::None);
     };
     let owner_conv = info.conversation;
     let conv_exists = agent
@@ -1458,13 +1272,12 @@ async fn handle_follow_program<'a>(
             after,
             subject: Some(subject),
         });
-        send(Message::Refused {
+        return Ok(CommandEffect::NotFollowed {
+            subject,
             why: format!(
                 "This session does not contain program {program}. Reopen from the start or check that this is the right session file."
             ),
-            request: None,
         });
-        return Ok(CommandEffect::None);
     }
 
     let view = ProgramView::open(agent.conversation(owner_conv), info, after).await?;
@@ -1476,13 +1289,12 @@ async fn handle_follow_program<'a>(
             after: Some(at),
             subject: Some(subject),
         });
-        send(Message::Refused {
+        return Ok(CommandEffect::NotFollowed {
+            subject,
             why: format!(
                 "This session does not contain position {at} in program {program}. Reopen from the start or check that this is the right session file."
             ),
-            request: None,
         });
-        return Ok(CommandEffect::None);
     }
 
     Ok(CommandEffect::FollowedProgram { program, view })
@@ -2050,684 +1862,6 @@ async fn ask_beside(
         }]),
         Err(fatal) => Err(fatal),
     }
-}
-
-#[derive(Default)]
-struct ConvDirtyFlags {
-    full: bool,
-    live: bool,
-    settings: bool,
-    actor: bool,
-    entry: bool,
-}
-
-/// Builds the full initial profile registry asynchronously while yielding periodically so streaming
-/// chats and `Ping` stay responsive even with thousands of archived chats.
-async fn load_initial_registry(agent: &Agent) -> Result<RegistrySyncResult, SessionError> {
-    let mut cache = RegistryCache::default();
-    let mut rejections = Vec::new();
-    let mut roots = Vec::new();
-    let mut cursor = None;
-
-    loop {
-        let page = agent
-            .session()
-            .read(move |records| {
-                records.scan_conversations(ConversationQuery::default(), 64, cursor)
-            })
-            .await?;
-        for conv in page.items {
-            if conv.owner.is_none() {
-                roots.push(conv.id);
-            }
-        }
-        cursor = page.next;
-        if cursor.is_none() {
-            break;
-        }
-        yield_now(agent).await;
-    }
-
-    let mut dummy_changed = BTreeMap::new();
-    let mut dummy_removed = BTreeSet::new();
-    let mut processed = 0usize;
-
-    for root in roots {
-        let reg = match agent.session().snapshot::<Registry>(root).await {
-            Ok(reg) => reg.unwrap_or_default(),
-            Err(SessionError::Rejected(why)) => {
-                rejections.push(why);
-                continue;
-            }
-            Err(fatal) => return Err(fatal),
-        };
-        cache.root_of_conv.insert(root, root);
-        let agent_entries: Vec<(ConversationId, AgentRecord)> = reg
-            .agents
-            .iter()
-            .map(|(&id, rec)| (id, rec.clone()))
-            .collect();
-        let root_archived = reg.root_archived;
-        cache.registries.insert(root, reg);
-
-        match refresh_root_work(
-            agent,
-            root,
-            root_archived,
-            None,
-            &mut cache,
-            &mut dummy_changed,
-            &mut dummy_removed,
-        )
-        .await
-        {
-            Ok(()) => {}
-            Err(SessionError::Rejected(why)) => rejections.push(why),
-            Err(fatal) => return Err(fatal),
-        }
-        processed += 1;
-        if processed.is_multiple_of(REGISTRY_YIELD_EVERY) {
-            yield_now(agent).await;
-        }
-
-        for (agent_id, rec) in agent_entries {
-            let exists = match agent
-                .session()
-                .read(move |records| records.conversation(agent_id))
-                .await
-            {
-                Ok(found) => found.is_some(),
-                Err(SessionError::Rejected(why)) => {
-                    rejections.push(why);
-                    continue;
-                }
-                Err(fatal) => return Err(fatal),
-            };
-            if !exists {
-                continue;
-            }
-            cache.root_of_conv.insert(agent_id, root);
-            match refresh_agent_work(
-                agent,
-                root,
-                agent_id,
-                &rec,
-                None,
-                &mut cache,
-                &mut dummy_changed,
-                &mut dummy_removed,
-            )
-            .await
-            {
-                Ok(()) => {}
-                Err(SessionError::Rejected(why)) => rejections.push(why),
-                Err(fatal) => return Err(fatal),
-            }
-            processed += 1;
-            if processed.is_multiple_of(REGISTRY_YIELD_EVERY) {
-                yield_now(agent).await;
-            }
-        }
-    }
-
-    Ok(RegistrySyncResult {
-        cache,
-        is_initial: true,
-        changed: Vec::new(),
-        removed: Vec::new(),
-        rejections,
-    })
-}
-
-/// Applies only the durable changes reported by `SessionChanges` to `cache`, avoiding full-DB
-/// scans and whole-tree rebuilds. Only diffs a tree's `Registry` when its `Registry` document
-/// changed, and even then only refreshes the specific agents whose records changed.
-async fn sync_incremental_registry(
-    agent: &Agent,
-    mut cache: RegistryCache,
-    changes: SessionChanges,
-) -> Result<RegistrySyncResult, SessionError> {
-    let mut changed = BTreeMap::new();
-    let mut removed = BTreeSet::new();
-    let mut rejections = Vec::new();
-    let mut pruned = BTreeSet::new();
-    let mut registry_check_roots = BTreeSet::new();
-    let mut dirty: BTreeMap<ConversationId, ConvDirtyFlags> = BTreeMap::new();
-    let mut ops = 0usize;
-
-    // 1. Handle created and pruned conversations directly by ID.
-    for conv_id in changes.conversations {
-        let rec = match agent
-            .session()
-            .read(move |records| records.conversation(conv_id))
-            .await
-        {
-            Ok(rec) => rec,
-            Err(SessionError::Rejected(why)) => {
-                rejections.push(why);
-                continue;
-            }
-            Err(fatal) => return Err(fatal),
-        };
-        match rec {
-            None => {
-                pruned.insert(conv_id);
-                cache.remove_conversation(conv_id, &mut removed, &mut changed);
-            }
-            Some(conv) if conv.owner.is_none() => {
-                cache.root_of_conv.insert(conv_id, conv_id);
-                registry_check_roots.insert(conv_id);
-                dirty.entry(conv_id).or_default().full = true;
-            }
-            Some(_) => {
-                let root = match resolve_root(agent, &mut cache, conv_id).await {
-                    Ok(root) => root,
-                    Err(SessionError::Rejected(why)) => {
-                        rejections.push(why);
-                        continue;
-                    }
-                    Err(fatal) => return Err(fatal),
-                };
-                registry_check_roots.insert(root);
-                dirty.entry(conv_id).or_default().full = true;
-            }
-        }
-        ops += 1;
-        if ops.is_multiple_of(REGISTRY_YIELD_EVERY) {
-            yield_now(agent).await;
-        }
-    }
-
-    // 2. Categorize watched document changes and entry appends.
-    for conv_id in changes.entries {
-        if !pruned.contains(&conv_id) {
-            dirty.entry(conv_id).or_default().entry = true;
-        }
-    }
-    for (conv_id, kind) in changes.documents {
-        if pruned.contains(&conv_id) {
-            continue;
-        }
-        match kind.as_str() {
-            k if k == Registry::KIND => {
-                registry_check_roots.insert(conv_id);
-            }
-            k if k == Live::KIND => {
-                dirty.entry(conv_id).or_default().live = true;
-            }
-            k if k == Settings::KIND => {
-                dirty.entry(conv_id).or_default().settings = true;
-            }
-            k if k == MainActor::KIND => {
-                dirty.entry(conv_id).or_default().actor = true;
-            }
-            _ => {}
-        }
-    }
-
-    // 3. Diff only the roots whose `Registry` document changed (refreshing only changed agents).
-    for root_id in registry_check_roots {
-        if pruned.contains(&root_id) {
-            continue;
-        }
-        let exists = match agent
-            .session()
-            .read(move |records| records.conversation(root_id))
-            .await
-        {
-            Ok(found) => found.is_some(),
-            Err(SessionError::Rejected(why)) => {
-                rejections.push(why);
-                continue;
-            }
-            Err(fatal) => return Err(fatal),
-        };
-        if !exists {
-            pruned.insert(root_id);
-            cache.remove_conversation(root_id, &mut removed, &mut changed);
-            continue;
-        }
-        let new_reg = match agent.session().snapshot::<Registry>(root_id).await {
-            Ok(reg) => reg.unwrap_or_default(),
-            Err(SessionError::Rejected(why)) => {
-                rejections.push(why);
-                continue;
-            }
-            Err(fatal) => return Err(fatal),
-        };
-        let old_reg = cache.registries.get(&root_id);
-        if old_reg.is_none_or(|old| old.root_archived != new_reg.root_archived) {
-            dirty.entry(root_id).or_default().full = true;
-        }
-        for (&agent_id, rec) in &new_reg.agents {
-            if old_reg.and_then(|old| old.agents.get(&agent_id)) != Some(rec) {
-                cache.root_of_conv.insert(agent_id, root_id);
-                if !pruned.contains(&agent_id) {
-                    dirty.entry(agent_id).or_default().full = true;
-                }
-            }
-        }
-        if let Some(old) = old_reg {
-            let disappeared: Vec<ConversationId> = old
-                .agents
-                .keys()
-                .copied()
-                .filter(|id| !new_reg.agents.contains_key(id))
-                .collect();
-            for agent_id in disappeared {
-                cache.remove_conversation(agent_id, &mut removed, &mut changed);
-            }
-        }
-        cache.registries.insert(root_id, new_reg);
-        ops += 1;
-        if ops.is_multiple_of(REGISTRY_YIELD_EVERY) {
-            yield_now(agent).await;
-        }
-    }
-
-    // 4. Refresh ONLY the specific conversations that changed, using cached state where valid.
-    for (conv_id, flags) in dirty {
-        if pruned.contains(&conv_id) {
-            continue;
-        }
-        let sub = Subject::Conversation {
-            conversation: conv_id,
-        };
-        let existing_work = cache.works.get(&sub).cloned();
-
-        // Fast path A: entry-only append on an already-known conversation -> 1 SQLite row read.
-        if let Some(mut work) = existing_work.clone()
-            && !flags.full
-            && !flags.live
-            && !flags.settings
-            && !flags.actor
-            && flags.entry
-        {
-            match latest_conversation_entry(agent, conv_id).await {
-                Ok(last_entry) => {
-                    work.last_entry = last_entry;
-                    cache.upsert_work(work, &mut changed, &mut removed);
-                }
-                Err(SessionError::Rejected(why)) => rejections.push(why),
-                Err(fatal) => return Err(fatal),
-            }
-            ops += 1;
-            if ops.is_multiple_of(REGISTRY_YIELD_EVERY) {
-                yield_now(agent).await;
-            }
-            continue;
-        }
-
-        // Verify existence only when the conversation isn't already known in `cache.works`.
-        if existing_work.is_none() {
-            let exists = match agent
-                .session()
-                .read(move |records| records.conversation(conv_id))
-                .await
-            {
-                Ok(found) => found.is_some(),
-                Err(SessionError::Rejected(why)) => {
-                    rejections.push(why);
-                    continue;
-                }
-                Err(fatal) => return Err(fatal),
-            };
-            if !exists {
-                cache.remove_conversation(conv_id, &mut removed, &mut changed);
-                continue;
-            }
-        }
-
-        let root = match resolve_root(agent, &mut cache, conv_id).await {
-            Ok(root) => root,
-            Err(SessionError::Rejected(why)) => {
-                rejections.push(why);
-                continue;
-            }
-            Err(fatal) => return Err(fatal),
-        };
-
-        // Reuse cached `last_entry` when neither `entry` nor `full` (creation) changed it.
-        let keep_last_entry = if !flags.entry && !flags.full {
-            existing_work.as_ref().map(|w| w.last_entry)
-        } else {
-            None
-        };
-
-        if conv_id == root {
-            let root_archived = cache
-                .registries
-                .get(&root)
-                .is_some_and(|reg| reg.root_archived);
-            match refresh_root_work(
-                agent,
-                root,
-                root_archived,
-                keep_last_entry,
-                &mut cache,
-                &mut changed,
-                &mut removed,
-            )
-            .await
-            {
-                Ok(()) => {}
-                Err(SessionError::Rejected(why)) => rejections.push(why),
-                Err(fatal) => return Err(fatal),
-            }
-        } else {
-            let rec = cache
-                .registries
-                .get(&root)
-                .and_then(|reg| reg.agents.get(&conv_id))
-                .cloned();
-            if let Some(rec) = rec {
-                match refresh_agent_work(
-                    agent,
-                    root,
-                    conv_id,
-                    &rec,
-                    keep_last_entry,
-                    &mut cache,
-                    &mut changed,
-                    &mut removed,
-                )
-                .await
-                {
-                    Ok(()) => {}
-                    Err(SessionError::Rejected(why)) => rejections.push(why),
-                    Err(fatal) => return Err(fatal),
-                }
-            }
-        }
-        ops += 1;
-        if ops.is_multiple_of(REGISTRY_YIELD_EVERY) {
-            yield_now(agent).await;
-        }
-    }
-
-    Ok(RegistrySyncResult {
-        cache,
-        is_initial: false,
-        changed: changed.into_values().collect(),
-        removed: removed.into_iter().collect(),
-        rejections,
-    })
-}
-
-async fn resolve_root(
-    agent: &Agent,
-    cache: &mut RegistryCache,
-    conv_id: ConversationId,
-) -> Result<ConversationId, SessionError> {
-    if let Some(&root) = cache.root_of_conv.get(&conv_id) {
-        return Ok(root);
-    }
-    let root = agent.root_of(conv_id).await?;
-    cache.root_of_conv.insert(conv_id, root);
-    Ok(root)
-}
-
-async fn refresh_root_work(
-    agent: &Agent,
-    root: ConversationId,
-    root_archived: bool,
-    cached_last_entry: Option<Option<EntryId>>,
-    cache: &mut RegistryCache,
-    changed: &mut BTreeMap<Subject, Work>,
-    removed: &mut BTreeSet<Subject>,
-) -> Result<(), SessionError> {
-    let live = agent
-        .session()
-        .snapshot::<Live>(root)
-        .await?
-        .unwrap_or_default();
-    let settings = agent.conversation(root).settings().await?;
-    let main_session = agent.main_actor(root).await?.map(|a: MainActor| a.session);
-    let last_entry = match cached_last_entry {
-        Some(cached) => cached,
-        None => latest_conversation_entry(agent, root).await?,
-    };
-    let work = work_for_conversation(
-        Subject::Conversation { conversation: root },
-        root,
-        root,
-        main_session,
-        None,
-        "main".into(),
-        root_archived,
-        None,
-        &live,
-        &settings,
-        last_entry,
-    );
-    cache.upsert_work(work, changed, removed);
-    cache.sync_programs_for_conv(root, root, &live.programs, changed, removed);
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn refresh_agent_work(
-    agent: &Agent,
-    root: ConversationId,
-    id: ConversationId,
-    rec: &AgentRecord,
-    cached_last_entry: Option<Option<EntryId>>,
-    cache: &mut RegistryCache,
-    changed: &mut BTreeMap<Subject, Work>,
-    removed: &mut BTreeSet<Subject>,
-) -> Result<(), SessionError> {
-    let live = agent
-        .session()
-        .snapshot::<Live>(id)
-        .await?
-        .unwrap_or_default();
-    let settings = agent.conversation(id).settings().await?;
-    let last_entry = match cached_last_entry {
-        Some(cached) => cached,
-        None => latest_conversation_entry(agent, id).await?,
-    };
-    let work = work_for_registered_agent(root, id, rec, &live, &settings, last_entry);
-    cache.upsert_work(work, changed, removed);
-    cache.sync_programs_for_conv(root, id, &live.programs, changed, removed);
-    Ok(())
-}
-
-/// Latest durable conversation-owned entry ID on `conv_id` (matching `Frame::Position.after`).
-/// Uses a fast 1-row scan first so archived/normal chats avoid reading 16 full entry payloads.
-async fn latest_conversation_entry(
-    agent: &Agent,
-    conv_id: ConversationId,
-) -> Result<Option<EntryId>, SessionError> {
-    let mut cursor = None;
-    let mut page_size = 1;
-    loop {
-        let query = EntryQuery {
-            conversation: conv_id,
-            oldest: None,
-            newest: None,
-            order: Some(ScanOrder::Descending),
-        };
-        let page = agent
-            .session()
-            .read(move |records| records.scan_entries(query, page_size, cursor))
-            .await?;
-        for entry in page.items {
-            if !is_program_owned(&entry) {
-                return Ok(Some(entry.id));
-            }
-        }
-        cursor = page.next;
-        if cursor.is_none() {
-            break;
-        }
-        page_size = 16;
-    }
-    Ok(None)
-}
-
-fn work_for_registered_agent(
-    root: ConversationId,
-    id: ConversationId,
-    rec: &AgentRecord,
-    live: &Live,
-    settings: &Settings,
-    last_entry: Option<EntryId>,
-) -> Work {
-    let (session, bind_override) = match &rec.binding {
-        AgentBindingState::Pending { request, .. } => (
-            None,
-            Some((WorkPhase::Binding, Some(request.clone()), None)),
-        ),
-        AgentBindingState::Bound { session, .. } => (session.clone(), None),
-        AgentBindingState::Refused { reason } => {
-            (None, Some((WorkPhase::Refused, None, Some(reason.clone()))))
-        }
-    };
-    let origin = origin_of(rec);
-    work_for_conversation(
-        Subject::Conversation { conversation: id },
-        root,
-        rec.parent,
-        session,
-        origin,
-        rec.name.clone(),
-        rec.archived,
-        bind_override,
-        live,
-        settings,
-        last_entry,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn work_for_conversation(
-    subject: Subject,
-    root: ConversationId,
-    owner: ConversationId,
-    session: Option<String>,
-    origin: Option<WorkOrigin>,
-    title: String,
-    archived: bool,
-    binding_state: Option<(WorkPhase, Option<String>, Option<String>)>,
-    live: &Live,
-    settings: &Settings,
-    last_entry: Option<EntryId>,
-) -> Work {
-    let holds: Vec<HoldRef> = match &live.run {
-        Some(run) => live
-            .tools
-            .iter()
-            .filter(|slot| slot.status == SlotStatus::Asking)
-            .map(|slot| HoldRef {
-                call: call_id(run.task, &slot.call),
-                task: slot.task,
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-    let run = live.run.as_ref().map(|r| r.origin.unwrap_or(r.task));
-    let (model, effort) = match live.run.as_ref().and_then(|r| r.frozen.as_ref()) {
-        Some(frozen) => (
-            frozen.model.as_ref().map(ToString::to_string),
-            frozen.effort.clone(),
-        ),
-        None => (
-            settings.model.as_ref().map(ToString::to_string),
-            settings.effort.clone(),
-        ),
-    };
-    let (phase, bind_request, error) = if let Some((p, req, err)) = binding_state {
-        (p, req, err)
-    } else if !holds.is_empty() {
-        (WorkPhase::Asking, None, None)
-    } else if live.run.is_some() {
-        (WorkPhase::Working, None, None)
-    } else if archived {
-        (WorkPhase::Archived, None, None)
-    } else if let Some(failure) = &live.failure {
-        (WorkPhase::Failed, None, failure.detail.clone())
-    } else {
-        (WorkPhase::Idle, None, None)
-    };
-    Work {
-        subject,
-        root,
-        session,
-        owner,
-        origin,
-        title,
-        phase,
-        run,
-        archived,
-        model,
-        effort,
-        holds,
-        error,
-        bind_request,
-        last_entry,
-    }
-}
-
-fn work_for_program(root: ConversationId, owner: ConversationId, prog: &LiveProgram) -> Work {
-    let mut holds = Vec::new();
-    if prog.status == SlotStatus::Asking {
-        holds.push(HoldRef {
-            call: call_id(prog.generation, &prog.call),
-            task: prog.task,
-        });
-    }
-    for slot in &prog.slots {
-        if slot.status == SlotStatus::Asking {
-            holds.push(HoldRef {
-                call: call_id(prog.generation, &slot.call),
-                task: slot.task,
-            });
-        }
-    }
-    let phase = if !holds.is_empty() {
-        WorkPhase::Asking
-    } else {
-        match prog.state {
-            ProgramState::Foreground => WorkPhase::Foreground,
-            ProgramState::Background => WorkPhase::Background,
-        }
-    };
-    let title = prog.description.clone().unwrap_or_else(|| {
-        if prog.name == "codemode" {
-            "code mode program".into()
-        } else {
-            format!("{} program", prog.name)
-        }
-    });
-    Work {
-        subject: Subject::Program { program: prog.task },
-        root,
-        session: None,
-        owner,
-        origin: Some(WorkOrigin {
-            generation: prog.generation,
-            call: prog.call.clone(),
-            program: None,
-        }),
-        title,
-        phase,
-        run: Some(prog.task),
-        archived: false,
-        model: None,
-        effort: None,
-        holds,
-        error: None,
-        bind_request: None,
-        last_entry: None,
-    }
-}
-
-fn origin_of(rec: &AgentRecord) -> Option<WorkOrigin> {
-    Some(WorkOrigin {
-        generation: rec.origin_generation?,
-        call: rec.origin_call.clone()?,
-        program: rec.origin_program,
-    })
 }
 
 fn read(line: &str) -> Result<Command, String> {

@@ -5,6 +5,7 @@
 //! `Subject::Conversation { conversation }` identity and independent lifecycle.
 
 mod program_view;
+mod registry;
 mod server;
 mod view;
 mod wire;
@@ -13,5 +14,5 @@ pub use server::{ClientConnection, ConfigHandler, NoConfig, serve, serve_one, se
 pub use wire::{
     AuthConfig, BesideEnd, Command, EXIT_DATABASE_CORRUPT, EXIT_NEWER_SCHEMA, EXIT_STORAGE_FAILED,
     ExpectedStop, ForkSpec, Frame, HoldRef, Item, McpConfig, Message, Operation, PreviewScope,
-    Retry, Setup, Subject, VERSION, Work, WorkOrigin, WorkPhase,
+    Retry, Setup, Subject, Unreadable, VERSION, Work, WorkOrigin, WorkPhase,
 };

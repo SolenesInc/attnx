@@ -675,11 +675,11 @@ fn c21_sigkill_recovery_over_unix_socket() {
         .unwrap_or(Value::Null);
 
     // Delete `cm_a.txt` and `cm_b.txt` BEFORE restart: proving codemode replays calls 1 & 2 from
-    // its durable Journal with ZERO re-execution on disk!
+    // its durable Journal with ZERO re-execution on disk.
     fs::remove_file(&cm_input_a).unwrap();
     fs::remove_file(&cm_input_b).unwrap();
 
-    // SIGKILL the profile server!
+    // SIGKILL the profile server.
     server1.sigkill();
     drop(c1);
 
@@ -711,7 +711,7 @@ fn c21_sigkill_recovery_over_unix_socket() {
         ),
     ]);
 
-    // Restart profile server over the stale socket file!
+    // Restart profile server over the stale socket file.
     let mut server2 = ProfileServer::spawn(
         &folder,
         sock.clone(),
@@ -803,7 +803,7 @@ fn c21_sigkill_recovery_over_unix_socket() {
         "chat2 frames: {f2:?}"
     );
 
-    // Assert Chat 3 (codemode): calls 1 & 2 replayed from Journal (files deleted!) and call 3 ran ONCE.
+    // Assert Chat 3 (codemode): calls 1 & 2 replayed from Journal (files deleted) and call 3 ran ONCE.
     assert_eq!(fs::read_to_string(&marker3).unwrap(), "cm_ran\n");
     let f3 = frames_for(chat3);
     assert!(
@@ -816,7 +816,7 @@ fn c21_sigkill_recovery_over_unix_socket() {
         "codemode must replay calls 1 & 2 from journal without re-running: {f3:?}"
     );
 
-    // Assert Chat 4 (interrupted bash): marker written ONCE (never re-run!), call ended Interrupted.
+    // Assert Chat 4 (interrupted bash): marker written ONCE (never re-run), call ended Interrupted.
     assert_eq!(fs::read_to_string(&marker4).unwrap(), "started\n");
     let f4 = frames_for(chat4);
     assert!(
@@ -884,7 +884,7 @@ fn c21_sigkill_recovery_over_unix_socket() {
     );
 
     // Assert Chat 6 (F10 mid-text crash-to-fail guard): `Answer { texts: 0 }` BEFORE `Item::End`
-    // clears any pre-SIGKILL unstored `"Orphan half"` from the client's rendered state!
+    // clears any pre-SIGKILL unstored `"Orphan half"` from the client's rendered state.
     let f6 = frames_for(chat6);
     let answer_zero_idx = f6
         .iter()
@@ -939,7 +939,7 @@ fn c22_hanging_mcp_live_config_sigterm_and_ping() {
     });
 
     // Prepare routed model service BEFORE spawning server so `OPENAI_BASE_URL` points to our local
-    // mock (never hitting real OpenAI), while still booting with ZERO API keys!
+    // mock (never hitting real OpenAI), while still booting with ZERO API keys.
     let (release_a_tx, release_a_rx) = channel::<()>();
     let service = Service::routed([
         (
@@ -979,7 +979,7 @@ fn c22_hanging_mcp_live_config_sigterm_and_ping() {
         ),
     ]);
 
-    // Boot with ZERO API keys and the hanging MCP server!
+    // Boot with ZERO API keys and the hanging MCP server.
     let mut server = ProfileServer::spawn(
         &folder,
         sock.clone(),
@@ -1001,7 +1001,7 @@ fn c22_hanging_mcp_live_config_sigterm_and_ping() {
     client.send(json!({"type": "ping", "id": "boot-ping"}));
     client.until(|m| m["type"] == "pong" && m["id"] == "boot-ping");
 
-    // Inject OpenAI key live via UpdateConfig (still while `hanging` MCP is stalled!) and run
+    // Inject OpenAI key live via UpdateConfig (still while `hanging` MCP is stalled) and run
     // built-in `read` tool immediately — reaching this line proves the hanging MCP never blocked
     // the socket or built-in tools.
     client.send(json!({
@@ -1105,7 +1105,7 @@ fn c22_hanging_mcp_live_config_sigterm_and_ping() {
     client.until(|m| m["type"] == "mcpReady" && m["server"] == "alpha");
     assert_eq!(alpha.init_count(), 1);
 
-    // Release Chat A's mid-stream response — it must finish completely uninterrupted!
+    // Release Chat A's mid-stream response — it must finish completely uninterrupted.
     release_a_tx.send(()).unwrap();
     let a_msgs = client.until(|m| {
         m["type"] == "stream"
@@ -1119,7 +1119,7 @@ fn c22_hanging_mcp_live_config_sigterm_and_ping() {
         "active turn must finish uninterrupted across live UpdateConfig: {a_msgs:?}"
     );
 
-    // Start Chat B: verify it uses `key-live-2` AND calls `mcp__alpha__ping_alpha`!
+    // Start Chat B: verify it uses `key-live-2` AND calls `mcp__alpha__ping_alpha`.
     let chat_b = client.create_root("cr-b", setup_all.clone(), None, None);
     client.follow(chat_b, None, None);
     client.submit(chat_b, "m-b", "USE_ALPHA");
@@ -1138,7 +1138,7 @@ fn c22_hanging_mcp_live_config_sigterm_and_ping() {
     assert_eq!(alpha.tool_calls.lock().unwrap().len(), 1);
 
     // Now push a second UpdateConfig keeping `alpha` unchanged and adding stdio `beta`:
-    // `alpha` MUST NOT be restarted (init_count stays 1)!
+    // `alpha` MUST NOT be restarted (init_count stays 1).
     client.send(json!({
         "type": "updateConfig",
         "mcp": {
@@ -1172,7 +1172,7 @@ fn c22_hanging_mcp_live_config_sigterm_and_ping() {
     );
 
     // Test MCP reconnect refreshing tools & instructions: create `$FOLDER/v2` marker, then call
-    // `crash_now` so beta exits, reconnects on next call, and refreshes tools/instructions to v2!
+    // `crash_now` so beta exits, reconnects on next call, and refreshes tools/instructions to v2.
     fs::write(folder.path().join("v2"), "1").unwrap();
     let chat_c = client.create_root("cr-c", setup_all, None, None);
     client.follow(chat_c, None, None);
@@ -1215,7 +1215,7 @@ fn c22_hanging_mcp_live_config_sigterm_and_ping() {
         "beta MCP child should be alive before SIGTERM"
     );
 
-    // Send SIGTERM and verify clean shutdown invariants!
+    // Send SIGTERM and verify clean shutdown invariants.
     drop(client);
     let status = server.sigterm();
     assert!(status.success(), "SIGTERM must exit 0, got {status}");
@@ -1322,7 +1322,7 @@ fn c23_prune_over_unix_socket() {
             && m["frame"]["item"]["kind"] == "end"
     });
 
-    // Prune [A, C]: C is an idle leaf -> deleted; A has live fork B -> deferred!
+    // Prune [A, C]: C is an idle leaf -> deleted; A has live fork B -> deferred.
     client.send(json!({"type": "prune", "conversations": [root_a, root_c]}));
     let pruned1 = client.until(|m| m["type"] == "pruned").pop().unwrap();
     assert_eq!(pruned1["deleted"], json!([root_c]), "{pruned1}");
@@ -1339,7 +1339,7 @@ fn c23_prune_over_unix_socket() {
     assert!(client.work_of(&json!({"conversation": root_a})).is_some());
     assert!(client.work_of(&json!({"conversation": root_b})).is_some());
 
-    // Fork B still works normally even after A was marked prunable!
+    // Fork B still works normally even after A was marked prunable.
     client.follow(root_b, None, None);
     client.submit(root_b, "m-b", "ROOT_B_TURN");
     client.until(|m| {
@@ -1349,7 +1349,7 @@ fn c23_prune_over_unix_socket() {
             && m["frame"]["item"]["kind"] == "end"
     });
 
-    // Prune [B]: deletes BOTH B and cascaded ancestor A!
+    // Prune [B]: deletes BOTH B and cascaded ancestor A.
     client.send(json!({"type": "prune", "conversations": [root_b]}));
     let pruned2 = client.until(|m| m["type"] == "pruned").pop().unwrap();
     let mut deleted2: Vec<u64> = pruned2["deleted"]
@@ -1365,7 +1365,7 @@ fn c23_prune_over_unix_socket() {
     assert_eq!(pruned2["deferred"], json!([]), "{pruned2}");
 
     // Empty-list retry test: create Root D, start an active turn, prune [D] -> deferred (busy),
-    // finish D's turn, then prune [] -> deletes D!
+    // finish D's turn, then prune [] -> deletes D.
     let root_d = client.create_root("cr-d", setup, Some(json!({"session": "s-d"})), None);
     client.follow(root_d, None, None);
     client.submit(root_d, "m-d", "ROOT_D_BUSY");
@@ -1423,7 +1423,7 @@ fn error_exit_codes_and_lock_protects_live_socket() {
     );
     assert!(!corrupt_sock.exists());
 
-    // 2. Newer schema -> EXIT_NEWER_SCHEMA (11), no socket created, DB bytes untouched!
+    // 2. Newer schema -> EXIT_NEWER_SCHEMA (11), no socket created, DB bytes untouched.
     let newer_db = folder.path().join("newer.db");
     let newer_sock = folder.path().join("newer.sock");
     {
@@ -1456,7 +1456,7 @@ fn error_exit_codes_and_lock_protects_live_socket() {
         "newer-schema DB must not be modified on refusal"
     );
 
-    // 3. Second starter while first holds `.lock` fails WITHOUT removing live socket!
+    // 3. Second starter while first holds `.lock` fails WITHOUT removing live socket.
     let live_db = folder.path().join("live.db");
     let live_sock = folder.path().join("live.sock");
     let mut server1 = ProfileServer::spawn(&folder, live_sock.clone(), live_db.clone(), []);
@@ -1474,7 +1474,7 @@ fn error_exit_codes_and_lock_protects_live_socket() {
         live_sock.exists(),
         "failed second starter must not unlink live server's socket"
     );
-    // A brand-new connection to the live socket still works!
+    // A brand-new connection to the live socket still works.
     let mut c2 = SocketClient::new(UnixStream::connect(&live_sock).unwrap());
     c2.send(json!({"type": "hello", "protocol": VERSION}));
     c2.until(|m| m["type"] == "ready");
@@ -1567,10 +1567,9 @@ fn start_controlled_http_mcp(
     url
 }
 
-/// Review items 5a & 5b:
-/// - 5a: An MCP server whose first connect fails is retried when the same settings are re-applied
+/// - An MCP server whose first connect fails is retried when the same settings are re-applied
 ///   via `UpdateConfig` OR when a client sends `Hello`.
-/// - 5b: Replacing a live MCP server via `UpdateConfig` lets any in-flight tool call finish on the
+/// - Replacing a live MCP server via `UpdateConfig` lets any in-flight tool call finish on the
 ///   old server without cutting off the active turn, while new calls go to the new server.
 #[test]
 fn c22_mcp_retry_failed_and_graceful_drain_on_update_config() {
@@ -1578,13 +1577,13 @@ fn c22_mcp_retry_failed_and_graceful_drain_on_update_config() {
     let sock = folder.path().join("attnx.sock");
     let db = folder.path().join("profile.db");
 
-    // 5a-1: Flaky server for UpdateConfig retry (fails 1st init, succeeds on 2nd).
+    // Flaky server for UpdateConfig retry (fails 1st init, succeeds on 2nd).
     let flaky_cfg_url = start_controlled_http_mcp("flaky_cfg", "ping_cfg", "ok", 1, None, None);
-    // 5a-2: Flaky server for Hello retry (fails 1st init, succeeds on 2nd).
+    // Flaky server for Hello retry (fails 1st init, succeeds on 2nd).
     let flaky_hello_url =
         start_controlled_http_mcp("flaky_hello", "ping_hello", "ok", 1, None, None);
 
-    // 5b: Slow v1 MCP server + fast v2 replacement server.
+    // Slow v1 MCP server + fast v2 replacement server.
     let (v1_started_tx, v1_started_rx) = channel();
     let (v1_release_tx, v1_release_rx) = channel();
     let v1_url = start_controlled_http_mcp(
@@ -1626,8 +1625,8 @@ fn c22_mcp_retry_failed_and_graceful_drain_on_update_config() {
     let mut c1 = server.connect();
     c1.hello_and_subscribe();
 
-    // 5a-1: Apply `flaky_cfg` -> fails with Problem; re-applying the EXACT SAME config retries and
-    // succeeds with McpReady!
+    // Apply `flaky_cfg` -> fails with Problem; re-applying the EXACT SAME config retries and
+    // succeeds with McpReady.
     let cfg1 = json!({
         "flaky_cfg": {"type": "http", "url": flaky_cfg_url},
     });
@@ -1639,7 +1638,7 @@ fn c22_mcp_retry_failed_and_graceful_drain_on_update_config() {
     c1.until(|m| m["type"] == "configUpdated");
     c1.until(|m| m["type"] == "mcpReady" && m["server"] == "flaky_cfg");
 
-    // 5a-2: Add `flaky_hello` -> fails with Problem; a second client sending `Hello` retries it!
+    // Add `flaky_hello` -> fails with Problem; a second client sending `Hello` retries it.
     let cfg2 = json!({
         "flaky_cfg": {"type": "http", "url": flaky_cfg_url},
         "flaky_hello": {"type": "http", "url": flaky_hello_url},
@@ -1665,8 +1664,8 @@ fn c22_mcp_retry_failed_and_graceful_drain_on_update_config() {
     c1.until(|m| m["type"] == "mcpReady" && m["server"] == "flaky_hello");
     drop(c2);
 
-    // 5b: Start a turn calling `mcp__swap__slow_op` on v1, wait until v1 is actively running the
-    // tool call, then replace `swap` with v2 via UpdateConfig!
+    // Start a turn calling `mcp__swap__slow_op` on v1, wait until v1 is actively running the
+    // tool call, then replace `swap` with v2 via UpdateConfig.
     let setup = json!({
         "cwd": folder.path(),
         "model": {"provider": "openai", "model": "one"},
@@ -1678,7 +1677,7 @@ fn c22_mcp_retry_failed_and_graceful_drain_on_update_config() {
     c1.submit(chat1, "m-swap-1", "RUN_SLOW_V1");
     v1_started_rx.recv().unwrap();
 
-    // Swap `swap` to v2 while v1's tool call is STILL in flight!
+    // Swap `swap` to v2 while v1's tool call is STILL in flight.
     let cfg3 = json!({
         "swap": {"type": "http", "url": v2_url},
     });
@@ -1698,7 +1697,7 @@ fn c22_mcp_retry_failed_and_graceful_drain_on_update_config() {
     );
 
     // Now release v1's in-flight tool call — it must finish cleanly with `V1_FINISHED_CLEANLY`
-    // (NOT cut off by the live config swap)!
+    // (NOT cut off by the live config swap).
     v1_release_tx.send(()).unwrap();
     let msgs1 = c1.until(|m| {
         m["type"] == "stream"
@@ -1715,7 +1714,7 @@ fn c22_mcp_retry_failed_and_graceful_drain_on_update_config() {
         "in-flight tool call must finish cleanly across live MCP swap: {msgs1:?}"
     );
 
-    // A new chat uses the replaced v2 server!
+    // A new chat uses the replaced v2 server.
     let chat2 = c1.create_root("cr-swap-2", setup, None, None);
     c1.follow(chat2, None, None);
     c1.submit(chat2, "m-swap-2", "RUN_FAST_V2");

@@ -1042,7 +1042,7 @@ fn a_session_that_was_lost_is_not_taken_for_the_old_one() {
     let why = format!(
         "This session does not contain position {after} in conversation 1. Reopen from the start or check that this is the right session file."
     );
-    let refused = json!({"type": "refused", "why": why});
+    let ended = json!({"type": "followEnded", "subject": {"conversation": 1}, "why": why});
     let mut heard = lab.heard();
     heard.dedup();
     let lost = json!({
@@ -1052,7 +1052,7 @@ fn a_session_that_was_lost_is_not_taken_for_the_old_one() {
         "subject": {"conversation": 1}
     });
     assert!(heard.contains(&lost), "{heard:?}");
-    assert!(heard.contains(&refused), "{heard:?}");
+    assert!(heard.contains(&ended), "{heard:?}");
 }
 
 #[test]

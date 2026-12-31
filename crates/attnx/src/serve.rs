@@ -218,18 +218,19 @@ pub async fn serve_socket(socket: &Path, session: &Path) -> Result<ExitCode, Box
 
     let mut accept_failed: Option<std::io::Error> = None;
     let outcome = tokio::select! {
+        // The end of the accept task also ends `serve_profile` when no client is there, and the
+        // error has to win.
+        biased;
+        Ok(err) = &mut accept_err_rx => {
+            accept_failed = Some(err);
+            Ok(())
+        }
         res = serve_profile(
             &agent,
             &config,
             receiver_stream(conn_rx),
             receiver_stream(external),
         ) => res,
-        res = &mut accept_err_rx => {
-            if let Ok(err) = res {
-                accept_failed = Some(err);
-            }
-            Ok(())
-        }
         _ = sigterm.recv() => Ok(()),
         _ = sigint.recv() => Ok(()),
     };

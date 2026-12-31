@@ -405,6 +405,14 @@ pub struct Work {
     pub last_entry: Option<EntryId>,
 }
 
+/// A chat in `Message::Registry` whose state cannot be read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unreadable {
+    pub subject: Subject,
+    pub why: String,
+}
+
 /// Immutable origin link of a spawned agent or program.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -472,7 +480,8 @@ pub enum Message {
     /// Reply to `Command::Ping`, emitted by the `Session` event loop.
     Pong { id: String },
     /// The session does not hold the conversation, program, or position named in `Follow`,
-    /// `FollowProgram`, or `Create { fork }`. `Refused` follows; the connection stays open.
+    /// `FollowProgram`, or `Create { fork }`. `FollowEnded` follows, or `Refused` for `Create`; the
+    /// connection stays open.
     Lost {
         conversation: ConversationId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -488,7 +497,13 @@ pub enum Message {
         changed: Vec<Work>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         removed: Vec<Subject>,
+        /// Chats whose state cannot be read, each until it is in `changed` or `removed`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unreadable: Vec<Unreadable>,
     },
+    /// This connection does not follow `subject` (any more): `Follow` or `FollowProgram` failed, or
+    /// the stream could not go on. The subject's work is not affected, and it can be followed again.
+    FollowEnded { subject: Subject, why: String },
     /// Confirms that `Command::Bind` applied (or idempotently matched an earlier bind or refusal).
     Bound {
         conversation: ConversationId,
