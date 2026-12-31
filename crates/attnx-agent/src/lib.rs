@@ -37,7 +37,8 @@ pub use program::{
     StopSelection, StopSender,
 };
 pub use receipts::{
-    ExpectedStopTarget, RECEIPT_RETENTION_MS, WorkAction, WorkOutcome, WorkReceipt,
+    CreateOutcome, CreateSetup, ExpectedStopTarget, RECEIPT_RETENTION_MS, WorkAction, WorkOutcome,
+    WorkReceipt,
 };
 pub use reply::REPLY_TOOL;
 pub use tail::{MAX_BYTES, MAX_LINES, PROGRAM_MAX_BYTES, Tail};

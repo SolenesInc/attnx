@@ -1493,6 +1493,24 @@ pub(crate) async fn root_of_session(
     }
 }
 
+/// Persists or clears the durable host actor identity for `conversation` inside an open transaction.
+pub(crate) async fn set_main_actor_in_tx(
+    tx: &mut Tx<'_>,
+    conversation: ConversationId,
+    actor: Option<MainActor>,
+) -> Result<(), SessionError> {
+    match actor {
+        Some(actor) => {
+            let doc = tx.doc(conversation, || actor.clone()).await?;
+            *doc = actor;
+        }
+        None => {
+            tx.retire_doc::<MainActor>(conversation).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Persists or clears the durable host actor identity for `conversation`.
 pub(crate) async fn set_main_actor(
     session: &Session,
@@ -1500,18 +1518,7 @@ pub(crate) async fn set_main_actor(
     actor: Option<MainActor>,
 ) -> Result<(), SessionError> {
     session
-        .commit(async |tx| {
-            match actor {
-                Some(actor) => {
-                    let doc = tx.doc(conversation, || actor.clone()).await?;
-                    *doc = actor;
-                }
-                None => {
-                    tx.retire_doc::<MainActor>(conversation).await?;
-                }
-            }
-            Ok(())
-        })
+        .commit(async |tx| set_main_actor_in_tx(tx, conversation, actor).await)
         .await
 }
 
@@ -1597,7 +1604,7 @@ pub(crate) fn effective_tool_names(
     registry: Option<&Registry>,
     conversation: ConversationId,
 ) -> Vec<String> {
-    let mut allowed: Vec<String> = host.tools.keys().cloned().collect();
+    let mut allowed: Vec<String> = host.tool_names();
     let Some(registry) = registry else {
         return allowed;
     };

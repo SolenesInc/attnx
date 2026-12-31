@@ -62,19 +62,9 @@ impl ProgramView {
         Ok(view)
     }
 
-    /// Owning conversation of this program host.
-    pub fn conversation(&self) -> attnx_kernel::ConversationId {
-        self.info.conversation
-    }
-
     /// True only when `entry` is a committed entry belonging specifically to this program.
     pub fn is_after(&self, entry: EntryId) -> bool {
         self.after == Some(entry)
-    }
-
-    /// True once `ProgramEnd` has already been applied (including during `open` at the final cursor).
-    pub fn is_ended(&self) -> bool {
-        self.ended
     }
 
     /// True once this program has committed `ProgramEnd` and emitted its idle status.

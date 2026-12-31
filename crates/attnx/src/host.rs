@@ -1,16 +1,23 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use attnx::{Bash, ChatGptAccount, Client, LocalFiles, McpProblem, McpServers, coding_sections};
+use attnx::{
+    Bash, ChatGptAccount, Client, LocalFiles, McpManager, McpProblem, McpServers, coding_sections,
+};
 use attnx_agent::{AgentBinding, Host, Offer};
 use attnx_codemode::CodeMode;
 use attnx_models::{
-    Answer, Anthropic, CallError, Model, OpenAi, OpenCode, Provider, Request, Source,
+    Answer, Anthropic, CallError, Catalog, Model, OpenAi, OpenCode, Provider, Request, Source,
 };
+use attnx_protocol::{AuthConfig, ConfigHandler, McpConfig};
+use attnx_telemetry::Telemetry;
 use attnx_tools::{bash, bash_with_background, file_tools, project_sections, project_skills};
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, ready};
+use serde_json::Value;
 
 const OPENAI_KEY: &str = "OPENAI_API_KEY";
 const ANTHROPIC_KEY: &str = "ANTHROPIC_API_KEY";
@@ -28,13 +35,13 @@ const NO_ANTHROPIC: &str = "For Claude, set ANTHROPIC_API_KEY.";
 /// hold keys, so they come from the environment too.
 const MCP_SERVERS: &str = "ATTNX_MCP_SERVERS";
 /// What no command and no other program gets to see.
-const SECRETS: [&str; 4] = [OPENAI_KEY, ANTHROPIC_KEY, OPENCODE_KEY, MCP_SERVERS];
+pub const SECRETS: [&str; 4] = [OPENAI_KEY, ANTHROPIC_KEY, OPENCODE_KEY, MCP_SERVERS];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Keys {
-    openai: Option<String>,
-    anthropic: Option<String>,
-    opencode: Option<String>,
+    pub openai: Option<String>,
+    pub anthropic: Option<String>,
+    pub opencode: Option<String>,
 }
 
 impl Keys {
@@ -164,16 +171,155 @@ impl<P: Provider> Provider for Keyed<P> {
     }
 }
 
-/// What an agent on this machine works with. The keys come from the environment.
+/// What an agent on this machine works with for standalone `attnx run`. Requires at least one
+/// configured key or ChatGPT sign-in.
 pub fn host(background: Background) -> Result<Host, Box<dyn Error>> {
     let keys = Keys::from_env();
     let signed_in = account()?.signed_in()?.is_some();
     if keys.openai.is_none() && keys.anthropic.is_none() && keys.opencode.is_none() && !signed_in {
         return Err(format!("{NO_OPENAI} {NO_ANTHROPIC} For OpenCode, set {OPENCODE_KEY}.").into());
     }
+    let http = Rc::new(Client::new()?);
+    let account = Rc::new(account()?);
+    let catalog = Rc::new(crate::catalog::load());
     let opencode = keys.opencode.is_some();
-    let host = providers(keys, opencode)?;
+    let host = Host::default();
+    host.replace_providers(build_providers(&http, &account, &keys, &catalog, opencode)?);
     Ok(with_tools(host, background))
+}
+
+/// Parts retained by `LiveConfig` so `attnx serve` can boot with 0 providers and update keys,
+/// catalog, ChatGPT state, and MCP servers live without restarting.
+pub struct ServeHostParts {
+    pub http: Rc<Client>,
+    pub account: Rc<ChatGptAccount>,
+    pub keys: Keys,
+    pub catalog: Rc<Catalog>,
+}
+
+/// Builds a `Host` for `attnx serve`. Succeeds even when 0 providers have credentials configured.
+pub fn host_for_serve(telemetry: Telemetry) -> Result<(Host, ServeHostParts), Box<dyn Error>> {
+    let keys = Keys::from_env();
+    let http = Rc::new(Client::new()?);
+    let account = Rc::new(account()?);
+    let catalog = Rc::new(crate::catalog::load());
+    let opencode = keys.opencode.is_some();
+    let host = with_tools(Host::default(), Background::Offered).telemetry(telemetry);
+    host.replace_providers(build_providers(&http, &account, &keys, &catalog, opencode)?);
+    Ok((
+        host,
+        ServeHostParts {
+            http,
+            account,
+            keys,
+            catalog,
+        },
+    ))
+}
+
+/// Reads initial MCP servers from `ATTNX_MCP_SERVERS`, if present.
+pub fn env_mcp_servers() -> Result<Option<BTreeMap<String, Value>>, Box<dyn Error>> {
+    let Ok(servers) = std::env::var(MCP_SERVERS) else {
+        return Ok(None);
+    };
+    let servers = serde_json::from_str(&servers)
+        .map_err(|error| format!("{MCP_SERVERS} does not describe MCP servers: {error}"))?;
+    Ok(Some(servers))
+}
+
+/// Live configuration controller for `attnx serve`. Swaps keys, catalog, ChatGPT state, and MCP
+/// servers in place without interrupting active turns.
+pub struct LiveConfig {
+    host: Rc<Host>,
+    http: Rc<Client>,
+    account: Rc<ChatGptAccount>,
+    keys: RefCell<Keys>,
+    catalog: RefCell<Rc<Catalog>>,
+    mcp: McpManager,
+}
+
+impl LiveConfig {
+    pub fn new(host: Rc<Host>, parts: ServeHostParts, mcp: McpManager) -> Self {
+        Self {
+            host,
+            http: parts.http,
+            account: parts.account,
+            keys: RefCell::new(parts.keys),
+            catalog: RefCell::new(parts.catalog),
+            mcp,
+        }
+    }
+
+    pub fn account(&self) -> &Rc<ChatGptAccount> {
+        &self.account
+    }
+}
+
+impl ConfigHandler for LiveConfig {
+    fn apply(
+        &self,
+        auth: Option<AuthConfig>,
+        catalog: Option<Value>,
+        mcp: Option<McpConfig>,
+    ) -> Result<(), String> {
+        let next_catalog = match catalog {
+            None => self.catalog.borrow().clone(),
+            Some(Value::String(mode)) if mode == "reload" => Rc::new(crate::catalog::load()),
+            Some(value) => {
+                let parsed: Catalog =
+                    serde_json::from_value(value).map_err(|e| format!("Invalid catalog: {e}"))?;
+                Rc::new(parsed)
+            }
+        };
+
+        let mut next_keys = self.keys.borrow().clone();
+        let mut rebuild_providers = false;
+        if let Some(auth) = auth {
+            if let Some(key) = auth.openai_api_key {
+                next_keys.openai = key;
+                rebuild_providers = true;
+            }
+            if let Some(key) = auth.anthropic_api_key {
+                next_keys.anthropic = key;
+                rebuild_providers = true;
+            }
+            if let Some(key) = auth.opencode_api_key {
+                next_keys.opencode = key;
+                rebuild_providers = true;
+            }
+            if auth.reload_chatgpt {
+                rebuild_providers = true;
+            }
+        }
+        if !Rc::ptr_eq(&next_catalog, &self.catalog.borrow()) {
+            rebuild_providers = true;
+        }
+
+        if rebuild_providers {
+            let include_opencode = next_keys.opencode.is_some();
+            let providers = build_providers(
+                &self.http,
+                &self.account,
+                &next_keys,
+                &next_catalog,
+                include_opencode,
+            )
+            .map_err(|e| e.to_string())?;
+            *self.keys.borrow_mut() = next_keys;
+            *self.catalog.borrow_mut() = next_catalog;
+            self.host.replace_providers(providers);
+        }
+
+        if let Some(McpConfig { servers }) = mcp {
+            self.mcp.apply(servers);
+        }
+
+        Ok(())
+    }
+
+    fn problems(&self) -> Vec<(String, String)> {
+        self.mcp.problems()
+    }
 }
 
 /// The user's ChatGPT account.
@@ -201,13 +347,27 @@ pub enum Background {
 
 /// The account's list is kept at sign-in and on token renewal. Discovery itself stays offline.
 pub fn models(all: bool) -> Result<Vec<Offer>, Box<dyn Error>> {
-    Ok(providers(Keys::default(), all)?.models())
-}
-
-fn providers(keys: Keys, opencode: bool) -> Result<Host, Box<dyn Error>> {
-    let catalog = Rc::new(crate::catalog::load());
     let http = Rc::new(Client::new()?);
     let account = Rc::new(account()?);
+    let catalog = Rc::new(crate::catalog::load());
+    let host = Host::default();
+    host.replace_providers(build_providers(
+        &http,
+        &account,
+        &Keys::default(),
+        &catalog,
+        all,
+    )?);
+    Ok(host.models())
+}
+
+fn build_providers(
+    http: &Rc<Client>,
+    account: &Rc<ChatGptAccount>,
+    keys: &Keys,
+    catalog: &Rc<Catalog>,
+    opencode: bool,
+) -> Result<Vec<Rc<dyn Provider>>, Box<dyn Error>> {
     let on_plan = OpenAi::on_plan(http.clone(), account.clone(), catalog.clone());
     let on_key = OpenAi::new(
         http.clone(),
@@ -223,9 +383,10 @@ fn providers(keys: Keys, opencode: bool) -> Result<Host, Box<dyn Error>> {
             provider: on_key.at(base(Source::OpenAi)?),
             missing: keys.openai.is_none().then_some(NO_OPENAI),
         },
-        account,
+        account: account.clone(),
     };
-    let can_openai = openai.on_key.missing.is_none() || openai.account.signed_in()?.is_some();
+    let can_openai =
+        openai.on_key.missing.is_none() || openai.account.signed_in().ok().flatten().is_some();
     let anthropic = Anthropic::new(
         http.clone(),
         keys.anthropic.clone().unwrap_or_default(),
@@ -235,17 +396,24 @@ fn providers(keys: Keys, opencode: bool) -> Result<Host, Box<dyn Error>> {
         provider: anthropic.at(base(Source::Anthropic)?),
         missing: keys.anthropic.is_none().then_some(NO_ANTHROPIC),
     };
+    let openai: Rc<dyn Provider> = Rc::new(openai);
+    let anthropic: Rc<dyn Provider> = Rc::new(anthropic);
     // A session that names no model starts with the first one.
-    let host = match anthropic.missing {
-        None if !can_openai => Host::default().provider(anthropic).provider(openai),
-        _ => Host::default().provider(openai).provider(anthropic),
+    let mut providers = match keys.anthropic.is_some() && !can_openai {
+        true => vec![anthropic, openai],
+        false => vec![openai, anthropic],
     };
-    if !opencode {
-        return Ok(host);
+    if opencode {
+        let service = OpenCode::new(
+            http.clone(),
+            keys.opencode.clone().unwrap_or_default(),
+            catalog.clone(),
+        )
+        .at(opencode_root()?);
+        providers.push(Rc::new(service.clone().go()));
+        providers.push(Rc::new(service));
     }
-    let service =
-        OpenCode::new(http, keys.opencode.unwrap_or_default(), catalog).at(opencode_root()?);
-    Ok(host.provider(service.clone().go()).provider(service))
+    Ok(providers)
 }
 
 fn with_tools(host: Host, background: Background) -> Host {
@@ -272,14 +440,12 @@ fn with_tools(host: Host, background: Background) -> Host {
     host.skills(project_skills(Rc::new(LocalFiles)))
 }
 
-/// Adds the tools of the MCP servers.
+/// Adds the tools of the MCP servers synchronously (used by standalone `attnx run`).
 pub async fn with_mcp_servers(
     host: Host,
 ) -> Result<(Host, McpServers, Vec<McpProblem>), Box<dyn Error>> {
-    let Ok(servers) = std::env::var(MCP_SERVERS) else {
+    let Some(servers) = env_mcp_servers()? else {
         return Ok((host, McpServers::default(), Vec::new()));
     };
-    let servers = serde_json::from_str(&servers)
-        .map_err(|error| format!("{MCP_SERVERS} does not describe MCP servers: {error}"))?;
     Ok(McpServers::start(host, servers, &SECRETS).await)
 }

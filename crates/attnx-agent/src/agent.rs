@@ -24,7 +24,8 @@ use crate::generation::Generation;
 use crate::host::{Host, Offer, Skill};
 use crate::program::{self, MoveOutcome, StopPreview, StopResult, StopScope, StopSelection};
 use crate::receipts::{
-    self, RECEIPT_RETENTION_MS, WorkAction, WorkOutcome, WorkReceipt, aged_receipt_documents,
+    self, CreateOutcome, CreateSetup, RECEIPT_RETENTION_MS, WorkAction, WorkOutcome, WorkReceipt,
+    aged_receipt_documents,
 };
 use crate::runs;
 use crate::tool::{NestedCall, ProgramTaskInfo, ToolTask};
@@ -126,6 +127,10 @@ impl Agent {
 
     pub fn runner(&self) -> &Runner {
         &self.runner
+    }
+
+    pub fn host(&self) -> &Rc<Host> {
+        &self.host
     }
 
     /// The models that a person can choose from.
@@ -373,6 +378,28 @@ impl Agent {
         conversation: ConversationId,
     ) -> Result<ConversationId, SessionError> {
         agents::root_of_session(&self.session, conversation).await
+    }
+
+    /// Creates or forks an independent root conversation atomically with its setup, optional
+    /// durable actor, and idempotent session receipt. Never calls `stop_others`.
+    pub async fn create_root_with_receipt(
+        &self,
+        request: String,
+        fingerprint: String,
+        setup: CreateSetup,
+        actor: Option<MainActor>,
+        fork: Option<(ConversationId, EntryId)>,
+    ) -> Result<CreateOutcome, SessionError> {
+        receipts::create_root(
+            &self.session,
+            &self.host,
+            request,
+            fingerprint,
+            setup,
+            actor,
+            fork,
+        )
+        .await
     }
 
     /// Atomically executes a protocol-2 work action together with durable receipt persistence.

@@ -6,7 +6,7 @@ use attnx_agent::{
     CompactionReport, Conversation, Live, LiveCompaction, NestedCall, Note, Retry as Retrying,
     RunReport, Slot, SlotStatus,
 };
-use attnx_kernel::{EntryId, EntryRecord, SessionError, TaskId, Watch};
+use attnx_kernel::{EntryId, EntryRecord, EntryWatch, SessionError, TaskId, Watch};
 use attnx_models::{AssistantMessage, Block, Message as Said, Part, StopReason, ToolCall};
 use futures::future::{Either, select};
 use indexmap::IndexMap;
@@ -23,6 +23,7 @@ pub(crate) const OUTPUT_EVERY: u64 = 1000;
 pub(crate) struct View {
     chat: Conversation,
     watch: Watch<Live>,
+    entry_watch: EntryWatch,
     /// When the live state is worth another look, though it is the same.
     look_at: Option<u64>,
     /// Last conversation-owned entry ID emitted to the client (excludes program-owned entries).
@@ -33,6 +34,8 @@ pub(crate) struct View {
     shown: IndexMap<String, Item>,
     /// The attempt at an answer that is shown last.
     attempt: Option<Attempt>,
+    /// Last generation that committed a durable `Note::Answer` entry.
+    committed_answer_gen: Option<TaskId>,
     /// Nothing is shown yet, and a client that comes back can have a part of an attempt that nothing
     /// holds any more.
     is_first_look: bool,
@@ -44,8 +47,6 @@ pub(crate) struct View {
     status: Option<Frame>,
     background: Option<Frame>,
     caught_up_idle: bool,
-    /// Programs discovered via committed `Note::ProgramStart` entries since the last drain.
-    discovered_programs: Vec<TaskId>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -59,21 +60,23 @@ pub(crate) type Frames = Vec<Frame>;
 impl View {
     /// Shows what came after `after`, and then what happens.
     pub async fn open(chat: Conversation, after: Option<EntryId>) -> Result<Self, SessionError> {
+        let entry_watch = chat.session().watch_entries(chat.id());
         let mut view = View {
             watch: chat.watch(),
+            entry_watch,
             look_at: None,
             chat,
             after: None,
             scan_after: None,
             shown: IndexMap::new(),
             attempt: None,
+            committed_answer_gen: None,
             is_first_look: true,
             calls: HashMap::new(),
             output_at: HashMap::new(),
             status: None,
             background: None,
             caught_up_idle: false,
-            discovered_programs: Vec::new(),
         };
         if let Some(after) = after {
             let entries = view.chat.entries(None).await?.into_iter();
@@ -90,22 +93,6 @@ impl View {
         self.after == Some(entry)
     }
 
-    /// Latest committed entry ID emitted by this view.
-    pub fn cursor(&self) -> Option<EntryId> {
-        self.after
-    }
-
-    /// True once this view has emitted every committed entry up to now and observed idle live state
-    /// (no active run, no background calls, no active programs).
-    pub fn is_caught_up_idle(&self) -> bool {
-        self.caught_up_idle
-    }
-
-    /// Drains any programs discovered via committed `Note::ProgramStart` entries since the last look.
-    pub fn take_discovered_programs(&mut self) -> Vec<TaskId> {
-        std::mem::take(&mut self.discovered_programs)
-    }
-
     /// Waits until there is something new. Dropping a call before it answers loses nothing.
     pub async fn next(&mut self) -> Result<Frames, SessionError> {
         loop {
@@ -116,9 +103,18 @@ impl View {
                     None => pending().await,
                 }
             };
-            let changed = match select(pin!(self.watch.next()), pin!(due)).await {
-                Either::Left((live, _)) => Some(live?),
-                Either::Right(_) => None,
+            let changed = {
+                let f_watch = pin!(self.watch.next());
+                let f_entry = pin!(self.entry_watch.next());
+                let f_due = pin!(due);
+                match select(f_watch, select(f_entry, f_due)).await {
+                    Either::Left((live, _)) => Some(live?),
+                    Either::Right((Either::Left((res, _)), _)) => {
+                        res?;
+                        None
+                    }
+                    Either::Right((Either::Right(_), _)) => None,
+                }
             };
             // Stays until the live state is shown.
             self.look_at = Some(0);
@@ -132,11 +128,6 @@ impl View {
             let mut own_entries = Vec::new();
             for entry in entries {
                 self.scan_after = Some(entry.id);
-                if entry.conversation_id == self.chat.id()
-                    && let Some(Note::ProgramStart { program, .. }) = Note::of(&entry)
-                {
-                    self.discovered_programs.push(program);
-                }
                 if !is_program_owned(&entry) {
                     own_entries.push(entry);
                 }
@@ -177,7 +168,7 @@ impl View {
                     lines.extend(position);
                 }
             }
-            if !lines.is_empty() || !self.discovered_programs.is_empty() {
+            if !lines.is_empty() {
                 return Ok(lines);
             }
         }
@@ -288,8 +279,17 @@ impl View {
             return Ok(());
         }
         if let Some(Note::RunEnd { generation, report }) = note {
-            if self.is_first_look {
-                self.go_back(generation, lines);
+            if self.committed_answer_gen != Some(generation) {
+                if self.is_first_look {
+                    self.go_back(generation, lines);
+                } else if self.attempt.is_some_and(|a| a.generation == generation)
+                    || self.shown.keys().any(|id| is_text_of(generation, id))
+                {
+                    lines.push(Frame::Answer {
+                        answer: generation,
+                        texts: 0,
+                    });
+                }
             }
             self.end(entry.id, report, lines);
             return Ok(());
@@ -322,6 +322,7 @@ impl View {
                     lines.push(Frame::Item { id, item });
                 }
                 (Said::Assistant(answer), Some(Note::Answer { generation })) => {
+                    self.committed_answer_gen = Some(*generation);
                     self.blocks(*generation, &answer, lines);
                     if answer.stop_reason == StopReason::ToolUse {
                         self.calls(*generation, &answer, lines);
@@ -382,6 +383,7 @@ impl View {
         self.shown.clear();
         self.calls.clear();
         self.output_at.clear();
+        self.attempt = None;
     }
 
     fn calls(&mut self, generation: TaskId, answer: &AssistantMessage, lines: &mut Frames) {
@@ -524,7 +526,7 @@ pub(crate) fn end_of(text: &str) -> &str {
     &text[start..]
 }
 
-fn is_program_owned(entry: &EntryRecord) -> bool {
+pub(crate) fn is_program_owned(entry: &EntryRecord) -> bool {
     matches!(
         Note::of(entry),
         Some(

@@ -18,11 +18,11 @@ pub struct Client {
     pub messages: Lines<BufReader<ChildStdout>>,
     /// Messages already read while waiting for a hold, drained by `until`/`until_raw` first.
     buffered: VecDeque<Value>,
-    /// Opened root conversation ID.
+    /// Followed conversation ID (defaults to initial root `1`).
     pub root: u64,
-    /// The last committed position for `main`.
+    /// The last committed position for `root`.
     pub after: Value,
-    /// Active holds on `main`, keyed by call item ID -> task ID.
+    /// Active holds on `root`, keyed by call item ID -> task ID.
     pub holds: HashMap<String, u64>,
     /// Monotonic request counter for helper commands.
     next_req: u64,
@@ -72,26 +72,37 @@ impl Client {
 
     pub fn open_with(command: &mut Command, after: &Value, setup: Value, extra: Value) -> Self {
         let mut attnx = command.spawn().unwrap();
+        let conversation = extra
+            .get("conversation")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
         let mut client = Client {
             commands: attnx.stdin.take(),
             messages: BufReader::new(attnx.stdout.take().unwrap()).lines(),
             buffered: VecDeque::new(),
             attnx,
-            root: 1,
+            root: conversation,
             after: after.clone(),
             holds: HashMap::new(),
             next_req: 0,
         };
-        let mut open = json!({
-            "type": "open",
+        client.send(json!({
+            "type": "hello",
             "protocol": VERSION,
+        }));
+        client.send(json!({
+            "type": "subscribeProfile",
+        }));
+        let mut follow = json!({
+            "type": "follow",
+            "conversation": conversation,
             "after": after,
             "setup": setup,
         });
-        if let Some(map) = extra.as_object() {
-            open.as_object_mut().unwrap().extend(map.clone());
+        if let Some(actor) = extra.get("actor").or_else(|| extra.get("mainActor")) {
+            follow["actor"] = actor.clone();
         }
-        client.send(open);
+        client.send(follow);
         client
     }
 
@@ -108,7 +119,6 @@ impl Client {
     pub fn work(&mut self, subject: Value, request: &str, op: Value) {
         let mut cmd = json!({
             "type": "work",
-            "root": self.root,
             "subject": subject,
             "request": request,
         });
@@ -119,7 +129,7 @@ impl Client {
     }
 
     pub fn work_main(&mut self, request: &str, op: Value) {
-        self.work(json!({"main": true}), request, op);
+        self.work(json!({"conversation": self.root}), request, op);
     }
 
     pub fn ask(&mut self, request: &str, text: &str) {
@@ -135,6 +145,10 @@ impl Client {
     pub fn stop(&mut self) {
         let req = self.req();
         self.work_main(&req, json!({"op": "stop"}));
+    }
+
+    pub fn wait_mcp_ready(&mut self, server: &str) {
+        self.until_raw(|m| m["type"] == "mcpReady" && m["server"] == server);
     }
 
     fn read_next_raw(&mut self) -> Value {
@@ -174,20 +188,20 @@ impl Client {
         self.decide_main(call, json!({"decision": "allow"}));
     }
 
+    fn main_subject(&self) -> Value {
+        json!({"conversation": self.root})
+    }
+
     fn track(&mut self, message: &Value) {
+        let main_sub = self.main_subject();
         match message["type"].as_str() {
-            Some("opened") => {
-                if let Some(id) = message["conversation"].as_u64() {
-                    self.root = id;
-                }
-            }
-            Some("family") => {
+            Some("registry") => {
                 if message["full"] == true {
                     self.holds.clear();
                 }
                 if let Some(changed) = message["changed"].as_array() {
                     for work in changed {
-                        if work["subject"] == json!({"main": true}) {
+                        if work["subject"] == main_sub {
                             self.holds.clear();
                             if let Some(holds) = work["holds"].as_array() {
                                 for hold in holds {
@@ -203,13 +217,13 @@ impl Client {
                 }
                 if let Some(removed) = message["removed"].as_array() {
                     for sub in removed {
-                        if *sub == json!({"main": true}) {
+                        if *sub == main_sub {
                             self.holds.clear();
                         }
                     }
                 }
             }
-            Some("stream") if message["subject"] == json!({"main": true}) => {
+            Some("stream") if message["subject"] == main_sub => {
                 let frame = &message["frame"];
                 if frame["type"] == "position" {
                     self.after = frame["after"].clone();
@@ -232,14 +246,14 @@ impl Client {
         }
     }
 
-    /// Reads until `is_it` matches either a top-level message or an unwrapped `main` stream frame.
-    /// Returns the list of unwrapped `main` frames / top-level messages.
+    /// Reads until `is_it` matches either a top-level message or an unwrapped `root` stream frame.
+    /// Returns the list of unwrapped `root` frames / top-level messages.
     pub fn until(&mut self, is_it: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let main_sub = self.main_subject();
         let mut read = Vec::new();
         loop {
             let message = self.next_raw();
-            let view = if message["type"] == "stream" && message["subject"] == json!({"main": true})
-            {
+            let view = if message["type"] == "stream" && message["subject"] == main_sub {
                 message["frame"].clone()
             } else {
                 message

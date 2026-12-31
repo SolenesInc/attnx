@@ -10,19 +10,45 @@ use std::collections::BTreeMap;
 use attnx_kernel::delta::Op;
 use attnx_kernel::{
     ContinueProgress, ConversationId, ConversationQuery, Delivery, Document, DocumentId,
-    DocumentQuery, History, LatestFork, NewSubmission, Place, Point, Scope, Session, SessionError,
-    SubmissionId, SubmissionProgress, TaskId, Tx,
+    DocumentQuery, EntryId, History, LatestFork, NewSubmission, Place, Point, Scope, Session,
+    SessionError, SubmissionId, SubmissionProgress, TaskId, Tx,
 };
-use attnx_telemetry::Event;
+use attnx_telemetry::{Event, ToolCallEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent::{Compact, Input};
-use crate::agents::{self, AgentBindingState, BindDecision, Registry};
-use crate::documents::{Ask, Decision, Inbox, Live, ModelRef, Queued, Settings, SlotStatus};
+use crate::agents::{self, AgentBindingState, BindDecision, MainActor, Registry};
+use crate::context;
+use crate::documents::{Ask, Decision, Inbox, Live, ModelRef, Note, Queued, Settings, SlotStatus};
 use crate::host::Host;
 use crate::program::{self, MoveOutcome, StopScope, StopSelection};
 use crate::runs;
+
+/// Setup fields applied atomically during [`Agent::create_root_with_receipt`].
+#[derive(Clone, Debug, Default)]
+pub struct CreateSetup {
+    pub cwd: Option<String>,
+    pub model: Option<ModelRef>,
+    pub effort: Option<String>,
+    pub instructions: Option<String>,
+    pub free_tools: Option<Vec<String>>,
+}
+
+/// Outcome of an atomic, idempotent [`Agent::create_root_with_receipt`] call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateOutcome {
+    Created {
+        conversation: ConversationId,
+        replayed: bool,
+    },
+    Lost {
+        conversation: ConversationId,
+        after: Option<EntryId>,
+        why: String,
+    },
+    Conflict(String),
+}
 
 /// Durable receipt persisted atomically alongside a protocol-2 command's effect.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -199,6 +225,169 @@ impl Document for ReceiptDoc {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateReceiptDoc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stored: Option<StoredCreateReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredCreateReceipt {
+    fingerprint: String,
+    conversation: ConversationId,
+    #[serde(default)]
+    stored_at: u64,
+}
+
+impl Document for CreateReceiptDoc {
+    const KIND: &'static str = "create_receipt";
+    const VERSION: u32 = 1;
+    type Of = String;
+
+    fn place(key: String) -> Place {
+        Place::session().member(key)
+    }
+
+    fn checkpoint(&self, _: &[Op], _: usize) -> bool {
+        true
+    }
+}
+
+/// Creates or forks a root conversation atomically with its setup, optional durable actor, and
+/// idempotent session-scoped receipt. Never calls `stop_others`.
+pub(crate) async fn create_root(
+    session: &Session,
+    host: &Host,
+    request: String,
+    fingerprint: String,
+    setup: CreateSetup,
+    actor: Option<MainActor>,
+    fork: Option<(ConversationId, EntryId)>,
+) -> Result<CreateOutcome, SessionError> {
+    let ended_bg = if let Some((from, at)) = fork {
+        if session
+            .read(move |records| records.conversation(from))
+            .await?
+            .is_some()
+        {
+            context::entries(session, from, Some(at))
+                .await?
+                .into_iter()
+                .filter_map(|entry| match Note::of(&entry) {
+                    Some(Note::Background { background, end }) => Some((background, end)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    session
+        .commit(async |tx| {
+            if let Some(doc) = tx.existing_doc::<CreateReceiptDoc>(request.clone()).await?
+                && let Some(existing) = &doc.stored
+            {
+                if existing.fingerprint == fingerprint {
+                    return Ok::<_, SessionError>(CreateOutcome::Created {
+                        conversation: existing.conversation,
+                        replayed: true,
+                    });
+                }
+                return Ok(CreateOutcome::Conflict(
+                    "This request ID was already used for a different create command. Send a new request ID."
+                        .into(),
+                ));
+            }
+
+            let conversation = match fork {
+                Some((from, at)) => {
+                    if tx.conversation(from).await?.is_none() {
+                        return Ok(CreateOutcome::Lost {
+                            conversation: from,
+                            after: Some(at),
+                            why: format!(
+                                "This session does not contain conversation {from}. Reopen from the start or check that this is the right session file."
+                            ),
+                        });
+                    }
+                    let visible = tx.read(|records| records.visible_entry(from, at)).await?;
+                    if visible.is_none() {
+                        return Ok(CreateOutcome::Lost {
+                            conversation: from,
+                            after: Some(at),
+                            why: format!(
+                                "This session does not contain position {at} in conversation {from}. Reopen from the start or check that this is the right session file."
+                            ),
+                        });
+                    }
+                    let live = tx.existing_doc::<Live>(from).await?;
+                    let running = live.map(|live| live.background.clone()).unwrap_or_default();
+                    let running = running.into_iter().map(|call| (call, ToolCallEnd::Aborted));
+                    let queued_hear: Vec<_> = tx
+                        .existing_doc::<Inbox>(from)
+                        .await?
+                        .map(|inbox| {
+                            inbox
+                                .items
+                                .iter()
+                                .filter_map(|item| match &item.ask {
+                                    Ask::Hear {
+                                        background, end, ..
+                                    } => Some((background.clone(), *end)),
+                                    _ => None,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let calls = ended_bg.into_iter().chain(queued_hear).chain(running);
+                    let forked = tx.fork_conversation(from, at, None).await?;
+                    for (call, end) in calls.filter(|(call, _)| call.id.0 < at.0) {
+                        runs::tell_gone(tx, forked, call, end).await?;
+                    }
+                    forked
+                }
+                None => tx.create_conversation(None).await?,
+            };
+
+            let now = tx.now();
+            let first = host.models().into_iter().next().map(|offer| ModelRef {
+                provider: offer.provider,
+                model: offer.model.id,
+            });
+            let settings = tx.doc(conversation, Settings::default).await?;
+            if settings.cache_key.is_empty() {
+                settings.cache_key = format!("attnx-{now}-{conversation}");
+            }
+            settings.cwd = setup.cwd;
+            settings.model = setup.model.or(first);
+            settings.effort = setup.effort;
+            settings.instructions = setup.instructions;
+            settings.free_tools = setup.free_tools;
+
+            if let Some(actor) = actor {
+                agents::set_main_actor_in_tx(tx, conversation, Some(actor)).await?;
+            }
+
+            let doc = tx.doc(request.clone(), CreateReceiptDoc::default).await?;
+            doc.stored = Some(StoredCreateReceipt {
+                fingerprint: fingerprint.clone(),
+                conversation,
+                stored_at: now,
+            });
+
+            Ok(CreateOutcome::Created {
+                conversation,
+                replayed: false,
+            })
+        })
+        .await
+}
+
 /// Yields once to the host executor so sibling chats and streaming turns are not starved during
 /// multi-page synchronous storage scans.
 async fn yield_once() {
@@ -281,6 +470,41 @@ pub(crate) async fn aged_receipt_documents(
         }
         yield_once().await;
     }
+
+    // Also prune aged session-scoped `CreateReceiptDoc`s.
+    let mut create_cursor = None;
+    loop {
+        let query = DocumentQuery {
+            scope: Scope::Session,
+            at: Point::Current,
+            kind: Some(CreateReceiptDoc::KIND.into()),
+        };
+        let doc_page = session
+            .read(move |records| records.scan_documents(query, RECEIPT_SCAN_PAGE, create_cursor))
+            .await?;
+        for doc in doc_page.items {
+            let doc_id = doc.document.id;
+            let stored = session
+                .read(move |records| records.document(doc_id, Point::Current))
+                .await?;
+            let is_aged = match stored
+                .and_then(|s| serde_json::from_value::<CreateReceiptDoc>(s.value).ok())
+                .and_then(|r| r.stored)
+            {
+                Some(receipt) => now.saturating_sub(receipt.stored_at) >= max_age_ms,
+                None => true,
+            };
+            if is_aged {
+                aged.push(doc_id);
+            }
+        }
+        create_cursor = doc_page.next;
+        yield_once().await;
+        if create_cursor.is_none() {
+            break;
+        }
+    }
+
     Ok(aged)
 }
 

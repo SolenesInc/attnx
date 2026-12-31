@@ -4,8 +4,8 @@ mod host;
 
 use attnx_kernel::delta::Op;
 use attnx_kernel::{
-    ConversationId, Document, History, LatestFork, NewEntry, Place, ROOT_CONVERSATION, Session,
-    SessionError, Tx, Watch,
+    ChangeWatch, ConversationId, Document, EntryWatch, History, LatestFork, NewEntry, Place,
+    PruneRequest, ROOT_CONVERSATION, Session, SessionChanges, SessionError, Tx, Watch,
 };
 use futures::FutureExt;
 use host::{Host, Running};
@@ -313,4 +313,181 @@ fn a_watch_shows_the_last_change_before_the_end_of_the_session() {
     let (answer, mut watch) = change.answer().unwrap();
     assert_eq!(answer, Ok(partial("all of it")));
     assert_eq!(host.run(watch.next()), Err(SessionError::Closed));
+}
+
+fn next_changes(
+    host: &Host,
+    mut watch: ChangeWatch,
+) -> Running<(Result<SessionChanges, SessionError>, ChangeWatch)> {
+    host.start(async move { (watch.next().await, watch) })
+}
+
+fn next_entry(
+    host: &Host,
+    mut watch: EntryWatch,
+) -> Running<(Result<(), SessionError>, EntryWatch)> {
+    host.start(async move { (watch.next().await, watch) })
+}
+
+#[test]
+fn change_watch_filters_document_kinds_and_tracks_conversations_entries_and_prune() {
+    let host = Host::new();
+    let session = host.open();
+    assert_eq!(session.check_open(), Ok(()));
+
+    let mut filtered = next_changes(&host, session.watch_changes(&[Title::KIND]));
+    let mut entries_only = next_changes(&host, session.watch_changes(&[]));
+
+    // Unwatched document writes and ephemeral `show` do not wake either watch.
+    write(&host, &session, "unwatched");
+    show(&host, &session, " live");
+    assert!(filtered.answer().is_none());
+    assert!(entries_only.answer().is_none());
+
+    // Watched document kind wakes `filtered`, not `entries_only`.
+    host.run(session.commit(async |tx| {
+        tx.doc(ROOT, Title::default).await?.text = "hello".into();
+        Ok::<_, SessionError>(())
+    }))
+    .unwrap();
+    host.work();
+    let (res, watch) = filtered.answer().unwrap();
+    assert_eq!(
+        res,
+        Ok(SessionChanges {
+            conversations: [ROOT].into_iter().collect(),
+            structure_changed: false,
+        })
+    );
+    assert!(entries_only.answer().is_none());
+    let mut filtered = next_changes(&host, watch);
+
+    // Appending an entry wakes both watches with `structure_changed: false`.
+    host.run(session.commit(async |tx| tx.append_entry(ROOT, NewEntry::default()).await))
+        .unwrap();
+    host.work();
+    let (res, watch) = filtered.answer().unwrap();
+    assert_eq!(
+        res,
+        Ok(SessionChanges {
+            conversations: [ROOT].into_iter().collect(),
+            structure_changed: false,
+        })
+    );
+    let (res_eo, watch_eo) = entries_only.answer().unwrap();
+    assert_eq!(
+        res_eo,
+        Ok(SessionChanges {
+            conversations: [ROOT].into_iter().collect(),
+            structure_changed: false,
+        })
+    );
+    let mut filtered = next_changes(&host, watch);
+    let mut entries_only = next_changes(&host, watch_eo);
+
+    // Creating a new conversation sets `structure_changed: true`.
+    let created = host
+        .run(session.commit(async |tx| tx.create_conversation(None).await))
+        .unwrap();
+    host.work();
+    let (res, watch) = filtered.answer().unwrap();
+    assert_eq!(
+        res,
+        Ok(SessionChanges {
+            conversations: [created].into_iter().collect(),
+            structure_changed: true,
+        })
+    );
+    let (res_eo, watch_eo) = entries_only.answer().unwrap();
+    assert_eq!(
+        res_eo,
+        Ok(SessionChanges {
+            conversations: [created].into_iter().collect(),
+            structure_changed: true,
+        })
+    );
+    let mut filtered = next_changes(&host, watch);
+    drop(watch_eo);
+
+    // Pruning the created conversation wakes with `structure_changed: true`.
+    let outcome = host
+        .run(session.prune(PruneRequest {
+            conversations: vec![created],
+            busy_conversations: Vec::new(),
+            documents: Vec::new(),
+        }))
+        .unwrap();
+    assert_eq!(outcome.deleted_conversations, vec![created]);
+    host.work();
+    let (res, _watch) = filtered.answer().unwrap();
+    assert_eq!(
+        res,
+        Ok(SessionChanges {
+            conversations: [created].into_iter().collect(),
+            structure_changed: true,
+        })
+    );
+}
+
+#[test]
+fn change_watch_and_entry_watch_wait_for_durability_and_report_close() {
+    let host = Host::new();
+    let session = host.open();
+    let other = host
+        .run(session.commit(async |tx| tx.create_conversation(None).await))
+        .unwrap();
+
+    let mut ch_watch = session.watch_changes(&[Title::KIND]);
+    let mut root_entries = next_entry(&host, session.watch_entries(ROOT));
+    let mut other_entries = next_entry(&host, session.watch_entries(other));
+
+    // Entry on `other` wakes `other_entries`, not `root_entries`.
+    host.run(session.commit(async |tx| tx.append_entry(other, NewEntry::default()).await))
+        .unwrap();
+    host.work();
+    assert!(root_entries.answer().is_none());
+    let (res, other_watch) = other_entries.answer().unwrap();
+    assert_eq!(res, Ok(()));
+    assert_eq!(
+        host.run(ch_watch.next()),
+        Ok(SessionChanges {
+            conversations: [other].into_iter().collect(),
+            structure_changed: false,
+        })
+    );
+
+    // Neither watch resolves before storage commits durably, and dropping a pending poll loses
+    // nothing.
+    host.hold_disk();
+    let _pending = host.start({
+        let session = session.clone();
+        async move {
+            session
+                .commit(async |tx| tx.append_entry(ROOT, NewEntry::default()).await)
+                .await
+        }
+    });
+    assert!(root_entries.answer().is_none());
+    assert!(host.run(async { ch_watch.next().now_or_never() }).is_none());
+    host.release_disk();
+    let (res, root_watch) = root_entries.answer().unwrap();
+    assert_eq!(res, Ok(()));
+    assert_eq!(
+        host.run(ch_watch.next()),
+        Ok(SessionChanges {
+            conversations: [ROOT].into_iter().collect(),
+            structure_changed: false,
+        })
+    );
+
+    // Closing ends `check_open` and wakes pending watchers with `SessionError::Closed`.
+    let mut ch_pending = next_changes(&host, ch_watch);
+    let mut root_pending = next_entry(&host, root_watch);
+    let mut other_pending = next_entry(&host, other_watch);
+    host.run(session.close()).unwrap();
+    host.work();
+    assert_eq!(session.check_open(), Err(SessionError::Closed));
+    assert_eq!(ch_pending.answer().unwrap().0, Err(SessionError::Closed));
+    assert_eq!(root_pending.answer().unwrap().0, Err(SessionError::Closed));
+    assert_eq!(other_pending.answer().unwrap().0, Err(SessionError::Closed));
 }

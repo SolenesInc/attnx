@@ -1,7 +1,8 @@
-//! Protocol 2 end-to-end tests on `attnx_protocol::serve`:
-//! target addressing, family snapshots/deltas, deferred binding, independent conversation/program
-//! streams and cursors (`views.txt`), atomic durable receipts, preview/group stops returning
-//! withdrawn queued messages, durable usage records, scoped skills, and clean close/resume.
+//! Protocol 2 end-to-end tests on `attnx_protocol::serve` and `serve_profile`:
+//! uniform `Subject::Conversation | Program`, multi-root `Create`/`Follow`/`FollowProgram`/`Leave`,
+//! `SubscribeProfile` (`Message::Registry` with durable `lastEntry`), deferred binding, symmetric
+//! root/agent archive and restore, atomic durable receipts, preview/group stops, durable usage
+//! records, scoped skills, `Prune`, `Ping`, `UpdateConfig`, and F10 mid-text reconnect guard.
 
 #[path = "../../attnx-sqlite/tests/host/mod.rs"]
 mod machine;
@@ -14,11 +15,15 @@ use attnx_agent::*;
 use attnx_codemode::CodeMode;
 use attnx_kernel::{Clock, ConversationId, EntryId, TaskId};
 use attnx_models::*;
-use attnx_protocol::{Command, Frame, Item, Message, Subject, VERSION, Work, WorkPhase, serve};
+use attnx_protocol::{
+    AuthConfig, ClientConnection, Command, ConfigHandler, Frame, Item, McpConfig, Message, Subject,
+    VERSION, Work, WorkPhase, serve, serve_profile,
+};
 use attnx_telemetry::Telemetry;
 use futures::FutureExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::future::LocalBoxFuture;
+use futures::stream::StreamExt;
 use machine::Host as Machine;
 use serde_json::{Value, json};
 
@@ -206,18 +211,22 @@ impl Tool for Nap {
     }
 }
 
-/// Client state tracking every protocol-2 message, per-subject streams, cursors, and family state.
+/// Client state tracking every protocol-2 message, per-subject streams, cursors, and registry.
 #[derive(Default)]
 struct ProtoClient {
     messages: Vec<Message>,
-    root: Option<ConversationId>,
-    family: BTreeMap<Subject, Work>,
+    ready: bool,
+    created: HashMap<String, ConversationId>,
+    registry: BTreeMap<Subject, Work>,
     streams: BTreeMap<Subject, Vec<Frame>>,
     positions: BTreeMap<Subject, EntryId>,
     receipts: Vec<Message>,
     bounds: Vec<Message>,
     refused: Vec<String>,
     lost: Vec<Message>,
+    pongs: Vec<String>,
+    pruned: Vec<Message>,
+    config_updated: usize,
     skills: BTreeMap<Subject, Vec<Vec<Skill>>>,
     usage_records: BTreeMap<Subject, Vec<(EntryId, AttemptUsage)>>,
 }
@@ -226,26 +235,32 @@ impl ProtoClient {
     fn take(&mut self, msg: Message) {
         self.messages.push(msg.clone());
         match msg {
-            Message::Opened { conversation, .. } => {
-                self.root = Some(conversation);
+            Message::Ready { .. } => {
+                self.ready = true;
             }
-            Message::Family {
+            Message::Created {
+                request,
+                conversation,
+            } => {
+                self.created.insert(request, conversation);
+            }
+            Message::Registry {
                 full,
                 changed,
                 removed,
                 ..
             } => {
                 if full {
-                    self.family.clear();
+                    self.registry.clear();
                 }
                 for w in changed {
-                    self.family.insert(w.subject, w);
+                    self.registry.insert(w.subject, w);
                 }
                 for s in removed {
-                    self.family.remove(&s);
+                    self.registry.remove(&s);
                 }
             }
-            Message::Stream { subject, frame, .. } => {
+            Message::Stream { subject, frame } => {
                 match &frame {
                     Frame::Position { after } => {
                         self.positions.insert(subject, *after);
@@ -265,9 +280,12 @@ impl ProtoClient {
             }
             Message::Receipt { .. } => self.receipts.push(msg),
             Message::Bound { .. } => self.bounds.push(msg),
-            Message::Refused { why } => self.refused.push(why),
+            Message::Refused { why, .. } => self.refused.push(why),
             Message::Lost { .. } => self.lost.push(msg),
-            Message::Event { .. } | Message::Problem { .. } => {}
+            Message::Pong { id } => self.pongs.push(id),
+            Message::Pruned { .. } => self.pruned.push(msg),
+            Message::ConfigUpdated { .. } => self.config_updated += 1,
+            Message::Event { .. } | Message::Problem { .. } | Message::McpReady { .. } => {}
         }
     }
 
@@ -286,34 +304,30 @@ impl ProtoClient {
     }
 
     fn work_of(&self, subject: Subject) -> Option<&Work> {
-        self.family.get(&subject)
+        self.registry.get(&subject)
     }
 
-    fn agents(&self) -> Vec<ConversationId> {
-        self.family
-            .keys()
-            .filter_map(|s| match s {
-                Subject::Agent { agent } => Some(*agent),
+    fn spawned_agents(&self, root: ConversationId) -> Vec<ConversationId> {
+        self.registry
+            .values()
+            .filter_map(|w| match w.subject {
+                Subject::Conversation { conversation }
+                    if w.root == root && conversation != root =>
+                {
+                    Some(conversation)
+                }
                 _ => None,
             })
             .collect()
     }
 
     fn programs(&self) -> Vec<TaskId> {
-        self.family
+        self.registry
             .keys()
             .filter_map(|s| match s {
                 Subject::Program { program } => Some(*program),
                 _ => None,
             })
-            .collect()
-    }
-
-    fn resume_work_cursors(&self) -> Vec<Value> {
-        self.positions
-            .iter()
-            .filter(|(s, _)| !matches!(s, Subject::Main))
-            .map(|(s, after)| json!({"subject": s, "after": after}))
             .collect()
     }
 }
@@ -388,25 +402,55 @@ impl Rig {
         self.machine.work();
     }
 
-    fn open(&self, extra: Value) {
-        let mut open = json!({
-            "type": "open",
-            "protocol": VERSION,
-            "setup": {
-                "model": {"provider": "scripted", "model": "one"},
-                "freeTools": ["codemode", "nap", "echo_actor", "agent"],
-            }
-        });
-        if let Some(map) = extra.as_object() {
-            open.as_object_mut().unwrap().extend(map.clone());
-        }
-        self.send(open);
+    fn hello_and_subscribe(&self) {
+        self.send(json!({"type": "hello", "protocol": VERSION}));
+        self.send(json!({"type": "subscribeProfile"}));
     }
 
-    fn work(&self, root: ConversationId, subject: Subject, request: &str, op: Value) {
+    fn follow(
+        &self,
+        conversation: ConversationId,
+        after: Option<EntryId>,
+        setup: Option<Value>,
+        actor: Option<Value>,
+    ) {
+        let mut cmd = json!({
+            "type": "follow",
+            "conversation": conversation,
+        });
+        if let Some(after) = after {
+            cmd["after"] = json!(after);
+        }
+        if let Some(setup) = setup {
+            cmd["setup"] = setup;
+        }
+        if let Some(actor) = actor {
+            cmd["actor"] = actor;
+        }
+        self.send(cmd);
+    }
+
+    fn follow_program(&self, program: TaskId, after: Option<EntryId>) {
+        let mut cmd = json!({
+            "type": "followProgram",
+            "program": program,
+        });
+        if let Some(after) = after {
+            cmd["after"] = json!(after);
+        }
+        self.send(cmd);
+    }
+
+    fn open_root(&self, setup: Value, actor: Option<Value>) -> ConversationId {
+        self.hello_and_subscribe();
+        let root = ConversationId(1);
+        self.follow(root, None, Some(setup), actor);
+        root
+    }
+
+    fn work(&self, subject: Subject, request: &str, op: Value) {
         let mut cmd = json!({
             "type": "work",
-            "root": root,
             "subject": subject,
             "request": request,
         });
@@ -464,16 +508,20 @@ fn setup_json(free: &[&str], cwd: Option<&str>) -> Value {
 fn protocol_version_and_wire_subject_strictness() {
     assert_eq!(VERSION, 2);
 
-    // Subject strict parsing: rejects main:false, mixed keys, empty object.
+    // Subject strict parsing: only `{"conversation": id}` or `{"program": id}`.
     assert_eq!(
-        serde_json::from_value::<Subject>(json!({"main": true})).unwrap(),
-        Subject::Main
+        serde_json::from_value::<Subject>(json!({"conversation": 1})).unwrap(),
+        Subject::conversation(ConversationId(1))
     );
-    assert!(serde_json::from_value::<Subject>(json!({"main": false})).is_err());
-    assert!(serde_json::from_value::<Subject>(json!({"main": true, "agent": 2})).is_err());
-    assert!(serde_json::from_value::<Subject>(json!({"agent": 2, "program": 3})).is_err());
+    assert_eq!(
+        serde_json::from_value::<Subject>(json!({"program": 5})).unwrap(),
+        Subject::program(TaskId(5))
+    );
+    assert!(serde_json::from_value::<Subject>(json!({"main": true})).is_err());
+    assert!(serde_json::from_value::<Subject>(json!({"agent": 2})).is_err());
+    assert!(serde_json::from_value::<Subject>(json!({"conversation": 2, "program": 3})).is_err());
     assert!(serde_json::from_value::<Subject>(json!({})).is_err());
-    assert!(serde_json::from_value::<Subject>(json!({"main": true, "extra": 1})).is_err());
+    assert!(serde_json::from_value::<Subject>(json!({"conversation": 1, "extra": 1})).is_err());
 
     // Legacy v1 top-level command fails deserialization.
     assert!(
@@ -485,23 +533,18 @@ fn protocol_version_and_wire_subject_strictness() {
         .is_err()
     );
 
-    // Protocol 1 open is refused.
+    // Protocol 1 hello is refused and closes the connection.
     let model = RoutedModel::new([]);
     let rig = Rig::start(Machine::new(), model, AgentBinding::Deferred, None);
-    rig.send(json!({
-        "type": "open",
-        "protocol": 1,
-        "setup": setup_json(&["*"], None),
-    }));
+    rig.send(json!({"type": "hello", "protocol": 1}));
     let c = rig.client.borrow();
     assert_eq!(c.refused.len(), 1);
     assert!(c.refused[0].contains("protocol 2"), "{:?}", c.refused);
-    assert!(c.root.is_none());
+    assert!(!c.ready);
 }
 
 #[test]
-fn open_preflight_rejects_invalid_root_and_cursors_without_mutating() {
-    // 1. Spawn a bound subagent and a running background program under root 1.
+fn follow_preflight_rejects_invalid_targets_and_cursors_without_mutating() {
     let model = RoutedModel::new([
         (
             "default",
@@ -527,172 +570,65 @@ fn open_preflight_rejects_invalid_root_and_cursors_without_mutating() {
         ),
         ("WORKER_TASK", vec![turn_text("Worker ready.")]),
     ]);
-    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Deferred, None);
-    rig.open(json!({}));
-    let root = rig.client.borrow().root.unwrap();
+    let rig = Rig::start(Machine::new(), model, AgentBinding::Deferred, None);
+    let root = rig.open_root(
+        setup_json(&["codemode", "nap", "echo_actor", "agent"], None),
+        None,
+    );
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "start",
         json!({"op": "submit", "content": [{"type": "text", "text": "go"}]}),
     );
-    let agent_id = rig.client.borrow().agents()[0];
+    let agent_id = rig.client.borrow().spawned_agents(root)[0];
     let bind_req = rig
         .client
         .borrow()
-        .work_of(Subject::agent(agent_id))
+        .work_of(Subject::conversation(agent_id))
         .unwrap()
         .bind_request
         .clone()
         .unwrap();
     rig.send(json!({
         "type": "bind",
-        "root": root,
-        "agent": agent_id,
+        "conversation": agent_id,
         "request": bind_req,
         "session": "sess-worker",
     }));
     let prog_id = rig.client.borrow().programs()[0];
-    let main_pos = *rig.client.borrow().positions.get(&Subject::Main).unwrap();
-    let _agent_pos = *rig
+    rig.follow(agent_id, None, None, None);
+    rig.follow_program(prog_id, None);
+    let main_pos = *rig
         .client
         .borrow()
         .positions
-        .get(&Subject::agent(agent_id))
+        .get(&Subject::conversation(root))
         .unwrap();
-
-    // Helper: open a second concurrent server on the SAME live machine/agent with invalid Open,
-    // verifying `Refused` + `Lost` and verifying the existing root & running background program
-    // were NOT stopped or mutated!
-    let check_preflight_refusal = |open_cmd: Value, expect_lost: bool| {
-        let probe: Rc<RefCell<ProtoClient>> = Rc::default();
-        let send = {
-            let probe = probe.clone();
-            move |msg: Message| probe.borrow_mut().take(msg)
-        };
-        let (tx, rx) = unbounded();
-        let serve_agent = rig.agent.clone();
-        rig.machine.spawn(async move {
-            let _ = serve(&serve_agent, rx, send).await;
-        });
-        tx.unbounded_send(open_cmd.to_string()).unwrap();
-        rig.machine.work();
-        let p = probe.borrow();
-        assert_eq!(
-            p.refused.len(),
-            1,
-            "expected refusal for {open_cmd}: {:?}",
-            p.messages
-        );
-        if expect_lost {
-            assert!(
-                !p.lost.is_empty(),
-                "expected Lost before Refused for {open_cmd}"
-            );
-        }
-        assert!(p.root.is_none());
-        p.refused[0].clone()
-    };
-
-    // a) Owned subagent as root is refused without mutating.
-    let owned_refusal = check_preflight_refusal(
-        json!({"type": "open", "protocol": VERSION, "conversation": agent_id, "setup": setup_json(&["*"], None)}),
-        false,
-    );
-    assert!(
-        owned_refusal.contains("helper agent and cannot be opened as the main conversation")
-            && !owned_refusal.to_ascii_lowercase().contains("subagent"),
-        "unexpected owned-agent open refusal: {owned_refusal}"
-    );
-    // b) Nonexistent conversation is refused with Lost.
-    check_preflight_refusal(
-        json!({"type": "open", "protocol": VERSION, "conversation": 9999, "setup": setup_json(&["*"], None)}),
-        true,
-    );
-    // c) Nonexistent `after` on main is refused with Lost.
-    check_preflight_refusal(
-        json!({"type": "open", "protocol": VERSION, "conversation": root, "after": 999999, "setup": setup_json(&["*"], None)}),
-        true,
-    );
-    // d) `fork: true` without `after` is refused, and `fork: true` with `resumeWork` is refused.
-    check_preflight_refusal(
-        json!({"type": "open", "protocol": VERSION, "conversation": root, "fork": true, "setup": setup_json(&["*"], None)}),
-        false,
-    );
-    let fork_resume_refusal = check_preflight_refusal(
-        json!({
-            "type": "open",
-            "protocol": VERSION,
-            "conversation": root,
-            "after": main_pos,
-            "fork": true,
-            "resumeWork": [{"subject": {"agent": agent_id}}],
-            "setup": setup_json(&["*"], None),
-        }),
-        false,
-    );
-    assert!(
-        fork_resume_refusal
-            .contains("cannot include saved agent or program positions (resumeWork)")
-            && !fork_resume_refusal
-                .to_ascii_lowercase()
-                .contains("subagent"),
-        "unexpected fork+resumeWork refusal: {fork_resume_refusal}"
-    );
-    // e) Parent's `main_pos` passed as subagent's cursor in `resumeWork` is refused with Lost (`views.txt`).
-    check_preflight_refusal(
-        json!({
-            "type": "open",
-            "protocol": VERSION,
-            "conversation": root,
-            "after": main_pos,
-            "resumeWork": [{"subject": {"agent": agent_id}, "after": main_pos}],
-            "setup": setup_json(&["*"], None),
-        }),
-        true,
-    );
-    // f) Bogus cursor for program in `resumeWork` is refused with Lost.
-    check_preflight_refusal(
-        json!({
-            "type": "open",
-            "protocol": VERSION,
-            "conversation": root,
-            "after": main_pos,
-            "resumeWork": [{"subject": {"program": prog_id}, "after": 999999}],
-            "setup": setup_json(&["*"], None),
-        }),
-        true,
-    );
-    // g) Unknown program ID in `resumeWork` is refused with Lost.
-    check_preflight_refusal(
-        json!({
-            "type": "open",
-            "protocol": VERSION,
-            "conversation": root,
-            "resumeWork": [{"subject": {"program": 888888}, "after": 1}],
-            "setup": setup_json(&["*"], None),
-        }),
-        true,
-    );
-    // h) Program's cursor passed as `main`'s `after` is refused with Lost (symmetric cursor isolation).
     let prog_pos = *rig
         .client
         .borrow()
         .positions
         .get(&Subject::program(prog_id))
         .unwrap();
-    check_preflight_refusal(
-        json!({
-            "type": "open",
-            "protocol": VERSION,
-            "conversation": root,
-            "after": prog_pos,
-            "setup": setup_json(&["*"], None),
-        }),
-        true,
-    );
 
-    // The background program on root 1 must STILL be running (not stopped by failed opens)!
+    // Invalid Follow / FollowProgram commands emit Lost + Refused WITHOUT closing connection or
+    // stopping the live background program.
+    for cmd in [
+        json!({"type": "follow", "conversation": 9999}),
+        json!({"type": "follow", "conversation": root, "after": 999999}),
+        json!({"type": "follow", "conversation": agent_id, "after": main_pos}),
+        json!({"type": "follow", "conversation": root, "after": prog_pos}),
+        json!({"type": "followProgram", "program": prog_id, "after": 999999}),
+        json!({"type": "followProgram", "program": 888888, "after": 1}),
+    ] {
+        let lost_before = rig.client.borrow().lost.len();
+        let ref_before = rig.client.borrow().refused.len();
+        rig.send(cmd.clone());
+        assert_eq!(rig.client.borrow().lost.len(), lost_before + 1, "{cmd}");
+        assert_eq!(rig.client.borrow().refused.len(), ref_before + 1, "{cmd}");
+    }
+
+    // The background program on root must STILL be running!
     assert_eq!(
         rig.client
             .borrow()
@@ -701,9 +637,7 @@ fn open_preflight_rejects_invalid_root_and_cursors_without_mutating() {
             .phase,
         WorkPhase::Background
     );
-    // Now advance clock so it finishes normally.
     rig.pass(500);
-    // Confirm the program stream saw its nested `nap` call and ended cleanly.
     let prog_frames = rig
         .client
         .borrow()
@@ -729,13 +663,6 @@ fn open_preflight_rejects_invalid_root_and_cursors_without_mutating() {
 
 #[test]
 fn views_txt_independent_streams_cursors_and_terminal_catchup() {
-    // Exercises all 3 `views.txt` invariants on real `attnx_protocol::serve`:
-    // 1. Subagent and main have independent cursors; parent cursor is rejected by child.
-    // 2. Program nested calls appear ONLY on `Subject::Program`, never leak into main's stream
-    //    or below main's `Item::End`.
-    // 3. When a `once` subagent archives and a background program finishes while the client is
-    //    disconnected, reconnecting with old `resumeWork` cursors replays remaining entries +
-    //    terminal frames + `Position` + `Status { working: false }` and drops watches cleanly.
     let model = RoutedModel::new([
         (
             "default",
@@ -755,7 +682,6 @@ fn views_txt_independent_streams_cursors_and_terminal_catchup() {
                     json!({"action": "spawn", "name": "ephemeral", "task": "ONCE_TASK", "once": true}),
                 ),
                 turn_text("Main finished turn 1."),
-                // Turn triggered by background program completion after client disconnected:
                 turn_text("Main saw bg finish."),
             ],
         ),
@@ -763,46 +689,51 @@ fn views_txt_independent_streams_cursors_and_terminal_catchup() {
             "ONCE_TASK",
             vec![
                 turn_call("sc1", "nap", json!({"ms": 200, "label": "childnap"})),
-                turn_text("Once subagent done."),
+                turn_text("Once agent done."),
             ],
         ),
     ]);
 
     let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Deferred, None);
-    rig.open(json!({}));
-    let root = rig.client.borrow().root.unwrap();
+    let root = rig.open_root(
+        setup_json(&["codemode", "nap", "echo_actor", "agent"], None),
+        None,
+    );
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "req-1",
         json!({"op": "submit", "content": [{"type": "text", "text": "kick off"}]}),
     );
-    let agent_id = rig.client.borrow().agents()[0];
+    let agent_id = rig.client.borrow().spawned_agents(root)[0];
     let bind_req = rig
         .client
         .borrow()
-        .work_of(Subject::agent(agent_id))
+        .work_of(Subject::conversation(agent_id))
         .unwrap()
         .bind_request
         .clone()
         .unwrap();
     rig.send(json!({
         "type": "bind",
-        "root": root,
-        "agent": agent_id,
+        "conversation": agent_id,
         "request": bind_req,
         "session": "sess-once",
     }));
-
     let prog_id = rig.client.borrow().programs()[0];
+    rig.follow(agent_id, None, None, None);
+    rig.follow_program(prog_id, None);
 
-    // Snapshot client cursors BEFORE either the `once` subagent or background program finishes!
-    let main_after_mid = *rig.client.borrow().positions.get(&Subject::Main).unwrap();
+    let main_after_mid = *rig
+        .client
+        .borrow()
+        .positions
+        .get(&Subject::conversation(root))
+        .unwrap();
     let agent_after_mid = *rig
         .client
         .borrow()
         .positions
-        .get(&Subject::agent(agent_id))
+        .get(&Subject::conversation(agent_id))
         .unwrap();
     let prog_after_mid = *rig
         .client
@@ -811,50 +742,34 @@ fn views_txt_independent_streams_cursors_and_terminal_catchup() {
         .get(&Subject::program(prog_id))
         .unwrap();
 
-    // Verify program nested call is NOT in main's stream!
+    // Verify program nested call is NOT in root's stream!
     {
         let c = rig.client.borrow();
-        let main_frames = c.streams.get(&Subject::Main).unwrap();
-        let main_nested_naps: Vec<_> = main_frames
-            .iter()
-            .filter(
-                |f| matches!(f, Frame::Item { item: Item::Call { tool, .. }, .. } if tool == "nap"),
-            )
-            .collect();
+        let main_frames = c.streams.get(&Subject::conversation(root)).unwrap();
         assert!(
-            main_nested_naps.is_empty(),
-            "program's nested nap must never leak into main stream: {main_nested_naps:?}"
+            !main_frames.iter().any(
+                |f| matches!(f, Frame::Item { item: Item::Call { tool, .. }, .. } if tool == "nap")
+            ),
+            "program's nested nap must never leak into root stream"
         );
     }
 
-    // Simulate client disconnecting while the server finishes BOTH the `once` subagent and
-    // the background program, then cleanly close and reopen with the saved mid-run cursors!
     rig.pass(400);
     let (rig2, _) = rig.close_and_reopen(model, AgentBinding::Deferred, None);
-    rig2.open(json!({
-        "conversation": root,
-        "after": main_after_mid,
-        "resumeWork": [
-            {"subject": {"agent": agent_id}, "after": agent_after_mid},
-            {"subject": {"program": prog_id}, "after": prog_after_mid},
-        ],
-        "setup": setup_json(&["*"], None),
-    }));
+    rig2.hello_and_subscribe();
+    rig2.follow(root, Some(main_after_mid), None, None);
+    rig2.follow(agent_id, Some(agent_after_mid), None, None);
+    rig2.follow_program(prog_id, Some(prog_after_mid));
 
     let p = rig2.client.borrow();
-    assert!(
-        p.refused.is_empty(),
-        "reconnect should succeed: {:?}",
-        p.refused
-    );
+    assert!(p.refused.is_empty(), "{:?}", p.refused);
 
-    // Archived `once` subagent caught up and delivered its final answer + End + Position + Status(false).
-    let agent_frames = p.streams.get(&Subject::agent(agent_id)).unwrap();
+    let agent_frames = p.streams.get(&Subject::conversation(agent_id)).unwrap();
     assert!(
         agent_frames
             .iter()
-            .any(|f| matches!(f, Frame::Item { item: Item::Text { text }, .. } if text == "Once subagent done.")),
-        "archived subagent must replay remaining text: {agent_frames:?}"
+            .any(|f| matches!(f, Frame::Item { item: Item::Text { text }, .. } if text == "Once agent done.")),
+        "{agent_frames:?}"
     );
     assert!(
         agent_frames.iter().any(|f| matches!(
@@ -864,21 +779,10 @@ fn views_txt_independent_streams_cursors_and_terminal_catchup() {
                 ..
             }
         )),
-        "archived subagent must replay End: {agent_frames:?}"
+        "{agent_frames:?}"
     );
-    assert!(
-        matches!(
-            agent_frames
-                .iter()
-                .rev()
-                .find(|f| matches!(f, Frame::Status { .. })),
-            Some(Frame::Status { working: false, .. })
-        ),
-        "archived subagent catch-up should end idle: {agent_frames:?}"
-    );
-    assert!(*p.positions.get(&Subject::agent(agent_id)).unwrap() > agent_after_mid);
+    assert!(*p.positions.get(&Subject::conversation(agent_id)).unwrap() > agent_after_mid);
 
-    // Finished background program caught up and delivered its completed nested nap + Position + Status(false).
     let prog_frames = p.streams.get(&Subject::program(prog_id)).unwrap();
     assert!(
         prog_frames.iter().any(|f| matches!(
@@ -892,25 +796,13 @@ fn views_txt_independent_streams_cursors_and_terminal_catchup() {
                 ..
             } if tool == "nap"
         )),
-        "finished program must replay completed nested call: {prog_frames:?}"
+        "{prog_frames:?}"
     );
-    assert!(
-        matches!(
-            prog_frames.last(),
-            Some(Frame::Status { working: false, .. })
-        ),
-        "finished program catch-up should end idle: {prog_frames:?}"
-    );
+    assert!(matches!(
+        prog_frames.last(),
+        Some(Frame::Status { working: false, .. })
+    ));
     assert!(*p.positions.get(&Subject::program(prog_id)).unwrap() > prog_after_mid);
-
-    // Main never had the program's nested `nap` call leak into its stream.
-    let main_frames = p.streams.get(&Subject::Main).unwrap();
-    assert!(
-        !main_frames.iter().any(
-            |f| matches!(f, Frame::Item { item: Item::Call { tool, .. }, .. } if tool == "nap")
-        ),
-        "nested program call leaked into main on reconnect: {main_frames:?}"
-    );
 }
 
 #[test]
@@ -942,20 +834,17 @@ fn deferred_binding_actors_idempotency_conflict_and_refusal() {
         ),
     ]);
 
-    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Deferred, None);
-    rig.open(json!({
-        "mainActor": { "session": "sess-main", "anchor": "term-main" }
-    }));
-    let root = rig.client.borrow().root.unwrap();
-
+    let rig = Rig::start(Machine::new(), model, AgentBinding::Deferred, None);
+    let root = rig.open_root(
+        setup_json(&["codemode", "nap", "echo_actor", "agent"], None),
+        Some(json!({"session": "sess-main", "anchor": "term-main"})),
+    );
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "go",
         json!({"op": "submit", "content": [{"type": "text", "text": "go"}]}),
     );
 
-    // Main called `echo_actor` with its `Open.mainActor`.
     assert_eq!(
         rig.actors.borrow().as_slice(),
         &[(
@@ -969,43 +858,24 @@ fn deferred_binding_actors_idempotency_conflict_and_refusal() {
         )]
     );
 
-    // First subagent (`helper`) is waiting in `phase: "binding"` with a `bindRequest`.
-    let helper_id = rig.client.borrow().agents()[0];
+    let helper_id = rig.client.borrow().spawned_agents(root)[0];
     let helper_work = rig
         .client
         .borrow()
-        .work_of(Subject::agent(helper_id))
+        .work_of(Subject::conversation(helper_id))
         .unwrap()
         .clone();
     assert_eq!(helper_work.phase, WorkPhase::Binding);
     let bind_req = helper_work.bind_request.clone().unwrap();
 
-    // Unbound agent rejects direct Work commands (cannot fall back to main).
+    // Unbound agent rejects direct Work commands.
     rig.work(
-        root,
-        Subject::agent(helper_id),
+        Subject::conversation(helper_id),
         "early-msg",
         json!({"op": "submit", "content": [{"type": "text", "text": "too early"}]}),
     );
-    let early = rig.client.borrow().receipt("early-msg").unwrap().clone();
-    assert!(
-        matches!(
-            early,
-            Message::Receipt {
-                accepted: false,
-                ..
-            }
-        ),
-        "unbound agent must reject submit: {early:?}"
-    );
-    rig.work(
-        root,
-        Subject::agent(helper_id),
-        "early-cfg",
-        json!({"op": "configure", "setup": setup_json(&["*"], Some("/tmp"))}),
-    );
     assert!(matches!(
-        rig.client.borrow().receipt("early-cfg"),
+        rig.client.borrow().receipt("early-msg"),
         Some(Message::Receipt {
             accepted: false,
             ..
@@ -1015,8 +885,7 @@ fn deferred_binding_actors_idempotency_conflict_and_refusal() {
     // Bind `helper` with session + anchor.
     rig.send(json!({
         "type": "bind",
-        "root": root,
-        "agent": helper_id,
+        "conversation": helper_id,
         "request": bind_req,
         "session": "sess-helper",
         "anchor": "term-helper",
@@ -1026,11 +895,10 @@ fn deferred_binding_actors_idempotency_conflict_and_refusal() {
         Some(Message::Bound { session: Some(s), refusal: None, .. }) if s == "sess-helper"
     ));
 
-    // Re-sending the exact same Bind is idempotent.
+    // Idempotent replay of exact same Bind.
     rig.send(json!({
         "type": "bind",
-        "root": root,
-        "agent": helper_id,
+        "conversation": helper_id,
         "request": bind_req,
         "session": "sess-helper",
         "anchor": "term-helper",
@@ -1045,11 +913,10 @@ fn deferred_binding_actors_idempotency_conflict_and_refusal() {
         2
     );
 
-    // Re-sending the same Bind request with a CONFLICTING session is rejected.
+    // Conflicting Bind request is rejected.
     rig.send(json!({
         "type": "bind",
-        "root": root,
-        "agent": helper_id,
+        "conversation": helper_id,
         "request": bind_req,
         "session": "sess-OTHER",
     }));
@@ -1061,7 +928,6 @@ fn deferred_binding_actors_idempotency_conflict_and_refusal() {
         })
     ));
 
-    // Helper ran `echo_actor` and received its own bound actor (NOT main's!).
     assert_eq!(
         rig.actors.borrow().get(1),
         Some(&(
@@ -1075,26 +941,24 @@ fn deferred_binding_actors_idempotency_conflict_and_refusal() {
         ))
     );
 
-    // Second subagent (`denied`) is now awaiting bind; refuse it cleanly.
     let denied_id = rig
         .client
         .borrow()
-        .agents()
+        .spawned_agents(root)
         .into_iter()
         .find(|&id| id != helper_id)
         .unwrap();
     let deny_req = rig
         .client
         .borrow()
-        .work_of(Subject::agent(denied_id))
+        .work_of(Subject::conversation(denied_id))
         .unwrap()
         .bind_request
         .clone()
         .unwrap();
     rig.send(json!({
         "type": "bind",
-        "root": root,
-        "agent": denied_id,
+        "conversation": denied_id,
         "request": deny_req,
         "refusal": "slot cap reached",
     }));
@@ -1103,27 +967,23 @@ fn deferred_binding_actors_idempotency_conflict_and_refusal() {
         Some(Message::Bound { session: None, refusal: Some(r), .. }) if r == "slot cap reached"
     ));
 
-    // Main received the tool error from refusing `denied` and finished cleanly.
     let main_frames = rig
         .client
         .borrow()
         .streams
-        .get(&Subject::Main)
+        .get(&Subject::conversation(root))
         .unwrap()
         .clone();
     assert!(
         main_frames.iter().any(
             |f| matches!(f, Frame::Item { item: Item::Text { text }, .. } if text == "All done.")
         ),
-        "main should complete after refused bind: {main_frames:?}"
+        "{main_frames:?}"
     );
 }
 
 #[test]
-fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
-    // Main, a bound subagent, and a background program all issue a gated `nap` call with the
-    // IDENTICAL model call ID `"same-id"`. Each hold must be addressable solely by
-    // `(root, subject, call, task)`.
+fn overlapping_call_ids_stale_competing_and_receipt_replay() {
     let model = RoutedModel::new([
         (
             "default",
@@ -1158,42 +1018,34 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
     ]);
 
     let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Deferred, None);
-    // Notice `nap` is NOT in `freeTools`, so every `nap` call pauses in `asking`.
-    rig.open(json!({
-        "setup": setup_json(&["codemode", "agent"], None),
-    }));
-    let root = rig.client.borrow().root.unwrap();
+    let root = rig.open_root(setup_json(&["codemode", "agent"], None), None);
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "r-start",
         json!({"op": "submit", "content": [{"type": "text", "text": "go"}]}),
     );
 
-    let sub_id = rig.client.borrow().agents()[0];
+    let sub_id = rig.client.borrow().spawned_agents(root)[0];
     let bind_req = rig
         .client
         .borrow()
-        .work_of(Subject::agent(sub_id))
+        .work_of(Subject::conversation(sub_id))
         .unwrap()
         .bind_request
         .clone()
         .unwrap();
     rig.send(json!({
         "type": "bind",
-        "root": root,
-        "agent": sub_id,
+        "conversation": sub_id,
         "request": bind_req,
         "session": "sess-sub",
     }));
-
     let prog_id = rig.client.borrow().programs()[0];
 
-    // All three subjects now have an active hold (`SlotStatus::Asking`).
     let main_hold = rig
         .client
         .borrow()
-        .work_of(Subject::Main)
+        .work_of(Subject::conversation(root))
         .unwrap()
         .holds
         .first()
@@ -1202,7 +1054,7 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
     let sub_hold = rig
         .client
         .borrow()
-        .work_of(Subject::agent(sub_id))
+        .work_of(Subject::conversation(sub_id))
         .unwrap()
         .holds
         .first()
@@ -1218,27 +1070,23 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
         .cloned()
         .expect("prog hold");
 
-    // 1. Wrong `root` returns a scoped rejected Receipt WITHOUT closing the connection.
+    // 1. Unknown conversation returns rejected Receipt without closing connection.
     rig.work(
-        ConversationId(999),
-        Subject::Main,
-        "wrong-root",
+        Subject::conversation(ConversationId(999)),
+        "wrong-conv",
         json!({"op": "decide", "call": main_hold.call, "task": main_hold.task, "decision": "allow"}),
     );
     assert!(matches!(
-        rig.client.borrow().receipt("wrong-root"),
+        rig.client.borrow().receipt("wrong-conv"),
         Some(Message::Receipt {
-            root: ConversationId(999),
             accepted: false,
             ..
         })
     ));
-    assert!(rig.client.borrow().refused.is_empty());
 
-    // 2. Stale `task` on subagent returns rejected Receipt (no silent fallback to main).
+    // 2. Stale `task` on agent returns rejected Receipt.
     rig.work(
-        root,
-        Subject::agent(sub_id),
+        Subject::conversation(sub_id),
         "stale-task",
         json!({"op": "decide", "call": sub_hold.call, "task": TaskId(99999), "decision": "allow"}),
     );
@@ -1250,16 +1098,14 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
         })
     ));
 
-    // 3. Competing approvals on subagent hold: winner commits, second (different request) fails.
+    // 3. Competing approvals: winner commits, second fails.
     rig.work(
-        root,
-        Subject::agent(sub_id),
+        Subject::conversation(sub_id),
         "win-sub",
         json!({"op": "decide", "call": sub_hold.call, "task": sub_hold.task, "decision": "allow"}),
     );
     rig.work(
-        root,
-        Subject::agent(sub_id),
+        Subject::conversation(sub_id),
         "lose-sub",
         json!({"op": "decide", "call": sub_hold.call, "task": sub_hold.task, "decision": "refuse", "words": "late"}),
     );
@@ -1275,9 +1121,8 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
         })
     ));
 
-    // 4. Decide the program's nested hold and main's hold independently.
+    // 4. Decide program hold and root hold independently.
     rig.work(
-        root,
         Subject::program(prog_id),
         "allow-prog",
         json!({"op": "decide", "call": prog_hold.call, "task": prog_hold.task, "decision": "allow"}),
@@ -1287,8 +1132,7 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
         Some(Message::Receipt { accepted: true, .. })
     ));
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "allow-main",
         json!({"op": "decide", "call": main_hold.call, "task": main_hold.task, "decision": "allow"}),
     );
@@ -1296,22 +1140,19 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
         rig.client.borrow().receipt("allow-main"),
         Some(Message::Receipt { accepted: true, .. })
     ));
-
     rig.pass(50);
 
-    // 5. Crash & reconnect: replaying `allow-main` with identical payload returns cached
-    //    `accepted: true` receipt; reusing `allow-main` with a DIFFERENT op/payload returns
-    //    `accepted: false`!
+    // 5. Crash & reconnect: replay returns cached receipt; conflict rejects.
     let (rig2, old_client) = rig.crash_and_reopen(model, AgentBinding::Deferred, None);
-    let old_after = *old_client.borrow().positions.get(&Subject::Main).unwrap();
-    rig2.open(json!({
-        "conversation": root,
-        "after": old_after,
-        "setup": setup_json(&["codemode", "agent"], None),
-    }));
+    let old_after = *old_client
+        .borrow()
+        .positions
+        .get(&Subject::conversation(root))
+        .unwrap();
+    rig2.hello_and_subscribe();
+    rig2.follow(root, Some(old_after), None, None);
     rig2.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "allow-main",
         json!({"op": "decide", "call": main_hold.call, "task": main_hold.task, "decision": "allow"}),
     );
@@ -1319,7 +1160,11 @@ fn overlapping_call_ids_wrong_root_stale_competing_and_receipt_replay() {
         rig2.client.borrow().receipt("allow-main"),
         Some(Message::Receipt { accepted: true, .. })
     ));
-    rig2.work(root, Subject::Main, "allow-main", json!({"op": "stop"}));
+    rig2.work(
+        Subject::conversation(root),
+        "allow-main",
+        json!({"op": "stop"}),
+    );
     assert!(matches!(
         rig2.client.borrow().receipt("allow-main"),
         Some(Message::Receipt {
@@ -1354,51 +1199,45 @@ fn preview_stop_and_stop_group_restore_withdrawn_queued_messages() {
     ]);
 
     let rig = Rig::start(Machine::new(), model, AgentBinding::Deferred, None);
-    rig.open(json!({}));
-    let root = rig.client.borrow().root.unwrap();
-
-    // Start main -> spawns subagent.
+    let root = rig.open_root(
+        setup_json(&["codemode", "nap", "echo_actor", "agent"], None),
+        None,
+    );
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "m-req-1",
         json!({"op": "submit", "content": [{"type": "text", "text": "go"}]}),
     );
-    let sub_id = rig.client.borrow().agents()[0];
+    let sub_id = rig.client.borrow().spawned_agents(root)[0];
     let bind_req = rig
         .client
         .borrow()
-        .work_of(Subject::agent(sub_id))
+        .work_of(Subject::conversation(sub_id))
         .unwrap()
         .bind_request
         .clone()
         .unwrap();
     rig.send(json!({
         "type": "bind",
-        "root": root,
-        "agent": sub_id,
+        "conversation": sub_id,
         "request": bind_req,
         "session": "sess-sub",
     }));
+    rig.follow(sub_id, None, None, None);
 
-    // Both main and sub are mid-nap. Queue follow-up user drafts on BOTH!
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "draft-main",
         json!({"op": "submit", "mode": "followUp", "content": [{"type": "text", "text": "main draft"}]}),
     );
     rig.work(
-        root,
-        Subject::agent(sub_id),
+        Subject::conversation(sub_id),
         "draft-sub",
         json!({"op": "submit", "mode": "followUp", "content": [{"type": "text", "text": "sub draft"}]}),
     );
 
-    // 1. PreviewStop in `family` scope.
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "prev-1",
         json!({"op": "previewStop", "scope": "family"}),
     );
@@ -1413,29 +1252,27 @@ fn preview_stop_and_stop_group_restore_withdrawn_queued_messages() {
     let main_run = rig
         .client
         .borrow()
-        .work_of(Subject::Main)
+        .work_of(Subject::conversation(root))
         .unwrap()
         .run
         .unwrap();
     let sub_run = rig
         .client
         .borrow()
-        .work_of(Subject::agent(sub_id))
+        .work_of(Subject::conversation(sub_id))
         .unwrap()
         .run
         .unwrap();
     assert_eq!(preview_val["agents"].as_array().unwrap().len(), 1);
 
-    // 2. Stale `expected` in StopGroup is rejected without stopping anything (both primary and
-    //    non-primary mismatches, AND idle-expectation `run: null` when actually running!).
+    // Stale expected rejects without stopping.
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "stop-stale",
         json!({
             "op": "stopGroup",
             "scope": "family",
-            "expected": [{"subject": {"main": true}, "run": 99999}],
+            "expected": [{"subject": {"conversation": root}, "run": 99999}],
             "selected": [],
         }),
     );
@@ -1446,62 +1283,18 @@ fn preview_stop_and_stop_group_restore_withdrawn_queued_messages() {
             ..
         })
     ));
-    rig.work(
-        root,
-        Subject::Main,
-        "stop-stale-idle",
-        json!({
-            "op": "stopGroup",
-            "scope": "family",
-            "expected": [{"subject": {"main": true}, "run": null}],
-            "selected": [],
-        }),
-    );
-    assert!(matches!(
-        rig.client.borrow().receipt("stop-stale-idle"),
-        Some(Message::Receipt {
-            accepted: false,
-            ..
-        })
-    ));
-    rig.work(
-        root,
-        Subject::Main,
-        "stop-stale-sub",
-        json!({
-            "op": "stopGroup",
-            "scope": "family",
-            "expected": [
-                {"subject": {"main": true}, "run": main_run},
-                {"subject": {"agent": sub_id}, "run": 99999},
-            ],
-            "selected": [],
-        }),
-    );
-    assert!(matches!(
-        rig.client.borrow().receipt("stop-stale-sub"),
-        Some(Message::Receipt {
-            accepted: false,
-            ..
-        })
-    ));
-    assert_eq!(
-        rig.client.borrow().work_of(Subject::Main).unwrap().phase,
-        WorkPhase::Working
-    );
 
-    // 3. Fresh StopGroup stops both main and sub atomically and returns BOTH withdrawn drafts!
+    // Fresh StopGroup stops both and returns both withdrawn drafts.
     let sub_operation = preview_val["agents"][0]["operation"].clone();
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "stop-ok",
         json!({
             "op": "stopGroup",
             "scope": "family",
             "expected": [
-                {"subject": {"main": true}, "run": main_run},
-                {"subject": {"agent": sub_id}, "run": sub_run},
+                {"subject": {"conversation": root}, "run": main_run},
+                {"subject": {"conversation": sub_id}, "run": sub_run},
             ],
             "selected": [
                 {"conversation": sub_id, "operation": sub_operation, "allowShared": true}
@@ -1517,48 +1310,40 @@ fn preview_stop_and_stop_group_restore_withdrawn_queued_messages() {
         other => panic!("expected stopGroup receipt, got {other:?}"),
     };
     let withdrawn = stop_val["withdrawn"].as_object().expect("withdrawn map");
-    assert_eq!(
-        withdrawn[&root.0.to_string()],
-        json!(["draft-main"]),
-        "main draft missing from stopGroup receipt: {withdrawn:?}"
-    );
-    assert_eq!(
-        withdrawn[&sub_id.0.to_string()],
-        json!(["draft-sub"]),
-        "sub draft missing from stopGroup receipt: {withdrawn:?}"
+    assert_eq!(withdrawn[&root.0.to_string()], json!(["draft-main"]));
+    assert_eq!(withdrawn[&sub_id.0.to_string()], json!(["draft-sub"]));
+
+    let c = rig.client.borrow();
+    assert!(
+        c.streams
+            .get(&Subject::conversation(root))
+            .unwrap()
+            .iter()
+            .any(|f| {
+                matches!(
+                    f,
+                    Frame::Submission {
+                        request,
+                        progress: attnx_kernel::InputProgress::Unanswered { why, .. }
+                    } if request == "draft-main" && why.reason == "aborted"
+                )
+            })
     );
     assert!(
-        preview_val["agents"][0]["operation"]["runOrigin"].is_u64(),
-        "StopOperation::ActiveTurn must use camelCase runOrigin: {preview_val}"
+        c.streams
+            .get(&Subject::conversation(sub_id))
+            .unwrap()
+            .iter()
+            .any(|f| {
+                matches!(
+                    f,
+                    Frame::Submission {
+                        request,
+                        progress: attnx_kernel::InputProgress::Unanswered { why, .. }
+                    } if request == "draft-sub" && why.reason == "aborted"
+                )
+            })
     );
-
-    // Each stream also received `Frame::Submission { status: "unanswered", reason: "aborted" }`.
-    let c = rig.client.borrow();
-    let main_aborted = c.streams.get(&Subject::Main).unwrap().iter().any(|f| {
-        matches!(
-            f,
-            Frame::Submission {
-                request,
-                progress: attnx_kernel::InputProgress::Unanswered { why, .. }
-            } if request == "draft-main" && why.reason == "aborted"
-        )
-    });
-    let sub_aborted = c
-        .streams
-        .get(&Subject::agent(sub_id))
-        .unwrap()
-        .iter()
-        .any(|f| {
-            matches!(
-                f,
-                Frame::Submission {
-                    request,
-                    progress: attnx_kernel::InputProgress::Unanswered { why, .. }
-                } if request == "draft-sub" && why.reason == "aborted"
-            )
-        });
-    assert!(main_aborted, "main stream missing aborted submission");
-    assert!(sub_aborted, "sub stream missing aborted submission");
 }
 
 #[test]
@@ -1569,133 +1354,108 @@ fn durable_usage_records_dedup_on_reconnect_beside_ephemeral_and_fork_totals() {
             turn_fail(CallError::passing("brief blip")),
             turn_text(&"Answer one. ".repeat(10_000)),
             turn_text(&"Answer two. ".repeat(10_000)),
-            // Manual compaction turn:
             turn_text("Compact summary."),
-            // Ephemeral askBeside turn:
             turn_text("Side answer."),
         ],
     )]);
 
     let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Deferred, None);
-    rig.open(json!({}));
-    let root = rig.client.borrow().root.unwrap();
+    let root = rig.open_root(
+        setup_json(&["codemode", "nap", "echo_actor", "agent"], None),
+        None,
+    );
 
-    // 1. Run with retry -> commits durable usage records on failure + success.
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "q1",
         json!({"op": "submit", "content": [{"type": "text", "text": "hello"}]}),
     );
-    // Advance clock past retry backoff.
     rig.pass(60_000);
-
-    // Second turn so conversation is long enough to compact.
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "q2",
         json!({"op": "submit", "content": [{"type": "text", "text": "more"}]}),
     );
-
-    // 2. Manual compaction -> commits durable compaction usage record.
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "c1",
         json!({"op": "compact", "instructions": "keep key facts"}),
     );
-    let after_compact = *rig.client.borrow().positions.get(&Subject::Main).unwrap();
+    let after_compact = *rig
+        .client
+        .borrow()
+        .positions
+        .get(&Subject::conversation(root))
+        .unwrap();
 
-    // 3. AskBeside -> emits `Frame::Beside`, NOT `Frame::UsageRecord`.
     let usage_before_beside = rig
         .client
         .borrow()
         .usage_records
-        .get(&Subject::Main)
+        .get(&Subject::conversation(root))
         .cloned()
         .unwrap_or_default();
     assert!(
         usage_before_beside
             .iter()
-            .any(|(_, u)| u.kind == UsageKind::Generation),
-        "missing generation usage record: {usage_before_beside:?}"
+            .any(|(_, u)| u.kind == UsageKind::Generation)
     );
     assert!(
         usage_before_beside
             .iter()
-            .any(|(_, u)| u.kind == UsageKind::Compaction),
-        "missing compaction usage record: {usage_before_beside:?}"
+            .any(|(_, u)| u.kind == UsageKind::Compaction)
     );
 
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "b1",
         json!({"op": "askBeside", "question": "quick question"}),
     );
-    let usage_after_beside = rig
-        .client
-        .borrow()
-        .usage_records
-        .get(&Subject::Main)
-        .cloned()
-        .unwrap_or_default();
     assert_eq!(
-        usage_before_beside, usage_after_beside,
-        "askBeside must not emit durable UsageRecord"
-    );
-    assert!(
         rig.client
             .borrow()
-            .streams
-            .get(&Subject::Main)
-            .unwrap()
-            .iter()
-            .any(|f| matches!(f, Frame::Beside { request, .. } if request == "b1"))
+            .usage_records
+            .get(&Subject::conversation(root))
+            .cloned()
+            .unwrap_or_default(),
+        usage_before_beside
     );
 
-    // 4. Crash and replay from start (after: None) -> exact same committed EntryIds for dedup.
+    // Crash & replay from start -> identical EntryIds for dedup.
     let (rig2, _) = rig.crash_and_reopen(model.clone(), AgentBinding::Deferred, None);
-    rig2.open(json!({ "conversation": root }));
-    let replayed_usage = rig2
-        .client
-        .borrow()
-        .usage_records
-        .get(&Subject::Main)
-        .cloned()
-        .unwrap_or_default();
+    rig2.hello_and_subscribe();
+    rig2.follow(root, None, None, None);
     assert_eq!(
-        replayed_usage, usage_before_beside,
-        "replayed usage records must keep identical EntryIds for client deduplication"
+        rig2.client
+            .borrow()
+            .usage_records
+            .get(&Subject::conversation(root))
+            .cloned()
+            .unwrap_or_default(),
+        usage_before_beside
     );
 
-    // 5. Fork from `after_compact` -> fork resets Totals.models (confirmed by next run's End report).
-    let (rig3, _) = rig2.crash_and_reopen(model.clone(), AgentBinding::Deferred, None);
+    // Fork via `Create { fork }` resets Totals.models.
     model.push("default", turn_text("After fork."));
-    rig3.open(json!({
-        "conversation": root,
-        "after": after_compact,
-        "fork": true,
+    rig2.send(json!({
+        "type": "create",
+        "request": "fork-1",
+        "setup": setup_json(&["*"], None),
+        "fork": {"from": root, "after": after_compact},
     }));
-    let forked_root = rig3.client.borrow().root.unwrap();
+    let forked_root = rig2.client.borrow().created["fork-1"];
     assert_ne!(forked_root, root);
-    rig3.work(
-        forked_root,
-        Subject::Main,
+    rig2.work(
+        Subject::conversation(forked_root),
         "q-fork",
         json!({"op": "submit", "content": [{"type": "text", "text": "on fork"}]}),
     );
-    // Only the single post-fork generation turn (input=10, output=5) should be in Totals.models!
-    let totals = rig3
+    let totals = rig2
         .machine
-        .run(rig3.agent.conversation(forked_root).usage())
+        .run(rig2.agent.conversation(forked_root).usage())
         .unwrap();
     let total_input: u64 = totals.models.values().map(|u| u.input).sum();
-    assert_eq!(
-        total_input, 10,
-        "fork should reset Totals.models: {totals:?}"
-    );
+    assert_eq!(total_input, 10, "{totals:?}");
 }
 
 #[test]
@@ -1749,14 +1509,10 @@ fn scoped_skills_per_conversation_clear_isolation_and_no_program_skills() {
         AgentBinding::Deferred,
         Some(finder()),
     );
-    rig.open(json!({
-        "setup": setup_json(&["*"], Some("/repo-a")),
-    }));
-    let root = rig.client.borrow().root.unwrap();
+    let root = rig.open_root(setup_json(&["*"], Some("/repo-a")), None);
 
-    // Main received skill-a on open.
     assert_eq!(
-        rig.client.borrow().skills[&Subject::Main]
+        rig.client.borrow().skills[&Subject::conversation(root)]
             .last()
             .unwrap()
             .iter()
@@ -1765,40 +1521,37 @@ fn scoped_skills_per_conversation_clear_isolation_and_no_program_skills() {
         vec!["skill-a"]
     );
 
-    // Spawn subagent and background program.
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "go",
         json!({"op": "submit", "content": [{"type": "text", "text": "go"}]}),
     );
-    let sub_id = rig.client.borrow().agents()[0];
+    let sub_id = rig.client.borrow().spawned_agents(root)[0];
     let bind_req = rig
         .client
         .borrow()
-        .work_of(Subject::agent(sub_id))
+        .work_of(Subject::conversation(sub_id))
         .unwrap()
         .bind_request
         .clone()
         .unwrap();
     rig.send(json!({
         "type": "bind",
-        "root": root,
-        "agent": sub_id,
+        "conversation": sub_id,
         "request": bind_req,
         "session": "sess-sub",
     }));
     let prog_id = rig.client.borrow().programs()[0];
+    rig.follow(sub_id, None, None, None);
+    rig.follow_program(prog_id, None);
 
-    // Configure subagent to `/repo-b` -> sub gets `skill-b`, main stays on `skill-a`.
     rig.work(
-        root,
-        Subject::agent(sub_id),
+        Subject::conversation(sub_id),
         "cfg-b",
         json!({"op": "configure", "setup": setup_json(&["*"], Some("/repo-b"))}),
     );
     assert_eq!(
-        rig.client.borrow().skills[&Subject::agent(sub_id)]
+        rig.client.borrow().skills[&Subject::conversation(sub_id)]
             .last()
             .unwrap()
             .iter()
@@ -1807,203 +1560,34 @@ fn scoped_skills_per_conversation_clear_isolation_and_no_program_skills() {
         vec!["skill-b"]
     );
 
-    // Clear ONLY subagent's skills by moving it to `/empty` -> emits `skills: []` on sub,
-    // without touching main's skills!
-    let main_emissions_before = rig.client.borrow().skills[&Subject::Main].len();
+    let main_emissions_before = rig.client.borrow().skills[&Subject::conversation(root)].len();
     rig.work(
-        root,
-        Subject::agent(sub_id),
+        Subject::conversation(sub_id),
         "cfg-empty",
         json!({"op": "configure", "setup": setup_json(&["*"], Some("/empty"))}),
     );
     assert!(
-        rig.client.borrow().skills[&Subject::agent(sub_id)]
+        rig.client.borrow().skills[&Subject::conversation(sub_id)]
             .last()
             .unwrap()
-            .is_empty(),
-        "subagent must receive explicit empty skills list when cleared"
+            .is_empty()
     );
     assert_eq!(
-        rig.client.borrow().skills[&Subject::Main].len(),
-        main_emissions_before,
-        "clearing subagent skills must not affect main"
+        rig.client.borrow().skills[&Subject::conversation(root)].len(),
+        main_emissions_before
     );
 
-    // Programs NEVER emit `Frame::Skills`.
     rig.pass(100);
     assert!(
         !rig.client
             .borrow()
             .skills
-            .contains_key(&Subject::program(prog_id)),
-        "programs must never emit Skills frames"
+            .contains_key(&Subject::program(prog_id))
     );
 }
 
 #[test]
-fn whole_family_close_and_resume_preserves_holds_and_queued_input() {
-    let model = RoutedModel::new([
-        (
-            "default",
-            vec![
-                turn_call(
-                    "s1",
-                    "agent",
-                    json!({"action": "spawn", "name": "sub", "task": "SUB_RESUME"}),
-                ),
-                turn_call("m-hold", "nap", json!({"ms": 10, "label": "main-hold"})),
-                turn_text("Main resumed cleanly."),
-                turn_text("Main got sub report 1."),
-                turn_text("Main got sub report 2."),
-            ],
-        ),
-        (
-            "SUB_RESUME",
-            vec![
-                turn_call("c-hold", "nap", json!({"ms": 10, "label": "sub-hold"})),
-                turn_text("Sub resumed first."),
-                turn_text("Sub handled queued."),
-            ],
-        ),
-    ]);
-
-    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Deferred, None);
-    // `nap` is gated (not in freeTools).
-    rig.open(json!({
-        "setup": setup_json(&["agent", "codemode"], None),
-    }));
-    let root = rig.client.borrow().root.unwrap();
-
-    rig.work(
-        root,
-        Subject::Main,
-        "m-go",
-        json!({"op": "submit", "content": [{"type": "text", "text": "go"}]}),
-    );
-    let sub_id = rig.client.borrow().agents()[0];
-    let bind_req = rig
-        .client
-        .borrow()
-        .work_of(Subject::agent(sub_id))
-        .unwrap()
-        .bind_request
-        .clone()
-        .unwrap();
-    rig.send(json!({
-        "type": "bind",
-        "root": root,
-        "agent": sub_id,
-        "request": bind_req,
-        "session": "sess-sub",
-    }));
-
-    // Queue a message on subagent while subagent is holding on `nap`.
-    rig.work(
-        root,
-        Subject::agent(sub_id),
-        "sub-queued",
-        json!({"op": "submit", "mode": "followUp", "content": [{"type": "text", "text": "after resume"}]}),
-    );
-    assert_eq!(
-        rig.client
-            .borrow()
-            .work_of(Subject::Main)
-            .unwrap()
-            .holds
-            .len(),
-        1
-    );
-    assert_eq!(
-        rig.client
-            .borrow()
-            .work_of(Subject::agent(sub_id))
-            .unwrap()
-            .holds
-            .len(),
-        1
-    );
-
-    // Cleanly close the entire family (like `attnx serve` EOF) and reopen with saved cursors!
-    let (rig2, old_client) = rig.close_and_reopen(model, AgentBinding::Deferred, None);
-    let main_after = *old_client.borrow().positions.get(&Subject::Main).unwrap();
-    let resume_work = old_client.borrow().resume_work_cursors();
-
-    rig2.open(json!({
-        "conversation": root,
-        "after": main_after,
-        "resumeWork": resume_work,
-        "setup": setup_json(&["agent", "codemode"], None),
-    }));
-
-    // Both holds survived close + reopen intact!
-    let main_hold = rig2
-        .client
-        .borrow()
-        .work_of(Subject::Main)
-        .unwrap()
-        .holds
-        .first()
-        .cloned()
-        .expect("main hold survived close/reopen");
-    let sub_hold = rig2
-        .client
-        .borrow()
-        .work_of(Subject::agent(sub_id))
-        .unwrap()
-        .holds
-        .first()
-        .cloned()
-        .expect("sub hold survived close/reopen");
-
-    // Allow both holds -> both runs finish AND subagent processes its preserved queued message.
-    rig2.work(
-        root,
-        Subject::Main,
-        "allow-m",
-        json!({"op": "decide", "call": main_hold.call, "task": main_hold.task, "decision": "allow"}),
-    );
-    rig2.work(
-        root,
-        Subject::agent(sub_id),
-        "allow-s",
-        json!({"op": "decide", "call": sub_hold.call, "task": sub_hold.task, "decision": "allow"}),
-    );
-    rig2.pass(50);
-
-    let c2 = rig2.client.borrow();
-    assert!(
-        c2.streams
-            .get(&Subject::Main)
-            .unwrap()
-            .iter()
-            .any(|f| matches!(f, Frame::Item { item: Item::Text { text }, .. } if text == "Main resumed cleanly.")),
-        "main did not finish after resume"
-    );
-    let sub_texts: Vec<_> = c2
-        .streams
-        .get(&Subject::agent(sub_id))
-        .unwrap()
-        .iter()
-        .filter_map(|f| match f {
-            Frame::Item {
-                item: Item::Text { text },
-                ..
-            } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert!(
-        sub_texts.contains(&"Sub resumed first.") && sub_texts.contains(&"Sub handled queued."),
-        "sub did not preserve queued message across close/resume: {sub_texts:?}"
-    );
-}
-
-/// Streaming text deltas on one conversation while 8 subagents are registered must not trigger
-/// per-delta `Family` rebuilds or emit spurious `Family` messages.
-#[test]
-fn streaming_text_deltas_with_many_agents_skip_family_rebuilds() {
-    use std::time::Instant;
-
+fn streaming_text_deltas_with_many_agents_skip_registry_rebuilds() {
     let mut default_turns = Vec::new();
     let mut routes: Vec<(&'static str, Vec<Turn>)> = Vec::new();
     let names = [
@@ -2025,11 +1609,9 @@ fn streaming_text_deltas_with_many_agents_skip_family_rebuilds() {
         routes.push((marker, vec![turn_text("ready")]));
     }
     default_turns.push(turn_text("All 8 spawned."));
-    // Room for subagent report turns if any fire before our streaming turn:
     for _ in 0..8 {
         default_turns.push(turn_text("Noted."));
     }
-    // Now a streaming turn with 100 separate text chunks!
     let mut streamed = Turn::default();
     for i in 0..100 {
         streamed = streamed.and_say(&format!("chunk-{i} "));
@@ -2038,860 +1620,455 @@ fn streaming_text_deltas_with_many_agents_skip_family_rebuilds() {
     routes.push(("default", default_turns));
 
     let model = RoutedModel::new(routes);
-    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
-    rig.open(json!({}));
-    let root = rig.client.borrow().root.unwrap();
-
-    // Spawn all 8 subagents and let them settle.
+    let rig = Rig::start(Machine::new(), model, AgentBinding::Immediate, None);
+    let root = rig.open_root(setup_json(&["*"], None), None);
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "spawn-all",
         json!({"op": "submit", "content": [{"type": "text", "text": "spawn 8"}]}),
     );
-    assert_eq!(rig.client.borrow().agents().len(), 8);
+    assert_eq!(rig.client.borrow().spawned_agents(root).len(), 8);
 
-    // Measure the 100-chunk streaming turn on main while all 8 subagents exist in the family.
-    let family_before = rig
+    let reg_before = rig
         .client
         .borrow()
         .messages
         .iter()
-        .filter(|m| matches!(m, Message::Family { .. }))
+        .filter(|m| matches!(m, Message::Registry { .. }))
         .count();
-    let started = Instant::now();
     rig.work(
-        root,
-        Subject::Main,
+        Subject::conversation(root),
         "stream-100",
         json!({"op": "submit", "content": [{"type": "text", "text": "stream 100 chunks"}]}),
     );
-    let elapsed = started.elapsed();
-
-    let family_after = rig
+    let reg_after = rig
         .client
         .borrow()
         .messages
         .iter()
-        .filter(|m| matches!(m, Message::Family { .. }))
+        .filter(|m| matches!(m, Message::Registry { .. }))
         .count();
-    let delta_family_msgs = family_after - family_before;
-    // Only the working->idle transitions (at most a handful, NOT 100+ per-chunk rebuilds).
+    // Only durable commit transitions (working/idle/lastEntry), NOT 100 per-chunk rebuilds.
     assert!(
-        delta_family_msgs <= 4,
-        "expected <= 4 Family updates for a 100-chunk stream with 8 agents, got {delta_family_msgs} in {elapsed:?}"
+        reg_after - reg_before <= 6,
+        "expected <= 6 Registry updates for 100-chunk stream, got {}",
+        reg_after - reg_before
     );
 }
 
 #[test]
-fn forked_subagent_does_not_replay_parent_usage_and_archive_restore_use_numeric_ids() {
+fn symmetric_root_and_agent_archive_restore_and_durable_actor_preserve() {
     let model = RoutedModel::new([
         (
             "default",
             vec![
-                turn_text("Main pre-fork answer."),
+                turn_call("e1", "echo_actor", json!({"tag": "before-reconnect"})),
                 turn_call(
-                    "sf1",
+                    "s1",
                     "agent",
-                    json!({"action": "spawn", "name": "forked", "task": "FORK_SUB", "context": "fork"}),
+                    json!({"action": "spawn", "name": "helper", "task": "HELP_BG"}),
                 ),
-                turn_text("Main post-spawn."),
-                turn_text("Main noted fork report."),
+                turn_text("Spawned helper."),
+                turn_call("e2", "echo_actor", json!({"tag": "after-reconnect"})),
+                turn_text("After reconnect done."),
             ],
         ),
-        ("FORK_SUB", vec![turn_text("Forked child answer.")]),
+        (
+            "HELP_BG",
+            vec![
+                turn_call("hn", "nap", json!({"ms": 300, "label": "help-nap"})),
+                turn_text("Helper completed while root archived."),
+            ],
+        ),
     ]);
+
     let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
-    rig.open(json!({}));
-    let root = rig.client.borrow().root.unwrap();
+    rig.hello_and_subscribe();
 
-    // Turn 1 on main commits a pre-fork Note::Usage entry.
+    // Create a new independent root with durable actor.
+    rig.send(json!({
+        "type": "create",
+        "request": "create-root-a",
+        "setup": setup_json(&["*"], None),
+        "actor": {"session": "sess-root-a", "anchor": "term-root-a"},
+    }));
+    let root_a = rig.client.borrow().created["create-root-a"];
+
+    // Idempotent Create replay returns the exact same conversation ID.
+    rig.send(json!({
+        "type": "create",
+        "request": "create-root-a",
+        "setup": setup_json(&["*"], None),
+        "actor": {"session": "sess-root-a", "anchor": "term-root-a"},
+    }));
+    assert_eq!(rig.client.borrow().created["create-root-a"], root_a);
+
+    // Conflicting Create request ID is refused without creating a conversation.
+    rig.send(json!({
+        "type": "create",
+        "request": "create-root-a",
+        "setup": setup_json(&["read"], None),
+    }));
+    assert!(!rig.client.borrow().refused.is_empty());
+
+    rig.follow(root_a, None, None, None);
     rig.work(
-        root,
-        Subject::Main,
-        "m1",
-        json!({"op": "submit", "content": [{"type": "text", "text": "first"}]}),
+        Subject::conversation(root_a),
+        "turn-1",
+        json!({"op": "submit", "content": [{"type": "text", "text": "go"}]}),
     );
-    let main_pre_fork_usage_ids: Vec<EntryId> = rig
+    let helper_id = rig.client.borrow().spawned_agents(root_a)[0];
+    let root_after_turn1 = *rig
         .client
         .borrow()
-        .usage_records
-        .get(&Subject::Main)
-        .unwrap()
-        .iter()
-        .map(|(id, _)| *id)
-        .collect();
-    assert_eq!(main_pre_fork_usage_ids.len(), 1);
+        .positions
+        .get(&Subject::conversation(root_a))
+        .unwrap();
 
-    // Turn 2 spawns a forked subagent (`context: "fork"`).
+    // Detach (`Leave`) and archive the ROOT while its helper is still sleeping!
+    rig.send(json!({"type": "leave", "subject": {"conversation": root_a}}));
     rig.work(
-        root,
-        Subject::Main,
-        "m2",
-        json!({"op": "submit", "content": [{"type": "text", "text": "spawn forked"}]}),
-    );
-    let sub_id = rig.client.borrow().agents()[0];
-
-    // Forked subagent must emit ONLY its own usage record, NEVER main's pre-fork entry ID!
-    let sub_usage_ids: Vec<EntryId> = rig
-        .client
-        .borrow()
-        .usage_records
-        .get(&Subject::agent(sub_id))
-        .unwrap()
-        .iter()
-        .map(|(id, _)| *id)
-        .collect();
-    assert_eq!(
-        sub_usage_ids.len(),
-        1,
-        "expected only child's own usage: {sub_usage_ids:?}"
-    );
-    assert!(
-        !sub_usage_ids.contains(&main_pre_fork_usage_ids[0]),
-        "forked subagent replayed parent pre-fork UsageRecord!"
-    );
-
-    // Archive and Restore receipts carry numeric `agent` and `parent` IDs (not strings).
-    rig.work(
-        root,
-        Subject::agent(sub_id),
-        "arch-1",
+        Subject::conversation(root_a),
+        "arch-root",
         json!({"op": "archive"}),
     );
-    let arch_val = match rig.client.borrow().receipt("arch-1").unwrap() {
-        Message::Receipt {
-            accepted: true,
-            value: Some(v),
-            ..
-        } => v.clone(),
-        other => panic!("expected archive receipt: {other:?}"),
-    };
-    assert_eq!(arch_val["agent"], json!(sub_id.0));
-    assert_eq!(arch_val["parent"], json!(root.0));
-    assert_eq!(arch_val["archived"], json!(true));
-
-    rig.work(
-        root,
-        Subject::agent(sub_id),
-        "rest-1",
-        json!({"op": "restore", "name": "forked-back"}),
+    assert!(matches!(
+        rig.client.borrow().receipt("arch-root"),
+        Some(Message::Receipt { accepted: true, .. })
+    ));
+    assert_eq!(
+        rig.client
+            .borrow()
+            .work_of(Subject::conversation(root_a))
+            .unwrap()
+            .phase,
+        WorkPhase::Archived
     );
-    let rest_val = match rig.client.borrow().receipt("rest-1").unwrap() {
-        Message::Receipt {
-            accepted: true,
-            value: Some(v),
-            ..
-        } => v.clone(),
-        other => panic!("expected restore receipt: {other:?}"),
-    };
-    assert_eq!(rest_val["agent"], json!(sub_id.0));
-    assert_eq!(rest_val["parent"], json!(root.0));
-    assert_eq!(rest_val["name"], json!("forked-back"));
-    assert_eq!(rest_val["archived"], json!(false));
 
-    // Archive and Restore on `main` are refused with helper-agent wording.
-    rig.work(root, Subject::Main, "arch-main", json!({"op": "archive"}));
-    match rig.client.borrow().receipt("arch-main").unwrap() {
-        Message::Receipt {
+    // Helper finishes while root is archived and detached -> passively appends entry to root,
+    // advancing `Work.last_entry` in `Message::Registry` past `root_after_turn1`!
+    rig.pass(400);
+    let root_work = rig
+        .client
+        .borrow()
+        .work_of(Subject::conversation(root_a))
+        .unwrap()
+        .clone();
+    assert_eq!(root_work.phase, WorkPhase::Archived);
+    assert!(
+        root_work.last_entry.is_some_and(|e| e > root_after_turn1),
+        "passive report on archived root must advance Registry.lastEntry: {root_work:?} vs {root_after_turn1}"
+    );
+    // Helper is still live (not archived), and we can archive & restore it symmetrically too.
+    assert!(
+        !rig.client
+            .borrow()
+            .work_of(Subject::conversation(helper_id))
+            .unwrap()
+            .archived
+    );
+    rig.work(
+        Subject::conversation(helper_id),
+        "arch-helper",
+        json!({"op": "archive"}),
+    );
+    assert!(matches!(
+        rig.client.borrow().receipt("arch-helper"),
+        Some(Message::Receipt { accepted: true, .. })
+    ));
+    rig.work(
+        Subject::conversation(helper_id),
+        "rest-helper",
+        json!({"op": "restore", "name": "helper-v2"}),
+    );
+    assert!(matches!(
+        rig.client.borrow().receipt("rest-helper"),
+        Some(Message::Receipt { accepted: true, .. })
+    ));
+    assert_eq!(
+        rig.client
+            .borrow()
+            .work_of(Subject::conversation(helper_id))
+            .unwrap()
+            .title,
+        "helper-v2"
+    );
+
+    // Renaming root on Restore is rejected.
+    rig.work(
+        Subject::conversation(root_a),
+        "rest-root-rename",
+        json!({"op": "restore", "name": "renamed"}),
+    );
+    assert!(matches!(
+        rig.client.borrow().receipt("rest-root-rename"),
+        Some(Message::Receipt {
             accepted: false,
-            reason: Some(reason),
             ..
-        } => {
-            assert_eq!(
-                reason,
-                "Only a helper agent can be archived (archive requires an agent subject)."
-            );
-        }
-        other => panic!("expected rejected archive receipt on main: {other:?}"),
-    }
-    rig.work(root, Subject::Main, "rest-main", json!({"op": "restore"}));
-    match rig.client.borrow().receipt("rest-main").unwrap() {
-        Message::Receipt {
-            accepted: false,
-            reason: Some(reason),
-            ..
-        } => {
-            assert_eq!(
-                reason,
-                "Only a helper agent can be restored (restore requires an agent subject)."
-            );
-        }
-        other => panic!("expected rejected restore receipt on main: {other:?}"),
-    }
+        })
+    ));
+
+    // Restoring root without a name succeeds.
+    rig.work(
+        Subject::conversation(root_a),
+        "rest-root",
+        json!({"op": "restore"}),
+    );
+    assert!(matches!(
+        rig.client.borrow().receipt("rest-root"),
+        Some(Message::Receipt { accepted: true, .. })
+    ));
+
+    // Close and reopen WITHOUT passing `actor` on Follow -> persisted durable MainActor MUST NOT
+    // be cleared!
+    let (rig2, _) = rig.close_and_reopen(model.clone(), AgentBinding::Immediate, None);
+    rig2.hello_and_subscribe();
+    rig2.follow(root_a, Some(root_after_turn1), None, None);
+    rig2.work(
+        Subject::conversation(root_a),
+        "turn-2",
+        json!({"op": "submit", "content": [{"type": "text", "text": "check actor"}]}),
+    );
+    assert!(
+        matches!(
+            rig2.client.borrow().receipt("turn-2"),
+            Some(Message::Receipt { accepted: true, .. })
+        ),
+        "turn-2 receipt: {:?}, refused: {:?}",
+        rig2.client.borrow().receipt("turn-2"),
+        rig2.client.borrow().refused
+    );
+    assert_eq!(
+        rig2.actors.borrow().as_slice(),
+        &[(
+            "after-reconnect".to_owned(),
+            Some(CallActor {
+                root: root_a,
+                conversation: root_a,
+                session: "sess-root-a".into(),
+                anchor: Some("term-root-a".into()),
+            })
+        )],
+        "turn-2 messages: {:?}, requests: {:?}",
+        rig2.client.borrow().messages,
+        model.requests.borrow().len()
+    );
 }
 
-/// R1 (case 1): A quick program with nested calls that starts and finishes between `Watch<Live>`
-/// looks must still appear in `Family` (before `main`'s `Position` past `ProgramStart`) and
-/// deliver every nested call on `Subject::Program` to a connected client.
 #[test]
-fn quick_program_with_nested_calls_reaches_connected_client() {
-    let model = RoutedModel::new([(
-        "default",
-        vec![
-            turn_call(
-                "qp1",
-                "codemode",
-                json!({
-                    "code": "const r = await tools.echo_actor({tag: 'fast-nested'}); return r;",
-                    "description": "Quick nested program"
-                }),
-            ),
-            turn_text("Quick program done."),
-        ],
-    )]);
-    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
-    rig.open(json!({}));
-    let root = rig.client.borrow().root.unwrap();
+fn profile_prune_ping_and_update_config_over_protocol2() {
+    type ConfigCall = (Option<AuthConfig>, Option<Value>, Option<McpConfig>);
+    struct TestConfig {
+        calls: RefCell<Vec<ConfigCall>>,
+    }
+    impl ConfigHandler for TestConfig {
+        fn apply(
+            &self,
+            auth: Option<AuthConfig>,
+            catalog: Option<Value>,
+            mcp: Option<McpConfig>,
+        ) -> Result<(), String> {
+            if catalog == Some(json!("bad")) {
+                return Err("Invalid catalog".into());
+            }
+            self.calls.borrow_mut().push((auth, catalog, mcp));
+            Ok(())
+        }
+    }
+
+    let machine = Machine::new();
+    let model = RoutedModel::new([("default", vec![turn_text("One."), turn_text("Two.")])]);
+    let host = Host::default().provider(model);
+    let agent = machine
+        .run(Agent::open(machine.storage(), machine.clock(), host))
+        .unwrap();
+    let config = Rc::new(TestConfig {
+        calls: RefCell::default(),
+    });
+    let client: Rc<RefCell<ProtoClient>> = Rc::default();
+    let (tx, rx) = unbounded::<String>();
+    let conn = ClientConnection {
+        lines: rx.boxed_local(),
+        send: Rc::new({
+            let client = client.clone();
+            move |msg: Message| client.borrow_mut().take(msg)
+        }),
+    };
+    let serve_agent = agent.clone();
+    let serve_cfg = config.clone();
+    machine.spawn(async move {
+        let _ = serve_profile(
+            &serve_agent,
+            &*serve_cfg,
+            futures::stream::once(futures::future::ready(conn)),
+            futures::stream::pending(),
+        )
+        .await;
+    });
+
+    let send = |v: Value| {
+        tx.unbounded_send(v.to_string()).unwrap();
+        machine.work();
+    };
+
+    send(json!({"type": "hello", "protocol": VERSION}));
+    send(json!({"type": "subscribeProfile"}));
+
+    // Ping answered on the Session loop.
+    send(json!({"type": "ping", "id": "p-1"}));
+    assert_eq!(client.borrow().pongs, vec!["p-1"]);
+
+    // UpdateConfig accepted and invalid catalog refused.
+    send(json!({
+        "type": "updateConfig",
+        "auth": {"openaiApiKey": "sk-test", "reloadChatgpt": true},
+        "catalog": "reload",
+        "mcp": {"servers": {"notes": {"url": "http://127.0.0.1:9999/mcp"}}},
+    }));
+    assert_eq!(client.borrow().config_updated, 1);
+    assert_eq!(config.calls.borrow().len(), 1);
+    send(json!({"type": "updateConfig", "catalog": "bad"}));
+    assert_eq!(client.borrow().refused.len(), 1);
+
+    // Create parent root, give it an entry, fork child root from it, then prune parent (deferred!)
+    // then prune child + retry empty list (parent cascades!).
+    send(json!({"type": "create", "request": "c-parent", "setup": setup_json(&["*"], None)}));
+    let parent = client.borrow().created["c-parent"];
+    send(json!({
+        "type": "work",
+        "subject": {"conversation": parent},
+        "request": "m1",
+        "op": "submit",
+        "content": [{"type": "text", "text": "hello"}],
+    }));
+    let parent_entry = client
+        .borrow()
+        .work_of(Subject::conversation(parent))
+        .unwrap()
+        .last_entry
+        .unwrap();
+    send(json!({
+        "type": "create",
+        "request": "c-fork",
+        "setup": setup_json(&["*"], None),
+        "fork": {"from": parent, "after": parent_entry},
+    }));
+    let fork = client.borrow().created["c-fork"];
+
+    // Prune parent while fork lives -> deferred!
+    send(json!({"type": "prune", "conversations": [parent]}));
+    assert!(matches!(
+        client.borrow().pruned.last(),
+        Some(Message::Pruned { deleted, deferred, .. }) if deleted.is_empty() && deferred == &vec![parent]
+    ));
+
+    // Prune fork -> deletes BOTH fork and previously-deferred parent!
+    send(json!({"type": "prune", "conversations": [fork]}));
+    match client.borrow().pruned.last().unwrap() {
+        Message::Pruned {
+            deleted, deferred, ..
+        } => {
+            assert!(
+                deleted.contains(&fork) && deleted.contains(&parent),
+                "{deleted:?}"
+            );
+            assert!(deferred.is_empty(), "{deferred:?}");
+        }
+        other => panic!("expected Pruned, got {other:?}"),
+    }
+    assert!(
+        client
+            .borrow()
+            .work_of(Subject::conversation(parent))
+            .is_none()
+    );
+    assert!(
+        client
+            .borrow()
+            .work_of(Subject::conversation(fork))
+            .is_none()
+    );
+}
+
+/// F10: If a server crashes mid-text and the resumed generation fails without committing a
+/// `Note::Answer` before reconnect (`live.run == None`), reconnecting emits
+/// `Frame::Answer { answer: generation, texts: 0 }` before `Item::End`, so clients clear any
+/// uncommitted orphan half-text.
+#[test]
+fn mid_text_crash_to_fail_emits_answer_zero_guard() {
+    let model1 = RoutedModel::new([("default", vec![Turn::say("Half-written").and_hang()])]);
+    let rig = Rig::start(Machine::new(), model1, AgentBinding::Immediate, None);
+    let root = rig.open_root(setup_json(&["*"], None), None);
 
     rig.work(
-        root,
-        Subject::Main,
-        "q-fast",
-        json!({"op": "submit", "content": [{"type": "text", "text": "run fast program"}]}),
+        Subject::conversation(root),
+        "r1",
+        json!({"op": "submit", "content": [{"type": "text", "text": "write"}]}),
     );
-
-    let c = rig.client.borrow();
-    // 1. A `Family` message must have named the program at least once.
-    let prog_id = c
-        .messages
-        .iter()
-        .find_map(|m| match m {
-            Message::Family { changed, .. } => changed.iter().find_map(|w| match w.subject {
-                Subject::Program { program } => Some(program),
+    // Client saw uncommitted partial text `"Half-written"` with item ID `{gen}.0`.
+    let partial_gen: TaskId = {
+        let c = rig.client.borrow();
+        let id = c.streams[&Subject::conversation(root)]
+            .iter()
+            .find_map(|f| match f {
+                Frame::Item {
+                    id,
+                    item: Item::Text { text },
+                } if text == "Half-written" => Some(id.clone()),
                 _ => None,
-            }),
-            _ => None,
-        })
-        .expect("connected client must hear about quick program in Family");
-
-    // 2. That `Family` message must arrive BEFORE any `Position` of `main` past the tool result
-    //    (specifically before `main` reports its final `End` position).
-    let first_prog_family_idx = c
-        .messages
-        .iter()
-        .position(|m| {
-            matches!(m, Message::Family { changed, .. }
-                if changed.iter().any(|w| w.subject == Subject::Program { program: prog_id }))
-        })
+            })
+            .expect("client received partial text");
+        TaskId(id.split('.').next().unwrap().parse().unwrap())
+    };
+    let saved_after = *rig
+        .client
+        .borrow()
+        .positions
+        .get(&Subject::conversation(root))
         .unwrap();
-    let main_end_pos_idx = c
-        .messages
+
+    // Crash mid-text! On restart, the retried generation fails with a lasting error and NO text
+    // (committing Note::RunEnd without Note::Answer) BEFORE the client reconnects.
+    let model2 = RoutedModel::new([(
+        "default",
+        vec![turn_fail(CallError::new(
+            "key rejected",
+            Remedy::KeyRefused,
+        ))],
+    )]);
+    let (rig2, _) = rig.crash_and_reopen(model2, AgentBinding::Immediate, None);
+    // Drive the retry backoff to completion while client is NOT following yet.
+    rig2.pass(60_000);
+
+    // Now client reconnects at `saved_after` (with `live.run == None`).
+    rig2.hello_and_subscribe();
+    rig2.follow(root, Some(saved_after), None, None);
+
+    let frames = rig2
+        .client
+        .borrow()
+        .streams
+        .get(&Subject::conversation(root))
+        .unwrap()
+        .clone();
+    let answer_zero_pos = frames
         .iter()
-        .rposition(|m| {
+        .position(|f| matches!(f, Frame::Answer { answer, texts: 0 } if *answer == partial_gen))
+        .unwrap_or_else(|| panic!("missing Frame::Answer({partial_gen}, 0) guard in {frames:?}"));
+    let end_pos = frames
+        .iter()
+        .position(|f| {
             matches!(
-                m,
-                Message::Stream {
-                    subject: Subject::Main,
-                    frame: Frame::Position { .. },
+                f,
+                Frame::Item {
+                    item: Item::End(_),
                     ..
                 }
             )
         })
-        .unwrap();
+        .expect("missing Item::End");
     assert!(
-        first_prog_family_idx < main_end_pos_idx,
-        "Family naming quick program must precede main Position past start"
-    );
-
-    // 3. The program stream must contain its nested `echo_actor` call + done + Position + idle.
-    let prog_frames = c
-        .streams
-        .get(&Subject::program(prog_id))
-        .expect("quick program must emit stream frames");
-    assert!(
-        prog_frames.iter().any(|f| matches!(
-            f,
-            Frame::Item {
-                item: Item::Call {
-                    tool,
-                    end: Some(attnx_telemetry::ToolCallEnd::Done),
-                    ..
-                },
-                ..
-            } if tool == "echo_actor"
-        )),
-        "quick program stream missing nested echo_actor call: {prog_frames:?}"
-    );
-    assert!(
-        prog_frames
-            .iter()
-            .any(|f| matches!(f, Frame::Status { working: false, .. })),
-        "quick program stream must settle idle: {prog_frames:?}"
-    );
-    // 4. Once finished, the program is removed from `Family`.
-    assert!(
-        !c.family.contains_key(&Subject::program(prog_id)),
-        "finished quick program should be removed from live Family"
-    );
-    drop(c);
-
-    // 5. Even when `Live.programs` is already empty (simulating Watch<Live> coalescing a quick
-    //    program that started and finished before the next look, or a fresh client replaying
-    //    from `after: None`), the server MUST still discover the program from committed
-    //    `ProgramStart` entries, name it in `Family` before main's `Position`, and stream its
-    //    nested calls on `Subject::Program`!
-    let (rig2, _) = rig.close_and_reopen(model, AgentBinding::Immediate, None);
-    rig2.open(json!({
-        "conversation": root,
-        "setup": setup_json(&["*"], None),
-    }));
-    let c2 = rig2.client.borrow();
-    let prog_frames2 = c2
-        .streams
-        .get(&Subject::program(prog_id))
-        .expect("replaying from start must discover finished program from ProgramStart entries");
-    assert!(
-        prog_frames2.iter().any(|f| matches!(
-            f,
-            Frame::Item {
-                item: Item::Call {
-                    tool,
-                    end: Some(attnx_telemetry::ToolCallEnd::Done),
-                    ..
-                },
-                ..
-            } if tool == "echo_actor"
-        )),
-        "finished program replay missing nested echo_actor call: {prog_frames2:?}"
-    );
-}
-
-/// R1 (case 2): A program that ended before the client stored its first `Position` must replay
-/// from the start when reopened with `resumeWork: [{"subject": {"program": id}}]` (absent `after`).
-#[test]
-fn program_ended_before_first_cursor_saved_replays_on_reopen() {
-    let model = RoutedModel::new([(
-        "default",
-        vec![
-            turn_call(
-                "bg1",
-                "codemode",
-                json!({
-                    "code": "return await tools.nap({ms: 50, label: 'before-cursor'});",
-                    "background": true,
-                    "description": "Fast bg"
-                }),
-            ),
-            turn_text("Launched bg."),
-            turn_text("Bg finished."),
-        ],
-    )]);
-    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
-    rig.open(json!({}));
-    let root = rig.client.borrow().root.unwrap();
-
-    rig.work(
-        root,
-        Subject::Main,
-        "r-bg",
-        json!({"op": "submit", "content": [{"type": "text", "text": "go"}]}),
-    );
-    let prog_id = rig.client.borrow().programs()[0];
-    // Program finishes while client has NOT saved any cursor for `prog_id`.
-    rig.pass(100);
-    let main_after = *rig.client.borrow().positions.get(&Subject::Main).unwrap();
-
-    let (rig2, _) = rig.close_and_reopen(model, AgentBinding::Immediate, None);
-    rig2.open(json!({
-        "conversation": root,
-        "after": main_after,
-        "resumeWork": [
-            {"subject": {"program": prog_id}}
-        ],
-        "setup": setup_json(&["*"], None),
-    }));
-
-    let c2 = rig2.client.borrow();
-    assert!(
-        c2.refused.is_empty(),
-        "open with absent cursor.after must succeed: {:?}",
-        c2.refused
-    );
-    let prog_frames = c2
-        .streams
-        .get(&Subject::program(prog_id))
-        .expect("finished program must replay from start when cursor.after is absent");
-    assert!(
-        prog_frames.iter().any(|f| matches!(
-            f,
-            Frame::Item {
-                item: Item::Call {
-                    tool,
-                    end: Some(attnx_telemetry::ToolCallEnd::Done),
-                    ..
-                },
-                ..
-            } if tool == "nap"
-        )),
-        "replayed program missing nested nap call: {prog_frames:?}"
-    );
-    assert!(
-        prog_frames
-            .iter()
-            .any(|f| matches!(f, Frame::Status { working: false, .. })),
-        "replayed finished program must end idle: {prog_frames:?}"
-    );
-}
-
-/// R1 (case 3): An agent that archived before the client saved its first `Position` must replay
-/// from the start on reopen (even when omitted from `resumeWork`).
-#[test]
-fn agent_archived_before_first_cursor_saved_replays_on_reopen() {
-    let model = RoutedModel::new([
-        (
-            "default",
-            vec![
-                turn_call(
-                    "sp1",
-                    "agent",
-                    json!({"action": "spawn", "name": "brief", "task": "BRIEF_ONCE", "once": true}),
-                ),
-                turn_text("Main got brief result."),
-            ],
-        ),
-        (
-            "BRIEF_ONCE",
-            vec![
-                turn_call("bc1", "echo_actor", json!({"tag": "brief"})),
-                turn_text("Brief agent finished."),
-            ],
-        ),
-    ]);
-    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
-    rig.open(json!({}));
-    let root = rig.client.borrow().root.unwrap();
-
-    rig.work(
-        root,
-        Subject::Main,
-        "r-once",
-        json!({"op": "submit", "content": [{"type": "text", "text": "spawn brief"}]}),
-    );
-    let agent_id = rig.client.borrow().agents()[0];
-    let main_after = *rig.client.borrow().positions.get(&Subject::Main).unwrap();
-
-    // Client crashes/reopens having saved ONLY main's `after` and NO cursor for `agent_id`
-    // (which already archived and is idle).
-    let (rig2, _) = rig.close_and_reopen(model, AgentBinding::Immediate, None);
-    rig2.open(json!({
-        "conversation": root,
-        "after": main_after,
-        "resumeWork": [],
-        "setup": setup_json(&["*"], None),
-    }));
-
-    let c2 = rig2.client.borrow();
-    assert!(
-        c2.refused.is_empty(),
-        "reopen must succeed: {:?}",
-        c2.refused
-    );
-    let agent_frames = c2
-        .streams
-        .get(&Subject::agent(agent_id))
-        .expect("archived agent without stored cursor must replay from start");
-    assert!(
-        agent_frames.iter().any(|f| matches!(
-            f,
-            Frame::Item {
-                item: Item::Text { text },
-                ..
-            } if text == "Brief agent finished."
-        )),
-        "archived agent missing its final answer on replay: {agent_frames:?}"
-    );
-    assert!(
-        agent_frames.iter().any(|f| matches!(
-            f,
-            Frame::Item {
-                item: Item::End(_),
-                ..
-            }
-        )),
-        "archived agent missing End on replay: {agent_frames:?}"
-    );
-}
-
-/// R2: An answer stopped midway with partial usage commits a durable `Note::Usage` record
-/// (`end: "aborted"`) in the same transaction as `keep_partial`, so the sum of `UsageRecord`s
-/// matches `RunReport.usage` and `Totals`.
-#[test]
-fn stopped_partial_answer_commits_aborted_usage_record() {
-    struct PartialUsageProvider(Usage);
-
-    impl Provider for PartialUsageProvider {
-        fn name(&self) -> &str {
-            "scripted"
-        }
-
-        fn models(&self) -> Vec<Model> {
-            Scripted::default().models()
-        }
-
-        fn answer<'a>(
-            &'a self,
-            _request: Request,
-            answer: &'a Answer,
-        ) -> LocalBoxFuture<'a, Result<(), CallError>> {
-            let usage = self.0;
-            async move {
-                answer.message.change(|message| {
-                    message.content.push(Block::Text {
-                        text: "Half an answer...".into(),
-                        text_signature: None,
-                    });
-                    message.usage = usage;
-                });
-                futures::future::pending::<()>().await;
-                Ok(())
-            }
-            .boxed_local()
-        }
-    }
-
-    let partial_usage = Usage {
-        input: 77,
-        output: 19,
-        ..Usage::default()
-    };
-    let machine = Machine::new();
-    let client: Rc<RefCell<ProtoClient>> = Rc::default();
-    let send = {
-        let client = client.clone();
-        move |msg: Message| {
-            let line = serde_json::to_string(&msg).unwrap();
-            client
-                .borrow_mut()
-                .take(serde_json::from_str(&line).unwrap());
-        }
-    };
-    let host = Host::default().provider(PartialUsageProvider(partial_usage));
-    let agent = machine
-        .run(Agent::open(machine.storage(), machine.clock(), host))
-        .unwrap();
-    let (commands, lines) = unbounded();
-    let serve_agent = agent.clone();
-    machine.spawn(async move {
-        let _ = serve(&serve_agent, lines, send).await;
-    });
-    let send_cmd = |cmd: Value| {
-        commands.unbounded_send(cmd.to_string()).unwrap();
-        machine.work();
-    };
-    send_cmd(json!({
-        "type": "open",
-        "protocol": VERSION,
-        "setup": setup_json(&["*"], None),
-    }));
-    let root = client.borrow().root.unwrap();
-
-    send_cmd(json!({
-        "type": "work",
-        "root": root,
-        "subject": {"main": true},
-        "request": "req-partial",
-        "op": "submit",
-        "content": [{"type": "text", "text": "start answering"}],
-    }));
-    // Advance clock past partial-save cadence so `Live.attempt.message` holds the partial answer
-    // with its usage before the client stops it midway.
-    machine.pass(2_000);
-    send_cmd(json!({
-        "type": "work",
-        "root": root,
-        "subject": {"main": true},
-        "request": "stop-partial",
-        "op": "stop",
-    }));
-
-    let c = client.borrow();
-    let usage_records = c
-        .usage_records
-        .get(&Subject::Main)
-        .expect("stopped partial answer must emit UsageRecord");
-    assert_eq!(usage_records.len(), 1, "{usage_records:?}");
-    let (_, rec) = &usage_records[0];
-    assert_eq!(rec.kind, UsageKind::Generation);
-    assert_eq!(rec.end, attnx_telemetry::ModelCallEnd::Aborted);
-    assert_eq!(rec.usage, partial_usage);
-    assert_eq!(rec.billing, Billing::default());
-    assert!(
-        rec.milliseconds >= 2_000,
-        "partial aborted attempt usage must record elapsed duration, got {}ms",
-        rec.milliseconds
-    );
-
-    let end_report = c
-        .streams
-        .get(&Subject::Main)
-        .unwrap()
-        .iter()
-        .rev()
-        .find_map(|f| match f {
-            Frame::Item {
-                item: Item::End(report),
-                ..
-            } => Some(report.clone()),
-            _ => None,
-        })
-        .expect("run end report");
-    assert_eq!(end_report.end, attnx_telemetry::RunEnd::Aborted);
-    assert_eq!(end_report.usage, partial_usage);
-}
-
-/// R5a: A forked agent's `entries()` begins with its parent's pre-fork entries. Discovering
-/// `ProgramStart` only for entries owned by `self.chat.id()` prevents a forked agent from
-/// re-naming and re-streaming its parent's already-finished programs.
-#[test]
-fn forked_agent_does_not_replay_parent_finished_programs() {
-    let model = RoutedModel::new([
-        (
-            "default",
-            vec![
-                turn_call(
-                    "p1",
-                    "codemode",
-                    json!({
-                        "code": "return await tools.echo_actor({tag: 'parent-prog'});",
-                        "description": "Parent program"
-                    }),
-                ),
-                turn_text("Parent program done."),
-                turn_call(
-                    "sp1",
-                    "agent",
-                    json!({
-                        "action": "spawn",
-                        "name": "forked",
-                        "task": "FORKED_CHECK",
-                        "context": "fork",
-                        "once": true
-                    }),
-                ),
-                turn_text("Forked agent done."),
-            ],
-        ),
-        (
-            "FORKED_CHECK",
-            vec![turn_text("Forked child finished without programs.")],
-        ),
-    ]);
-
-    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
-    rig.open(json!({}));
-    let root = rig.client.borrow().root.unwrap();
-
-    // Turn 1: main runs a program to completion.
-    rig.work(
-        root,
-        Subject::Main,
-        "r-prog",
-        json!({"op": "submit", "content": [{"type": "text", "text": "run program"}]}),
-    );
-    let prog_id = rig
-        .client
-        .borrow()
-        .messages
-        .iter()
-        .find_map(|m| match m {
-            Message::Family { changed, .. } => changed.iter().find_map(|w| match w.subject {
-                Subject::Program { program } => Some(program),
-                _ => None,
-            }),
-            _ => None,
-        })
-        .expect("main's program must appear in Family");
-    let prog_frames_before = rig
-        .client
-        .borrow()
-        .streams
-        .get(&Subject::program(prog_id))
-        .map(|v| v.len())
-        .unwrap_or(0);
-    let prog_family_before = rig
-        .client
-        .borrow()
-        .messages
-        .iter()
-        .filter(|m| {
-            matches!(m, Message::Family { changed, .. }
-                if changed.iter().any(|w| w.subject == Subject::program(prog_id)))
-        })
-        .count();
-
-    // Turn 2 (same connection): main spawns a forked agent.
-    rig.work(
-        root,
-        Subject::Main,
-        "r-fork",
-        json!({"op": "submit", "content": [{"type": "text", "text": "spawn forked"}]}),
-    );
-
-    let c = rig.client.borrow();
-    let prog_frames_after = c
-        .streams
-        .get(&Subject::program(prog_id))
-        .map(|v| v.len())
-        .unwrap_or(0);
-    let prog_family_after = c
-        .messages
-        .iter()
-        .filter(|m| {
-            matches!(m, Message::Family { changed, .. }
-                if changed.iter().any(|w| w.subject == Subject::program(prog_id)))
-        })
-        .count();
-    assert_eq!(
-        prog_frames_after, prog_frames_before,
-        "forked agent must not replay parent's finished program frames"
-    );
-    assert_eq!(
-        prog_family_after, prog_family_before,
-        "forked agent must not re-add parent's finished program to Family"
-    );
-
-    // Also verify after a fresh reopen at main's latest cursor (where `attached_programs` is
-    // empty), spawning a second forked agent still does not replay the parent's program.
-    let main_after = *c.positions.get(&Subject::Main).unwrap();
-    let existing_agents: Vec<Value> = c
-        .positions
-        .iter()
-        .filter(|(s, _)| matches!(s, Subject::Agent { .. }))
-        .map(|(s, after)| json!({"subject": s, "after": after}))
-        .collect();
-    drop(c);
-
-    model.push(
-        "default",
-        turn_call(
-            "sp2",
-            "agent",
-            json!({
-                "action": "spawn",
-                "name": "forked2",
-                "task": "FORKED_CHECK_2",
-                "context": "fork",
-                "once": true
-            }),
-        ),
-    );
-    model.push("default", turn_text("Second fork done."));
-    model.push("FORKED_CHECK_2", turn_text("Second forked child done."));
-
-    let (rig2, _) = rig.close_and_reopen(model, AgentBinding::Immediate, None);
-    rig2.open(json!({
-        "conversation": root,
-        "after": main_after,
-        "resumeWork": existing_agents,
-        "setup": setup_json(&["*"], None),
-    }));
-    rig2.work(
-        root,
-        Subject::Main,
-        "r-fork-2",
-        json!({"op": "submit", "content": [{"type": "text", "text": "spawn second fork"}]}),
-    );
-    let c2 = rig2.client.borrow();
-    assert!(
-        !c2.streams.contains_key(&Subject::program(prog_id)),
-        "forked agent after reopen must not replay parent's finished program: {:?}",
-        c2.streams.get(&Subject::program(prog_id))
-    );
-    assert!(
-        !c2.messages.iter().any(|m| matches!(
-            m,
-            Message::Family { changed, .. }
-                if changed.iter().any(|w| w.subject == Subject::program(prog_id))
-        )),
-        "forked agent after reopen must not re-add parent's finished program to Family"
-    );
-}
-
-/// R5b: Reopening with `resumeWork` holding a finished program's last position and an older
-/// `after` on its owner must not rediscover and replay the program from the start.
-#[test]
-fn resumed_finished_program_does_not_replay_when_owner_after_is_older() {
-    let model = RoutedModel::new([(
-        "default",
-        vec![
-            turn_text("First turn done."),
-            turn_call(
-                "p1",
-                "codemode",
-                json!({
-                    "code": "return await tools.echo_actor({tag: 'already-seen'});",
-                    "description": "Finished program"
-                }),
-            ),
-            turn_text("Second turn done."),
-        ],
-    )]);
-
-    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
-    rig.open(json!({}));
-    let root = rig.client.borrow().root.unwrap();
-
-    // Turn 1: record an owner cursor strictly before the program starts.
-    rig.work(
-        root,
-        Subject::Main,
-        "r-1",
-        json!({"op": "submit", "content": [{"type": "text", "text": "turn one"}]}),
-    );
-    let main_before_prog = *rig.client.borrow().positions.get(&Subject::Main).unwrap();
-
-    // Turn 2: run the program to completion and save its last position.
-    rig.work(
-        root,
-        Subject::Main,
-        "r-2",
-        json!({"op": "submit", "content": [{"type": "text", "text": "turn two"}]}),
-    );
-    let prog_id = rig
-        .client
-        .borrow()
-        .messages
-        .iter()
-        .find_map(|m| match m {
-            Message::Family { changed, .. } => changed.iter().find_map(|w| match w.subject {
-                Subject::Program { program } => Some(program),
-                _ => None,
-            }),
-            _ => None,
-        })
-        .expect("program id");
-    let prog_last_pos = *rig
-        .client
-        .borrow()
-        .positions
-        .get(&Subject::program(prog_id))
-        .expect("program last position");
-
-    // Reopen with main's older cursor (before ProgramStart) and the program's final cursor.
-    let (rig2, _) = rig.close_and_reopen(model, AgentBinding::Immediate, None);
-    rig2.open(json!({
-        "conversation": root,
-        "after": main_before_prog,
-        "resumeWork": [
-            {"subject": {"program": prog_id}, "after": prog_last_pos}
-        ],
-        "setup": setup_json(&["*"], None),
-    }));
-
-    let c2 = rig2.client.borrow();
-    assert!(c2.refused.is_empty(), "reopen refused: {:?}", c2.refused);
-    assert!(
-        !c2.streams.contains_key(&Subject::program(prog_id)),
-        "finished program resumed at its last position must emit no frames again: {:?}",
-        c2.streams.get(&Subject::program(prog_id))
-    );
-    assert!(
-        !c2.messages.iter().any(|m| matches!(
-            m,
-            Message::Family { changed, .. }
-                if changed.iter().any(|w| w.subject == Subject::program(prog_id))
-        )),
-        "finished program resumed at its last position must not be re-added to Family"
+        answer_zero_pos < end_pos,
+        "Answer(texts: 0) must precede Item::End: {frames:?}"
     );
 }

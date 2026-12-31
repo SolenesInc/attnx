@@ -593,7 +593,7 @@ impl Task for ToolTask {
                     return self.run_agent(run, &asked).await;
                 }
                 enter(run, SlotStatus::Running, Step::Go(At::Execute { calls: 0 })).await?;
-                self.execute(run, &asked, &**tool).await
+                self.execute(run, &asked, &*tool).await
             }
             At::Decide => match run.signal(Decision::KEY).await? {
                 Some(Signalled::Value(Decision::Allow)) => {
@@ -611,7 +611,7 @@ impl Task for ToolTask {
                         return self.run_agent(run, &asked).await;
                     }
                     enter(run, SlotStatus::Running, Step::Go(At::Execute { calls: 0 })).await?;
-                    self.execute(run, &asked, &**tool).await
+                    self.execute(run, &asked, &*tool).await
                 }
                 Some(Signalled::Value(Decision::Refuse { words })) => {
                     let end = ToolCallEnd::Refused;
@@ -957,7 +957,7 @@ impl ToolTask {
             agents::is_tool_allowed(run.session(), &self.0, run.conversation(), &asked.name)
                 .await?;
         match self.0.tool_named(&asked.name).filter(|_| allowed) {
-            Some(tool) if tool.can_repeat() => self.execute(run, asked, &**tool).await,
+            Some(tool) if tool.can_repeat() => self.execute(run, asked, &*tool).await,
             _ => {
                 stop_calls_of(run).await?;
                 self.cut_off(run, asked, ToolCallEnd::Interrupted).await

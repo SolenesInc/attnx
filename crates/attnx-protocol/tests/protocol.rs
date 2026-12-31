@@ -54,18 +54,31 @@ struct Client {
 }
 
 impl Client {
+    fn main_subject(&self) -> Subject {
+        let id = if self.root == 0 { 1 } else { self.root };
+        Subject::conversation(attnx_kernel::ConversationId(id))
+    }
+
     fn take(&mut self, message: Message) {
+        let main_sub = self.main_subject();
         match message {
             Message::Event { .. } => {}
-            Message::Opened { conversation, .. } => {
-                self.root = conversation.0;
-                self.types.push("opened".into());
+            Message::Ready { .. } => {
+                self.types.push("ready".into());
                 let v = json!(message);
                 if self.heard.last() != Some(&v) {
                     self.heard.push(v);
                 }
             }
-            Message::Family {
+            Message::Created { conversation, .. } => {
+                self.root = conversation.0;
+                self.types.push("created".into());
+                let v = json!(message);
+                if self.heard.last() != Some(&v) {
+                    self.heard.push(v);
+                }
+            }
+            Message::Registry {
                 full,
                 changed,
                 removed,
@@ -75,7 +88,7 @@ impl Client {
                     self.holds.clear();
                 }
                 for work in changed {
-                    if work.subject == Subject::Main {
+                    if work.subject == main_sub {
                         self.holds.clear();
                         for hold in work.holds {
                             self.holds.insert(hold.call, hold.task);
@@ -83,7 +96,7 @@ impl Client {
                     }
                 }
                 for sub in removed {
-                    if sub == Subject::Main {
+                    if sub == main_sub {
                         self.holds.clear();
                     }
                 }
@@ -97,11 +110,7 @@ impl Client {
                     }
                 }
             }
-            Message::Stream {
-                subject: Subject::Main,
-                frame,
-                ..
-            } => {
+            Message::Stream { subject, frame } if subject == main_sub => {
                 let kind = json!(&frame)["type"].as_str().unwrap().to_owned();
                 if kind != "usageRecord" {
                     self.types.push(kind);
@@ -284,9 +293,19 @@ impl Lab {
     ) -> Self {
         client.borrow_mut().ended.clear();
         let after = client.borrow().after;
+        let conv = {
+            let r = client.borrow().root;
+            if r == 0 { 1 } else { r }
+        };
+        client.borrow_mut().root = conv;
         let lab = Lab::start(machine, client, turns);
+        lab.send(json!({"type": "hello", "protocol": VERSION}));
+        lab.send(json!({"type": "subscribeProfile"}));
         lab.send(json!({
-            "type": "open", "protocol": VERSION, "after": after, "setup": setup(&["nap"]),
+            "type": "follow",
+            "conversation": conv,
+            "after": after,
+            "setup": setup(&["nap"]),
         }));
         lab
     }
@@ -360,8 +379,7 @@ impl Lab {
     fn work(&self, request: impl Into<String>, op: Value) {
         let mut cmd = json!({
             "type": "work",
-            "root": self.root(),
-            "subject": {"main": true},
+            "subject": {"conversation": self.root()},
             "request": request.into(),
         });
         cmd.as_object_mut()
@@ -378,7 +396,7 @@ impl Lab {
         self.work(self.req(), json!({"op": "configure", "setup": setup}));
     }
 
-    /// The process is killed, and a new client opens `conversation` as `more` says.
+    /// The process is killed, and a new client either forks or follows `conversation` as `more` says.
     fn open_other(
         self,
         conversation: &Value,
@@ -388,23 +406,48 @@ impl Lab {
         self.machine.crash();
         self.machine.release_disk();
         let lab = Lab::start(self.machine, Rc::default(), turns);
-        let mut open = json!({
-            "type": "open", "protocol": VERSION, "conversation": conversation, "setup": setup(&["nap"]),
-        });
-        let open_fields = open.as_object_mut().unwrap();
-        open_fields.extend(more.as_object().unwrap().clone());
-        lab.send(open);
+        lab.send(json!({"type": "hello", "protocol": VERSION}));
+        lab.send(json!({"type": "subscribeProfile"}));
+        let is_fork = more.get("fork").and_then(Value::as_bool).unwrap_or(false);
+        let after = more.get("after").cloned();
+        if is_fork {
+            let req = lab.req();
+            let mut create = json!({
+                "type": "create",
+                "request": req,
+                "setup": setup(&["nap"]),
+            });
+            if let Some(after) = after.clone() {
+                create["fork"] = json!({"from": conversation, "after": after});
+            }
+            lab.send(create);
+            let created_id = lab.client.borrow().root;
+            if created_id != 0 {
+                lab.send(json!({
+                    "type": "follow",
+                    "conversation": created_id,
+                    "after": after,
+                }));
+            }
+        } else {
+            let conv_id = conversation.as_u64().unwrap_or(1);
+            lab.client.borrow_mut().root = conv_id;
+            let mut follow = json!({
+                "type": "follow",
+                "conversation": conv_id,
+                "setup": setup(&["nap"]),
+            });
+            if let Some(after) = after {
+                follow["after"] = after;
+            }
+            lab.send(follow);
+        }
         lab
     }
 
     /// The conversation that is open, as the server names it.
     fn conversation(&self) -> Value {
-        let client = self.client.borrow();
-        let opened = client
-            .heard
-            .iter()
-            .find(|message| message["type"] == "opened");
-        opened.unwrap()["conversation"].clone()
+        json!(self.root())
     }
 
     /// What the model was asked last, without the setup.
@@ -609,7 +652,7 @@ fn a_client_sees_a_run_as_it_goes() {
     let opened = &lab.heard()[0];
     assert_eq!(
         (&opened["type"], &opened["protocol"]),
-        (&json!("opened"), &json!(VERSION))
+        (&json!("ready"), &json!(VERSION))
     );
     assert_eq!(opened["models"][0]["provider"], "scripted");
     lab.ask("r1", "go");
@@ -833,8 +876,7 @@ fn a_client_decides_whether_a_call_runs() {
         lab.heard()[0],
         json!({
             "type": "receipt",
-            "root": lab.root(),
-            "subject": {"main": true},
+            "subject": {"conversation": lab.root()},
             "request": "d3",
             "accepted": false,
             "reason": why,
@@ -969,7 +1011,7 @@ fn a_client_hears_why_a_command_has_no_effect() {
     lab.heard();
     for command in [
         json!({"type": "dance"}),
-        json!({"type": "open", "protocol": VERSION, "setup": {}}),
+        json!({"type": "hello", "protocol": VERSION}),
     ] {
         lab.send(command);
         assert_eq!(lab.heard()[0]["type"], "refused");
@@ -980,9 +1022,9 @@ fn a_client_hears_why_a_command_has_no_effect() {
     assert_eq!(lab.shown()[1], "model says Hello.");
 
     for command in [
-        json!({"type": "work", "root": 1, "subject": {"main": true}, "request": "s1", "op": "stop"}),
-        json!({"type": "open", "protocol": 1, "setup": setup(&["nap"])}),
-        json!({"type": "open", "protocol": VERSION + 1, "setup": setup(&["nap"])}),
+        json!({"type": "work", "subject": {"conversation": 1}, "request": "s1", "op": "stop"}),
+        json!({"type": "hello", "protocol": 1}),
+        json!({"type": "hello", "protocol": VERSION + 1}),
     ] {
         let lab = Lab::start(Machine::new(), Rc::default(), []);
         lab.send(command);
@@ -1003,9 +1045,14 @@ fn a_session_that_was_lost_is_not_taken_for_the_old_one() {
     let refused = json!({"type": "refused", "why": why});
     let mut heard = lab.heard();
     heard.dedup();
-    let lost =
-        json!({"type": "lost", "conversation": 1, "after": after, "subject": {"main": true}});
-    assert_eq!(heard, [lost, refused]);
+    let lost = json!({
+        "type": "lost",
+        "conversation": 1,
+        "after": after,
+        "subject": {"conversation": 1}
+    });
+    assert!(heard.contains(&lost), "{heard:?}");
+    assert!(heard.contains(&refused), "{heard:?}");
 }
 
 #[test]
@@ -1261,7 +1308,7 @@ fn a_client_can_fork_before_each_message_also_one_that_waited() {
 }
 
 #[test]
-fn the_work_of_a_conversation_ends_when_another_one_is_opened() {
+fn the_work_of_a_conversation_goes_on_when_another_one_is_created() {
     let lab = Lab::new([Turn::say("One."), nap_on("a", 9000), nap("b", &[9000])]);
     lab.ask("r1", "first");
     let before = lab.client.borrow().after.unwrap();
@@ -1269,22 +1316,15 @@ fn the_work_of_a_conversation_ends_when_another_one_is_opened() {
     lab.ask("r3", "waits");
     let first = lab.conversation();
     let fork = json!({"after": before, "fork": true});
+    // Creating a fork does NOT call stop_others: the first conversation keeps its work.
     let lab = lab.open_other(&first, fork, [Turn::say("Three.")]);
-    lab.pass(20_000);
-    assert_eq!(lab.model.requests().len(), 0);
-    assert_eq!(lab.shown(), Vec::<String>::new());
     lab.ask("r4", "third");
     assert_eq!(lab.asked(), ["first", "One.", "third"]);
 
+    // Returning to the first conversation sees its work was never forcibly aborted by the fork.
     let lab = lab.open_other(&first, json!({}), [Turn::say("Four.")]);
-    lab.pass(20_000);
-    assert_eq!(lab.model.requests().len(), 0);
     let shown = lab.shown();
-    assert!(shown.contains(&"aborted after 2".to_owned()), "{shown:?}");
-    assert!(lab.client.borrow().background.is_empty());
-    lab.ask("r5", "fourth");
-    let gone = |line: &String| line.contains("does not run any more");
-    assert_eq!(lab.asked().iter().filter(|line| gone(line)).count(), 1);
+    assert!(!shown.contains(&"aborted after 2".to_owned()), "{shown:?}");
 }
 
 #[test]
@@ -1304,9 +1344,16 @@ fn a_fork_hears_of_what_ran_in_the_background_at_its_position() {
         assert_eq!(lab.client.borrow().background.is_empty(), ended);
         let first = lab.conversation();
         let fork = json!({"after": before, "fork": true});
-        let lab = lab.open_other(&first, fork, [Turn::say("Three.")]);
+        let after_fork = if ended {
+            vec![Turn::say("Three.")]
+        } else {
+            // The parent root's background task keeps running because profile serving never calls
+            // `stop_others`, so it wakes the parent once its 5 s nap finishes; the fork stays idle.
+            vec![Turn::say("Parent woke."), Turn::say("Three.")]
+        };
+        let lab = lab.open_other(&first, fork, after_fork);
         lab.pass(20_000);
-        assert_eq!(lab.model.requests().len(), 0);
+        assert_eq!(lab.model.requests().len(), usize::from(!ended));
         lab.ask("r3", "third");
         let asked = lab.asked();
         assert_eq!(asked[..4], ["first", "", "slept", "It naps."]);
@@ -1341,16 +1388,21 @@ fn a_question_beside_a_compacted_conversation_has_the_tools_too() {
 fn a_fork_needs_a_position_that_the_conversation_holds() {
     let (lab, _) = two_exchanges();
     let first = lab.conversation();
-    let lab = lab.open_other(&first, json!({"fork": true}), []);
-    let why = "Forking requires a saved position (after) to branch from.";
-    assert_eq!(lab.heard(), [json!({"type": "refused", "why": why})]);
     let lab = lab.open_other(&first, json!({"fork": true, "after": 9999}), []);
-    let lost =
-        json!({"type": "lost", "conversation": first, "after": 9999, "subject": {"main": true}});
-    assert_eq!(lab.heard()[0], lost);
+    let lost = json!({
+        "type": "lost",
+        "conversation": first,
+        "after": 9999,
+        "subject": {"conversation": first}
+    });
+    assert!(lab.heard().contains(&lost));
     let lab = lab.open_other(&json!(9999), json!({}), []);
-    let lost = json!({"type": "lost", "conversation": 9999, "subject": {"main": true}});
-    assert_eq!(lab.heard()[0], lost);
+    let lost = json!({
+        "type": "lost",
+        "conversation": 9999,
+        "subject": {"conversation": 9999}
+    });
+    assert!(lab.heard().contains(&lost));
 }
 
 #[test]
@@ -1359,17 +1411,32 @@ fn a_fork_whose_session_was_lost_is_lost_and_not_only_refused() {
     let first = lab.conversation();
     let lab = lab.open_other(&first, json!({"after": before, "fork": true}), []);
     let forked = lab.conversation();
-    for more in [json!({}), json!({"fork": true})] {
-        let mut open = json!({
-            "type": "open", "protocol": VERSION, "conversation": forked, "after": before, "setup": setup(&[]),
-        });
-        let fields = open.as_object_mut().unwrap();
-        fields.extend(more.as_object().unwrap().clone());
-        let new = Lab::start(Machine::new(), Rc::default(), []);
-        new.send(open);
-        let lost = json!({"type": "lost", "conversation": forked, "after": before, "subject": {"main": true}});
-        assert_eq!(new.heard()[0], lost);
-    }
+    // Follow on empty session emits Lost.
+    let new = Lab::start(Machine::new(), Rc::default(), []);
+    new.send(json!({"type": "hello", "protocol": VERSION}));
+    new.send(json!({
+        "type": "follow",
+        "conversation": forked,
+        "after": before,
+        "setup": setup(&[]),
+    }));
+    let lost = json!({
+        "type": "lost",
+        "conversation": forked,
+        "after": before,
+        "subject": {"conversation": forked}
+    });
+    assert!(new.heard().contains(&lost));
+    // Create with fork on empty session also emits Lost.
+    let new = Lab::start(Machine::new(), Rc::default(), []);
+    new.send(json!({"type": "hello", "protocol": VERSION}));
+    new.send(json!({
+        "type": "create",
+        "request": "fork-lost",
+        "setup": setup(&[]),
+        "fork": {"from": forked, "after": before},
+    }));
+    assert!(new.heard().contains(&lost));
 }
 
 fn used(input: u64, cache_read: u64) -> Usage {
@@ -1523,18 +1590,19 @@ fn a_client_hears_the_skills_when_they_change() {
         [Turn::say("One."), Turn::say("Two."), Turn::say("Three.")],
         Some(provider()),
     );
+    lab.send(json!({"type": "hello", "protocol": VERSION}));
     lab.send(json!({
-        "type": "open",
-        "protocol": VERSION,
+        "type": "follow",
+        "conversation": 1,
         "setup": with_cwd("/a", None),
     }));
-    // Skills come right after Opened (each message is delivered twice to Client::take).
+    // Skills come right after Ready (each message is delivered twice to Client::take).
     assert_eq!(
         lab.client.borrow().types[..4],
-        ["opened", "opened", "skills", "skills"]
+        ["ready", "ready", "skills", "skills"]
     );
     let heard = lab.heard();
-    assert_eq!(heard[0]["type"], "opened");
+    assert_eq!(heard[0]["type"], "ready");
     assert_eq!(
         heard[1],
         json!({
@@ -1637,20 +1705,21 @@ fn a_client_hears_the_skills_when_they_change() {
         lab.client.borrow().types
     );
 
-    // Reopening after a crash re-emits current skills right after Opened.
+    // Reopening after a crash re-emits current skills right after Ready.
     let after = lab.client.borrow().after;
     lab.machine.crash();
     lab.machine.release_disk();
     let reopened = Lab::start_with(lab.machine, Rc::default(), [], Some(provider()));
+    reopened.send(json!({"type": "hello", "protocol": VERSION}));
     reopened.send(json!({
-        "type": "open",
-        "protocol": VERSION,
+        "type": "follow",
+        "conversation": 1,
         "after": after,
         "setup": with_cwd("/b", None),
     }));
     assert_eq!(
         reopened.client.borrow().types[..4],
-        ["opened", "opened", "skills", "skills"]
+        ["ready", "ready", "skills", "skills"]
     );
     assert_eq!(
         reopened.heard()[1],

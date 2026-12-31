@@ -58,7 +58,7 @@ fn one_key_offers_both_prefixes_last_and_never_chooses_them() {
     let service = Service::new([]);
     let mut client = open(&folder, &service, json!({"cwd": folder.path()}));
     let lines = client.until(is_idle);
-    let opened = lines.iter().find(|line| line["type"] == "opened").unwrap();
+    let opened = lines.iter().find(|line| line["type"] == "ready").unwrap();
     assert_eq!(opened["protocol"], attnx_protocol::VERSION);
     let mut providers: Vec<_> = opened["models"]
         .as_array()

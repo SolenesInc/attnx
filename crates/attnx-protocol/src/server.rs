@@ -1,206 +1,294 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::pin::pin;
+use std::rc::Rc;
 
 use attnx_agent::{
-    Agent, AgentBindingState, AgentRecord, BindDecision, Compact, Conversation, ExpectedStopTarget,
-    Input, Live, LiveProgram, MainActor, ProgramState, Registry, Settings, Skill, SlotStatus,
-    StopScope, StopSelection, WorkAction,
+    Agent, AgentBindingState, AgentRecord, BindDecision, Compact, Conversation, CreateOutcome,
+    CreateSetup, ExpectedStopTarget, Input, Live, LiveProgram, MainActor, ProgramState, Registry,
+    Settings, Skill, SlotStatus, StopScope, StopSelection, WorkAction,
 };
-use attnx_kernel::{ConversationId, EntryId, SessionError, SubmissionProgress, TaskId};
+use attnx_kernel::{
+    ConversationId, ConversationQuery, Document as _, EntryId, EntryQuery, ScanOrder,
+    SessionChanges, SessionError, SubmissionProgress, TaskId,
+};
 use futures::channel::oneshot;
 use futures::future::{Either, LocalBoxFuture, pending, select};
-use futures::stream::FuturesUnordered;
+use futures::stream::{FuturesUnordered, LocalBoxStream};
 use futures::{FutureExt, Stream, StreamExt};
 use serde_json::{Value, json};
 
 use crate::program_view::ProgramView;
-use crate::view::{Frames, View, call_id};
+use crate::view::{Frames, View, call_id, is_program_owned};
 use crate::wire::{
-    BesideEnd, Command, Cursor, Frame, HoldRef, Item, Message, Operation, PreviewScope, Setup,
-    Subject, VERSION, Work, WorkOrigin, WorkPhase,
+    AuthConfig, BesideEnd, Command, ForkSpec, Frame, HoldRef, Item, McpConfig, Message, Operation,
+    PreviewScope, Setup, Subject, VERSION, Work, WorkOrigin, WorkPhase,
 };
 
 const EVERY_TOOL: &str = "*";
+const REGISTRY_DOCUMENT_KINDS: &[&str] =
+    &[Registry::KIND, Live::KIND, Settings::KIND, MainActor::KIND];
 
-type ChatFuture = LocalBoxFuture<'static, Option<(Subject, View, Result<Frames, SessionError>)>>;
-type ProgramFuture = LocalBoxFuture<'static, (TaskId, ProgramView, Result<Frames, SessionError>)>;
-type ChatFutures = FuturesUnordered<ChatFuture>;
-type ProgramFutures = FuturesUnordered<ProgramFuture>;
+/// Host hook for live credential, catalog, and MCP server configuration updates.
+pub trait ConfigHandler {
+    /// Applies any provided `auth`, `catalog`, and/or `mcp` updates without interrupting active
+    /// turns. Returns `Err(reason)` if the config payload is invalid, leaving current config
+    /// intact. MCP connections proceed asynchronously after this returns.
+    fn apply(
+        &self,
+        auth: Option<AuthConfig>,
+        catalog: Option<Value>,
+        mcp: Option<McpConfig>,
+    ) -> Result<(), String>;
 
-/// Works for one protocol-2 client until its lines end. Preflights `Open` (protocol, root,
-/// `after`, and every `resumeWork` cursor) before mutating the session, calling `stop_others`, or
-/// driving tasks.
+    /// Current active MCP startup/configuration problems to report to newly connected clients.
+    fn problems(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+}
+
+/// Default no-op configuration handler for hosts without live config updates.
+pub struct NoConfig;
+
+impl ConfigHandler for NoConfig {
+    fn apply(
+        &self,
+        _auth: Option<AuthConfig>,
+        _catalog: Option<Value>,
+        _mcp: Option<McpConfig>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// One client connection fed into [`serve_profile`].
+pub struct ClientConnection {
+    pub lines: LocalBoxStream<'static, String>,
+    pub send: Rc<dyn Fn(Message)>,
+}
+
+type LineFuture = LocalBoxFuture<'static, (u64, Option<String>, LocalBoxStream<'static, String>)>;
+type ChatFuture =
+    LocalBoxFuture<'static, Option<(u64, ConversationId, View, Result<Frames, SessionError>)>>;
+type ProgramFuture =
+    LocalBoxFuture<'static, Option<(u64, TaskId, ProgramView, Result<Frames, SessionError>)>>;
+type BesideFuture<'a> = LocalBoxFuture<'a, (u64, Result<Vec<Message>, SessionError>)>;
+
+/// Thin single-connection adapter without live config or external broadcast events.
 pub async fn serve(
     agent: &Agent,
-    lines: impl Stream<Item = String>,
-    send: impl Fn(Message),
+    lines: impl Stream<Item = String> + 'static,
+    send: impl Fn(Message) + 'static,
 ) -> Result<(), SessionError> {
-    let mut lines = pin!(lines);
-    let Some(line) = lines.next().await else {
-        return Ok(());
+    serve_one(agent, &NoConfig, lines, send, futures::stream::pending()).await
+}
+
+/// Thin single-connection adapter (used by `--stdio`) with live config and external events.
+pub async fn serve_one(
+    agent: &Agent,
+    config: &dyn ConfigHandler,
+    lines: impl Stream<Item = String> + 'static,
+    send: impl Fn(Message) + 'static,
+    external: impl Stream<Item = Message>,
+) -> Result<(), SessionError> {
+    let conn = ClientConnection {
+        lines: lines.boxed_local(),
+        send: Rc::new(send),
     };
-    let refuse = |why: String| send(Message::Refused { why });
-    let mut state = match open(agent, &line, &send).await {
-        Ok(opened) => opened,
-        Err(error) => {
-            if let SessionError::Rejected(why) = &error {
-                refuse(why.clone());
-            }
-            return Err(error);
-        }
-    };
+    serve_profile(
+        agent,
+        config,
+        futures::stream::once(futures::future::ready(conn)),
+        external,
+    )
+    .await
+}
 
-    let root = state.root;
-    send(Message::Opened {
-        protocol: VERSION,
-        conversation: root,
-        models: agent.models(),
-    });
-    state.emit_initial_family(agent, &send).await?;
-    state.emit_initial_skills(agent, &send).await?;
+/// Serves all connections to a profile's `Agent` until `connections` closes and every client has
+/// disconnected, or until the session fails with a fatal storage error.
+///
+/// Drives `agent.runner().serve()` cooperatively on the same single-threaded event loop, so
+/// `Command::Ping` is answered only while the session loop is alive and responsive. Never calls
+/// `stop_others`.
+pub async fn serve_profile(
+    agent: &Agent,
+    config: &dyn ConfigHandler,
+    connections: impl Stream<Item = ClientConnection>,
+    external: impl Stream<Item = Message>,
+) -> Result<(), SessionError> {
+    let mut connections = pin!(connections);
+    let mut external = pin!(external);
+    let mut connections_ended = false;
+    let mut external_ended = false;
+    let mut next_conn_id: u64 = 1;
 
-    let mut registry_watch = agent.watch_registry(root);
-    let mut chat_futures: ChatFutures = FuturesUnordered::new();
-    let mut program_futures: ProgramFutures = FuturesUnordered::new();
-    let mut questions: FuturesUnordered<LocalBoxFuture<'_, Result<Vec<Message>, SessionError>>> =
-        FuturesUnordered::new();
+    let mut clients: HashMap<u64, ClientState> = HashMap::new();
+    let mut registry = ProfileRegistry::default();
+    let mut change_watch = agent.session().watch_changes(REGISTRY_DOCUMENT_KINDS);
 
-    for (subject, view) in state.take_initial_chat_views() {
-        state.push_chat_view(subject, view, &mut chat_futures);
-    }
-    for (pid, view) in state.take_initial_program_views() {
-        program_futures.push(drive_program_view(pid, view));
-    }
+    let mut client_lines: FuturesUnordered<LineFuture> = FuturesUnordered::new();
+    let mut chat_futures: FuturesUnordered<ChatFuture> = FuturesUnordered::new();
+    let mut program_futures: FuturesUnordered<ProgramFuture> = FuturesUnordered::new();
+    let mut questions: FuturesUnordered<BesideFuture<'_>> = FuturesUnordered::new();
 
     let talk = async {
         loop {
+            if connections_ended && clients.is_empty() {
+                return Ok::<_, SessionError>(());
+            }
+
+            let next_conn = async {
+                if connections_ended {
+                    pending().await
+                } else {
+                    connections.next().await
+                }
+            };
+            let next_ext = async {
+                if external_ended {
+                    pending().await
+                } else {
+                    external.next().await
+                }
+            };
+            let next_line = async {
+                match client_lines.next().await {
+                    Some(ev) => ev,
+                    None => pending().await,
+                }
+            };
             let next_chat = async {
                 match chat_futures.next().await {
-                    Some(event) => event,
+                    Some(ev) => ev,
                     None => pending().await,
                 }
             };
             let next_prog = async {
                 match program_futures.next().await {
-                    Some(event) => event,
+                    Some(ev) => ev,
                     None => pending().await,
                 }
             };
             let next_question = async {
                 match questions.next().await {
-                    Some(answer) => answer,
+                    Some(ev) => ev,
                     None => pending().await,
                 }
             };
 
             enum Event {
-                Line(Option<String>),
-                Registry(Result<Option<Registry>, SessionError>),
-                Chat(Option<(Subject, View, Result<Frames, SessionError>)>),
-                Program(TaskId, ProgramView, Result<Frames, SessionError>),
-                Beside(Result<Vec<Message>, SessionError>),
+                NewConn(Option<ClientConnection>),
+                External(Option<Message>),
+                Line(u64, Option<String>, LocalBoxStream<'static, String>),
+                Changes(Result<SessionChanges, SessionError>),
+                Chat(Option<(u64, ConversationId, View, Result<Frames, SessionError>)>),
+                Program(Option<(u64, TaskId, ProgramView, Result<Frames, SessionError>)>),
+                Beside(u64, Result<Vec<Message>, SessionError>),
             }
 
             let event = {
-                let f_line = pin!(lines.next());
-                let f_reg = pin!(registry_watch.next());
+                let f_conn = pin!(next_conn);
+                let f_ext = pin!(next_ext);
+                let f_line = pin!(next_line);
+                let f_chg = pin!(change_watch.next());
                 let f_chat = pin!(next_chat);
                 let f_prog = pin!(next_prog);
-                let f_question = pin!(next_question);
-                let s1 = select(f_line, f_reg);
-                let s2 = select(f_chat, f_prog);
-                let s3 = select(s2, f_question);
-                match select(s1, s3).await {
-                    Either::Left((Either::Left((line, _)), _)) => Event::Line(line),
-                    Either::Left((Either::Right((reg, _)), _)) => Event::Registry(reg),
+                let f_q = pin!(next_question);
+
+                let a = select(select(f_conn, f_ext), select(f_line, f_chg));
+                let b = select(select(f_chat, f_prog), f_q);
+                match select(a, b).await {
+                    Either::Left((Either::Left((Either::Left((c, _)), _)), _)) => Event::NewConn(c),
+                    Either::Left((Either::Left((Either::Right((m, _)), _)), _)) => {
+                        Event::External(m)
+                    }
+                    Either::Left((Either::Right((Either::Left(((id, l, s), _)), _)), _)) => {
+                        Event::Line(id, l, s)
+                    }
+                    Either::Left((Either::Right((Either::Right((ch, _)), _)), _)) => {
+                        Event::Changes(ch)
+                    }
                     Either::Right((Either::Left((Either::Left((chat, _)), _)), _)) => {
                         Event::Chat(chat)
                     }
-                    Either::Right((Either::Left((Either::Right(((pid, v, res), _)), _)), _)) => {
-                        Event::Program(pid, v, res)
+                    Either::Right((Either::Left((Either::Right((prog, _)), _)), _)) => {
+                        Event::Program(prog)
                     }
-                    Either::Right((Either::Right((ans, _)), _)) => Event::Beside(ans),
+                    Either::Right((Either::Right(((id, ans), _)), _)) => Event::Beside(id, ans),
                 }
             };
 
             match event {
-                Event::Line(None) => return Ok(()),
-                Event::Line(Some(line)) => match read(&line) {
-                    Ok(Command::Open { .. }) => {
-                        refuse("This session is already open.".into());
-                    }
-                    Ok(Command::Bind {
-                        root: cmd_root,
-                        agent: agent_id,
-                        request,
-                        session,
-                        anchor,
-                        refusal,
-                    }) => {
-                        handle_bind(
-                            agent,
-                            &mut state,
-                            cmd_root,
-                            agent_id,
-                            request,
-                            session,
-                            anchor,
-                            refusal,
-                            &send,
-                            &mut chat_futures,
-                            &mut program_futures,
-                        )
-                        .await?;
-                    }
-                    Ok(Command::Work {
-                        root: cmd_root,
-                        subject,
-                        request,
-                        op,
-                    }) => {
-                        if let Some(beside_fut) = handle_work(
-                            agent,
-                            &mut state,
-                            cmd_root,
-                            subject,
-                            request,
-                            op,
-                            &send,
-                            &mut chat_futures,
-                            &mut program_futures,
-                        )
-                        .await?
-                        {
-                            questions.push(beside_fut);
+                Event::NewConn(None) => {
+                    connections_ended = true;
+                }
+                Event::NewConn(Some(conn)) => {
+                    let conn_id = next_conn_id;
+                    next_conn_id += 1;
+                    clients.insert(conn_id, ClientState::new(conn.send));
+                    client_lines.push(drive_line(conn_id, conn.lines));
+                }
+                Event::External(None) => {
+                    external_ended = true;
+                }
+                Event::External(Some(msg)) => {
+                    for client in clients.values() {
+                        if client.hello_done {
+                            (client.send)(msg.clone());
                         }
                     }
-                    Err(SessionError::Rejected(why)) => refuse(why),
-                    Err(ended) => return Err(ended),
-                },
-                Event::Registry(reg) => {
-                    let _ = reg?;
-                    state
-                        .sync_family_and_watches(
-                            agent,
-                            &send,
-                            &mut chat_futures,
-                            &mut program_futures,
-                        )
-                        .await?;
+                }
+                Event::Line(conn_id, None, _) => {
+                    disconnect_client(conn_id, &mut clients, &mut registry);
+                }
+                Event::Line(conn_id, Some(line), stream) => {
+                    let keep_open = handle_line(
+                        agent,
+                        config,
+                        conn_id,
+                        &line,
+                        &mut clients,
+                        &mut registry,
+                        &mut chat_futures,
+                        &mut program_futures,
+                        &mut questions,
+                    )
+                    .await?;
+                    if keep_open && clients.contains_key(&conn_id) {
+                        client_lines.push(drive_line(conn_id, stream));
+                    } else {
+                        disconnect_client(conn_id, &mut clients, &mut registry);
+                    }
+                }
+                Event::Changes(changes) => {
+                    let changes = changes?;
+                    if registry.subscribers.is_empty() {
+                        registry.stale = true;
+                    } else if changes.structure_changed || !registry.initialized || registry.stale {
+                        registry.full_sync_and_broadcast(agent, &clients).await?;
+                    } else if !changes.conversations.is_empty() {
+                        registry
+                            .incremental_sync_and_broadcast(agent, &changes.conversations, &clients)
+                            .await?;
+                    }
                 }
                 Event::Chat(None) => {}
-                Event::Chat(Some((subject, mut view, res))) => {
-                    let frames = res?;
-                    let discovered = view.take_discovered_programs();
-                    if !discovered.is_empty() {
-                        state
-                            .attach_discovered_programs(
-                                agent,
-                                &discovered,
-                                &send,
-                                &mut program_futures,
-                            )
-                            .await?;
+                Event::Chat(Some((conn_id, conv_id, view, res))) => {
+                    let frames = match res {
+                        Ok(frames) => frames,
+                        Err(SessionError::Rejected(_)) => {
+                            if let Some(client) = clients.get_mut(&conn_id) {
+                                client.followed_chats.remove(&conv_id);
+                                client.last_skills.remove(&conv_id);
+                            }
+                            continue;
+                        }
+                        Err(fatal) => return Err(fatal),
+                    };
+                    let Some(client) = clients.get_mut(&conn_id) else {
+                        continue;
+                    };
+                    if !client.followed_chats.contains_key(&conv_id) {
+                        continue;
                     }
                     let saw_end = frames.iter().any(|frame| {
                         matches!(
@@ -211,79 +299,58 @@ pub async fn serve(
                             }
                         )
                     });
-                    let may_affect_family = frames_may_affect_family(&frames);
+                    let send = client.send.clone();
+                    let subject = Subject::Conversation {
+                        conversation: conv_id,
+                    };
                     for frame in frames {
-                        send(Message::Stream {
-                            root,
-                            subject,
-                            frame,
-                        });
-                    }
-                    if let Subject::Agent { agent: id } = subject {
-                        state.agent_cancels.remove(&id);
-                        state.agent_cursors.insert(id, view.cursor());
-                        if view.is_caught_up_idle() {
-                            state.idle_agents.insert(id);
-                        } else {
-                            state.idle_agents.remove(&id);
-                        }
+                        send(Message::Stream { subject, frame });
                     }
                     if saw_end {
-                        state.emit_skills(agent, subject, &send).await?;
+                        emit_skills_for_client(agent, client, conv_id).await?;
                     }
-                    let should_drop = match subject {
-                        Subject::Main => false,
-                        Subject::Agent { agent: id } => {
-                            view.is_caught_up_idle() && state.is_agent_terminal(agent, id).await?
-                        }
-                        Subject::Program { .. } => unreachable!(),
-                    };
-                    if should_drop {
-                        if let Subject::Agent { agent: id } = subject {
-                            state.watched_agents.remove(&id);
-                            state.idle_agents.remove(&id);
-                        }
-                    } else {
-                        state.push_chat_view(subject, view, &mut chat_futures);
-                    }
-                    if may_affect_family {
-                        let conv_id = match subject {
-                            Subject::Main => root,
-                            Subject::Agent { agent: id } => id,
-                            Subject::Program { .. } => unreachable!(),
-                        };
-                        state
-                            .sync_conversation_family(agent, conv_id, &send, &mut program_futures)
-                            .await?;
-                    }
+                    client.push_chat_view(conn_id, conv_id, view, &mut chat_futures);
                 }
-                Event::Program(pid, view, res) => {
-                    let frames = res?;
-                    let subject = Subject::Program { program: pid };
-                    let conv_id = view.conversation();
-                    let may_affect_family = frames_may_affect_family(&frames);
+                Event::Program(None) => {}
+                Event::Program(Some((conn_id, pid, view, res))) => {
+                    let frames = match res {
+                        Ok(frames) => frames,
+                        Err(SessionError::Rejected(_)) => {
+                            if let Some(client) = clients.get_mut(&conn_id) {
+                                client.followed_programs.remove(&pid);
+                            }
+                            continue;
+                        }
+                        Err(fatal) => return Err(fatal),
+                    };
+                    let Some(client) = clients.get_mut(&conn_id) else {
+                        continue;
+                    };
+                    if !client.followed_programs.contains_key(&pid) {
+                        continue;
+                    }
                     let terminal = view.is_terminal_caught_up();
+                    let send = client.send.clone();
+                    let subject = Subject::Program { program: pid };
                     for frame in frames {
-                        send(Message::Stream {
-                            root,
-                            subject,
-                            frame,
-                        });
+                        send(Message::Stream { subject, frame });
                     }
                     if terminal {
-                        state.watched_programs.remove(&pid);
+                        client.followed_programs.remove(&pid);
                     } else {
-                        program_futures.push(drive_program_view(pid, view));
-                    }
-                    if may_affect_family || terminal {
-                        state
-                            .sync_conversation_family(agent, conv_id, &send, &mut program_futures)
-                            .await?;
+                        client.push_program_view(conn_id, pid, view, &mut program_futures);
                     }
                 }
-                Event::Beside(res) => {
-                    for msg in res? {
-                        send(msg);
+                Event::Beside(conn_id, res) => {
+                    let msgs = match res {
+                        Ok(msgs) => msgs,
+                        Err(SessionError::Rejected(_)) => continue,
+                        Err(fatal) => return Err(fatal),
+                    };
+                    if let Some(client) = clients.get(&conn_id) {
+                        for msg in msgs {
+                            (client.send)(msg);
+                        }
                     }
                 }
             }
@@ -296,714 +363,637 @@ pub async fn serve(
     }
 }
 
-struct ServerState {
-    root: ConversationId,
-    revision: u64,
-    works: BTreeMap<Subject, Work>,
-    initial_chat_views: Vec<(Subject, View)>,
-    initial_program_views: Vec<(TaskId, ProgramView)>,
-    watched_agents: HashSet<ConversationId>,
-    idle_agents: HashSet<ConversationId>,
-    agent_cancels: HashMap<ConversationId, oneshot::Sender<()>>,
-    watched_programs: HashSet<TaskId>,
-    /// Every program attached during this connection (including resumed ones), so a program that
-    /// already finished and left `watched_programs` is never rediscovered and replayed from start.
-    attached_programs: HashSet<TaskId>,
-    agent_cursors: HashMap<ConversationId, Option<EntryId>>,
-    last_skills: HashMap<Subject, Vec<Skill>>,
+struct ClientState {
+    hello_done: bool,
+    send: Rc<dyn Fn(Message)>,
+    followed_chats: HashMap<ConversationId, oneshot::Sender<()>>,
+    followed_programs: HashMap<TaskId, oneshot::Sender<()>>,
+    last_skills: HashMap<ConversationId, Vec<Skill>>,
 }
 
-impl ServerState {
-    fn push_chat_view(&mut self, subject: Subject, view: View, chat_futures: &mut ChatFutures) {
-        let cancel = match subject {
-            Subject::Agent { agent: id } => {
-                let (tx, rx) = oneshot::channel();
-                self.agent_cancels.insert(id, tx);
-                Some(rx)
-            }
-            _ => None,
-        };
-        chat_futures.push(drive_chat_view(subject, view, cancel));
-    }
-    fn take_initial_chat_views(&mut self) -> Vec<(Subject, View)> {
-        std::mem::take(&mut self.initial_chat_views)
-    }
-
-    fn take_initial_program_views(&mut self) -> Vec<(TaskId, ProgramView)> {
-        std::mem::take(&mut self.initial_program_views)
-    }
-
-    async fn emit_initial_family(
-        &mut self,
-        agent: &Agent,
-        send: &impl Fn(Message),
-    ) -> Result<(), SessionError> {
-        let works = build_family(agent, self.root).await?;
-        self.revision = 1;
-        let changed: Vec<Work> = works.values().cloned().collect();
-        self.works = works;
-        send(Message::Family {
-            root: self.root,
-            revision: self.revision,
-            full: true,
-            changed,
-            removed: Vec::new(),
-        });
-        Ok(())
-    }
-
-    async fn emit_initial_skills(
-        &mut self,
-        agent: &Agent,
-        send: &impl Fn(Message),
-    ) -> Result<(), SessionError> {
-        self.emit_skills(agent, Subject::Main, send).await?;
-        let reg = agent
-            .session()
-            .snapshot::<Registry>(self.root)
-            .await?
-            .unwrap_or_default();
-        for (&id, rec) in &reg.agents {
-            if !rec.archived && matches!(rec.binding, AgentBindingState::Bound { .. }) {
-                self.emit_skills(agent, Subject::Agent { agent: id }, send)
-                    .await?;
-            }
+impl ClientState {
+    fn new(send: Rc<dyn Fn(Message)>) -> Self {
+        Self {
+            hello_done: false,
+            send,
+            followed_chats: HashMap::new(),
+            followed_programs: HashMap::new(),
+            last_skills: HashMap::new(),
         }
-        Ok(())
     }
 
-    async fn emit_skills(
+    fn push_chat_view(
         &mut self,
-        agent: &Agent,
-        subject: Subject,
-        send: &impl Fn(Message),
-    ) -> Result<(), SessionError> {
-        let conv = match subject {
-            Subject::Main => self.root,
-            Subject::Agent { agent: id } => id,
-            Subject::Program { .. } => return Ok(()),
-        };
-        let skills = agent.conversation(conv).skills().await?;
-        if self.last_skills.get(&subject) != Some(&skills) {
-            send(Message::Stream {
-                root: self.root,
-                subject,
-                frame: Frame::Skills {
-                    skills: skills.clone(),
-                },
-            });
-            self.last_skills.insert(subject, skills);
-        }
-        Ok(())
-    }
-
-    async fn is_agent_terminal(
-        &self,
-        agent: &Agent,
-        id: ConversationId,
-    ) -> Result<bool, SessionError> {
-        let reg = agent
-            .session()
-            .snapshot::<Registry>(self.root)
-            .await?
-            .unwrap_or_default();
-        Ok(reg.agents.get(&id).is_none_or(|rec| {
-            rec.archived || matches!(rec.binding, AgentBindingState::Refused { .. })
-        }))
-    }
-
-    /// Names each newly discovered program in `Family` before the owner's `Position` past
-    /// `ProgramStart` goes out, and opens a `ProgramView` from its committed entries (even if
-    /// the program already finished between `Watch<Live>` ticks).
-    async fn attach_discovered_programs(
-        &mut self,
-        agent: &Agent,
-        discovered: &[TaskId],
-        send: &impl Fn(Message),
-        program_futures: &mut ProgramFutures,
-    ) -> Result<(), SessionError> {
-        let mut changed = Vec::new();
-        for &pid in discovered {
-            if self.attached_programs.contains(&pid) {
-                continue;
-            }
-            let Some(info) = agent.program_task(pid).await? else {
-                continue;
-            };
-            self.attached_programs.insert(pid);
-            self.watched_programs.insert(pid);
-            let psub = Subject::Program { program: pid };
-            if let std::collections::btree_map::Entry::Vacant(slot) = self.works.entry(psub) {
-                let live = agent
-                    .session()
-                    .snapshot::<Live>(info.conversation)
-                    .await?
-                    .unwrap_or_default();
-                let work = match live.programs.iter().find(|p| p.task == pid) {
-                    Some(prog) => work_for_program(info.conversation, prog),
-                    None => work_for_program_info(&info),
-                };
-                changed.push(work.clone());
-                slot.insert(work);
-            }
-            let view = ProgramView::open(agent.conversation(info.conversation), info, None).await?;
-            program_futures.push(drive_program_view(pid, view));
-        }
-        if !changed.is_empty() {
-            self.revision += 1;
-            send(Message::Family {
-                root: self.root,
-                revision: self.revision,
-                full: false,
-                changed,
-                removed: Vec::new(),
-            });
-        }
-        Ok(())
-    }
-
-    async fn sync_conversation_family(
-        &mut self,
-        agent: &Agent,
+        conn_id: u64,
         conv_id: ConversationId,
-        send: &impl Fn(Message),
-        program_futures: &mut ProgramFutures,
-    ) -> Result<(), SessionError> {
-        let live = agent
-            .session()
-            .snapshot::<Live>(conv_id)
-            .await?
-            .unwrap_or_default();
-        let settings = agent.conversation(conv_id).settings().await?;
-        let subject = if conv_id == self.root {
-            Subject::Main
-        } else {
-            Subject::Agent { agent: conv_id }
-        };
+        view: View,
+        chat_futures: &mut FuturesUnordered<ChatFuture>,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        self.followed_chats.insert(conv_id, tx);
+        chat_futures.push(drive_chat_view(conn_id, conv_id, view, rx));
+    }
 
-        let mut changed = Vec::new();
-        let mut removed = Vec::new();
+    fn push_program_view(
+        &mut self,
+        conn_id: u64,
+        pid: TaskId,
+        view: ProgramView,
+        program_futures: &mut FuturesUnordered<ProgramFuture>,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        self.followed_programs.insert(pid, tx);
+        program_futures.push(drive_program_view(conn_id, pid, view, rx));
+    }
+}
 
-        if conv_id == self.root {
-            let reg = agent
-                .session()
-                .snapshot::<Registry>(self.root)
-                .await?
-                .unwrap_or_default();
-            let main_session = agent
-                .main_actor(self.root)
-                .await?
-                .map(|a: MainActor| a.session);
-            let work = work_for_conversation(
-                Subject::Main,
-                self.root,
-                main_session,
-                None,
-                "main".into(),
-                reg.root_archived,
-                None,
-                &live,
-                &settings,
-            );
-            if self.works.get(&Subject::Main) != Some(&work) {
-                changed.push(work.clone());
-                self.works.insert(Subject::Main, work);
+fn disconnect_client(
+    conn_id: u64,
+    clients: &mut HashMap<u64, ClientState>,
+    registry: &mut ProfileRegistry,
+) {
+    clients.remove(&conn_id);
+    registry.subscribers.remove(&conn_id);
+}
+
+#[derive(Default)]
+struct ProfileRegistry {
+    initialized: bool,
+    stale: bool,
+    revision: u64,
+    works: BTreeMap<Subject, Work>,
+    subscribers: HashSet<u64>,
+}
+
+impl ProfileRegistry {
+    async fn ensure_fresh(&mut self, agent: &Agent) -> Result<(), SessionError> {
+        if !self.initialized || self.stale {
+            let new_works = build_all_works(agent).await?;
+            self.works = new_works;
+            if self.revision == 0 {
+                self.revision = 1;
             }
-        } else {
-            let reg = agent
-                .session()
-                .snapshot::<Registry>(self.root)
-                .await?
-                .unwrap_or_default();
-            if let Some(rec) = reg.agents.get(&conv_id) {
-                let work = work_for_registered_agent(conv_id, rec, &live, &settings);
-                if self.works.get(&subject) != Some(&work) {
-                    changed.push(work.clone());
-                    self.works.insert(subject, work);
-                }
-            } else if self.works.remove(&subject).is_some() {
-                removed.push(subject);
-            }
-        }
-
-        let live_prog_ids: HashSet<TaskId> = live.programs.iter().map(|p| p.task).collect();
-        let stale_progs: Vec<Subject> = self
-            .works
-            .iter()
-            .filter_map(|(&sub, work)| match sub {
-                Subject::Program { program }
-                    if work.owner == conv_id
-                        && !live_prog_ids.contains(&program)
-                        && !self.watched_programs.contains(&program) =>
-                {
-                    Some(sub)
-                }
-                _ => None,
-            })
-            .collect();
-        for sub in stale_progs {
-            self.works.remove(&sub);
-            removed.push(sub);
-        }
-
-        for prog in &live.programs {
-            let psub = Subject::Program { program: prog.task };
-            let work = work_for_program(conv_id, prog);
-            if self.works.get(&psub) != Some(&work) {
-                changed.push(work.clone());
-                self.works.insert(psub, work);
-            }
-            if !self.attached_programs.contains(&prog.task)
-                && let Some(info) = agent.program_task(prog.task).await?
-            {
-                self.attached_programs.insert(prog.task);
-                self.watched_programs.insert(prog.task);
-                let view = ProgramView::open(agent.conversation(conv_id), info, None).await?;
-                program_futures.push(drive_program_view(prog.task, view));
-            }
-        }
-
-        if !changed.is_empty() || !removed.is_empty() {
-            self.revision += 1;
-            send(Message::Family {
-                root: self.root,
-                revision: self.revision,
-                full: false,
-                changed,
-                removed,
-            });
+            self.initialized = true;
+            self.stale = false;
         }
         Ok(())
     }
 
-    async fn sync_family_and_watches(
+    async fn full_sync_and_broadcast(
         &mut self,
         agent: &Agent,
-        send: &impl Fn(Message),
-        chat_futures: &mut ChatFutures,
-        program_futures: &mut ProgramFutures,
+        clients: &HashMap<u64, ClientState>,
     ) -> Result<(), SessionError> {
-        let (new_works, reg, live_programs) = build_family_snapshot(agent, self.root).await?;
+        let new_works = build_all_works(agent).await?;
+        self.initialized = true;
+        self.stale = false;
+        self.apply_diff_and_broadcast(new_works, None, clients);
+        Ok(())
+    }
+
+    async fn incremental_sync_and_broadcast(
+        &mut self,
+        agent: &Agent,
+        dirty: &BTreeSet<ConversationId>,
+        clients: &HashMap<u64, ClientState>,
+    ) -> Result<(), SessionError> {
+        let mut touched_roots = BTreeSet::new();
+        for &conv_id in dirty {
+            let exists = agent
+                .session()
+                .read(move |records| records.conversation(conv_id))
+                .await?;
+            if exists.is_some() {
+                touched_roots.insert(agent.root_of(conv_id).await?);
+            } else {
+                // Conversation disappeared (pruned): do a full sync.
+                return self.full_sync_and_broadcast(agent, clients).await;
+            }
+        }
+        let mut refreshed = BTreeMap::new();
+        for &root_id in &touched_roots {
+            build_tree_works(agent, root_id, &mut refreshed).await?;
+        }
+        self.apply_diff_and_broadcast(refreshed, Some(&touched_roots), clients);
+        Ok(())
+    }
+
+    fn apply_diff_and_broadcast(
+        &mut self,
+        new_works: BTreeMap<Subject, Work>,
+        scoped_roots: Option<&BTreeSet<ConversationId>>,
+        clients: &HashMap<u64, ClientState>,
+    ) {
         let mut changed = Vec::new();
         let mut removed = Vec::new();
+
         for (subject, work) in &new_works {
             if self.works.get(subject) != Some(work) {
                 changed.push(work.clone());
             }
         }
-        for subject in self.works.keys() {
-            if !new_works.contains_key(subject) {
-                if let Subject::Program { program } = subject
-                    && self.watched_programs.contains(program)
-                {
-                    continue;
-                }
+        for (subject, old) in &self.works {
+            let in_scope = scoped_roots.is_none_or(|roots| roots.contains(&old.root));
+            if in_scope && !new_works.contains_key(subject) {
                 removed.push(*subject);
             }
         }
-        if !changed.is_empty() || !removed.is_empty() {
-            self.revision += 1;
-            for work in &changed {
-                self.works.insert(work.subject, work.clone());
-            }
-            for sub in &removed {
-                self.works.remove(sub);
-            }
-            send(Message::Family {
-                root: self.root,
-                revision: self.revision,
-                full: false,
-                changed,
-                removed,
-            });
+
+        if changed.is_empty() && removed.is_empty() {
+            return;
         }
 
-        // Attach watches for any newly-created or newly-restored active subagents and cancel
-        // watches for idle agents that became terminal (refused bind or archived while idle).
-        for (&id, rec) in &reg.agents {
-            let terminal = rec.archived || matches!(rec.binding, AgentBindingState::Refused { .. });
-            if terminal {
-                if self.idle_agents.remove(&id) {
-                    self.watched_agents.remove(&id);
-                    if let Some(cancel) = self.agent_cancels.remove(&id) {
-                        let _ = cancel.send(());
-                    }
-                }
-            } else if self.watched_agents.insert(id) {
-                let cursor = self.agent_cursors.get(&id).copied().flatten();
-                let view = View::open(agent.conversation(id), cursor).await?;
-                self.push_chat_view(Subject::Agent { agent: id }, view, chat_futures);
-                if matches!(rec.binding, AgentBindingState::Bound { .. }) {
-                    self.emit_skills(agent, Subject::Agent { agent: id }, send)
-                        .await?;
-                }
-            }
+        self.revision += 1;
+        for work in &changed {
+            self.works.insert(work.subject, work.clone());
+        }
+        for sub in &removed {
+            self.works.remove(sub);
         }
 
-        for (conv_id, prog_task) in live_programs {
-            if !self.attached_programs.contains(&prog_task)
-                && let Some(info) = agent.program_task(prog_task).await?
-            {
-                self.attached_programs.insert(prog_task);
-                self.watched_programs.insert(prog_task);
-                let view = ProgramView::open(agent.conversation(conv_id), info, None).await?;
-                program_futures.push(drive_program_view(prog_task, view));
+        let msg = Message::Registry {
+            revision: self.revision,
+            full: false,
+            changed,
+            removed,
+        };
+        for &conn_id in &self.subscribers {
+            if let Some(client) = clients.get(&conn_id) {
+                (client.send)(msg.clone());
             }
         }
-        Ok(())
     }
 }
 
-/// Pure streaming text/thinking/position/usage/skill/submission batches never alter `Family`
-/// state (`phase`, `run`, `holds`, `programs`, `error`), so we skip family refreshes for them.
-fn frames_may_affect_family(frames: &[Frame]) -> bool {
-    frames.iter().any(|frame| {
-        !matches!(
-            frame,
-            Frame::Text { .. }
-                | Frame::Answer { .. }
-                | Frame::Position { .. }
-                | Frame::UsageRecord { .. }
-                | Frame::Skills { .. }
-                | Frame::Beside { .. }
-                | Frame::Submission { .. }
-                | Frame::Item {
-                    item: Item::Text { .. } | Item::Thinking { .. } | Item::User { .. },
-                    ..
-                }
-        )
-    })
+fn drive_line(conn_id: u64, mut stream: LocalBoxStream<'static, String>) -> LineFuture {
+    async move {
+        let line = stream.next().await;
+        (conn_id, line, stream)
+    }
+    .boxed_local()
 }
 
 fn drive_chat_view(
-    subject: Subject,
+    conn_id: u64,
+    conv_id: ConversationId,
     mut view: View,
-    cancel: Option<oneshot::Receiver<()>>,
+    cancel: oneshot::Receiver<()>,
 ) -> ChatFuture {
     async move {
-        let Some(rx) = cancel else {
-            let res = view.next().await;
-            return Some((subject, view, res));
-        };
         let res = {
             let next = pin!(view.next());
-            let cancel = pin!(rx);
+            let cancel = pin!(cancel);
             match select(next, cancel).await {
                 Either::Left((res, _)) => Some(res),
                 Either::Right((_, _)) => None,
             }
         };
-        res.map(|res| (subject, view, res))
+        res.map(|res| (conn_id, conv_id, view, res))
     }
     .boxed_local()
 }
 
-fn drive_program_view(pid: TaskId, mut view: ProgramView) -> ProgramFuture {
+fn drive_program_view(
+    conn_id: u64,
+    pid: TaskId,
+    mut view: ProgramView,
+    cancel: oneshot::Receiver<()>,
+) -> ProgramFuture {
     async move {
-        let res = view.next().await;
-        (pid, view, res)
+        let res = {
+            let next = pin!(view.next());
+            let cancel = pin!(cancel);
+            match select(next, cancel).await {
+                Either::Left((res, _)) => Some(res),
+                Either::Right((_, _)) => None,
+            }
+        };
+        res.map(|res| (conn_id, pid, view, res))
     }
     .boxed_local()
 }
 
-async fn open(
-    agent: &Agent,
+/// Processes one line from `conn_id`. Returns `Ok(true)` to keep the connection open or
+/// `Ok(false)` to close it (failed `Hello`).
+#[allow(clippy::too_many_arguments)]
+async fn handle_line<'a>(
+    agent: &'a Agent,
+    config: &dyn ConfigHandler,
+    conn_id: u64,
     line: &str,
-    send: &impl Fn(Message),
-) -> Result<ServerState, SessionError> {
-    let Command::Open {
-        protocol,
-        after,
-        conversation,
-        fork,
-        setup,
-        main_actor,
-        resume_work,
-    } = read(line)?
-    else {
-        return rejected("The first command must be open.");
+    clients: &mut HashMap<u64, ClientState>,
+    registry: &mut ProfileRegistry,
+    chat_futures: &mut FuturesUnordered<ChatFuture>,
+    program_futures: &mut FuturesUnordered<ProgramFuture>,
+    questions: &mut FuturesUnordered<BesideFuture<'a>>,
+) -> Result<bool, SessionError> {
+    let Some(send) = clients.get(&conn_id).map(|c| c.send.clone()) else {
+        return Ok(false);
     };
-    if protocol != VERSION {
-        return rejected(format!(
-            "This attnx speaks protocol {VERSION}, not protocol {protocol}. Update the client or attnx so both match."
-        ));
+    let hello_done = clients.get(&conn_id).is_some_and(|c| c.hello_done);
+
+    let command = match read(line) {
+        Ok(cmd) => cmd,
+        Err(why) => {
+            send(Message::Refused { why, request: None });
+            return Ok(hello_done);
+        }
+    };
+
+    if !hello_done {
+        let Command::Hello {
+            protocol,
+            auth,
+            catalog,
+            mcp,
+        } = command
+        else {
+            send(Message::Refused {
+                why: "The first command must be hello.".into(),
+                request: None,
+            });
+            return Ok(false);
+        };
+        if protocol != VERSION {
+            send(Message::Refused {
+                why: format!(
+                    "This attnx speaks protocol {VERSION}, not protocol {protocol}. Update the client or attnx so both match."
+                ),
+                request: None,
+            });
+            return Ok(false);
+        }
+        if (auth.is_some() || catalog.is_some() || mcp.is_some())
+            && let Err(why) = config.apply(auth, catalog, mcp)
+        {
+            send(Message::Refused { why, request: None });
+            return Ok(false);
+        }
+        if let Some(client) = clients.get_mut(&conn_id) {
+            client.hello_done = true;
+        }
+        send(Message::Ready {
+            protocol: VERSION,
+            models: agent.models(),
+        });
+        for (server, why) in config.problems() {
+            send(Message::Problem { server, why });
+        }
+        return Ok(true);
     }
 
-    // Phase 1: Pure read-only preflight of root, main cursor, fork args, and EVERY resumeWork
-    // cursor BEFORE any mutation (`fork`, `configure`, `stop_others`, or starting tasks).
-    let mut root_chat = conversation.map_or_else(|| agent.root(), |id| agent.conversation(id));
-    let root_id = root_chat.id();
-    let lost = |conv: ConversationId,
-                at: Option<EntryId>,
-                subject: Option<Subject>,
-                what: String| {
-        send(Message::Lost {
-            conversation: conv,
-            after: at,
+    match command {
+        Command::Hello { .. } => {
+            send(Message::Refused {
+                why: "This connection is already open.".into(),
+                request: None,
+            });
+        }
+        Command::Create {
+            request,
+            setup,
+            actor,
+            fork,
+        } => {
+            handle_create(agent, request, setup, actor, fork, &send).await?;
+        }
+        Command::Follow {
+            conversation,
+            after,
+            setup,
+            actor,
+        } => {
+            handle_follow(
+                agent,
+                conn_id,
+                conversation,
+                after,
+                setup,
+                actor,
+                clients,
+                chat_futures,
+            )
+            .await?;
+        }
+        Command::FollowProgram { program, after } => {
+            handle_follow_program(agent, conn_id, program, after, clients, program_futures).await?;
+        }
+        Command::Leave { subject } => {
+            if let Some(client) = clients.get_mut(&conn_id) {
+                match subject {
+                    Subject::Conversation { conversation } => {
+                        client.followed_chats.remove(&conversation);
+                        client.last_skills.remove(&conversation);
+                    }
+                    Subject::Program { program } => {
+                        client.followed_programs.remove(&program);
+                    }
+                }
+            }
+        }
+        Command::SubscribeProfile => {
+            registry.ensure_fresh(agent).await?;
+            let changed: Vec<Work> = registry.works.values().cloned().collect();
+            send(Message::Registry {
+                revision: registry.revision,
+                full: true,
+                changed,
+                removed: Vec::new(),
+            });
+            registry.subscribers.insert(conn_id);
+        }
+        Command::Bind {
+            conversation,
+            request,
+            session,
+            anchor,
+            refusal,
+        } => {
+            handle_bind(
+                agent,
+                conn_id,
+                conversation,
+                request,
+                session,
+                anchor,
+                refusal,
+                clients,
+            )
+            .await?;
+        }
+        Command::Work {
             subject,
-        });
-        rejected(format!(
-            "This session does not contain {what}. Reopen from the start or check that this is the right session file."
-        ))
-    };
+            request,
+            op,
+        } => {
+            if let Some(beside_fut) =
+                handle_work(agent, conn_id, subject, request, op, clients).await?
+            {
+                questions.push(beside_fut);
+            }
+        }
+        Command::UpdateConfig { auth, catalog, mcp } => match config.apply(auth, catalog, mcp) {
+            Ok(()) => {
+                send(Message::ConfigUpdated {
+                    models: agent.models(),
+                });
+            }
+            Err(why) => {
+                send(Message::Refused { why, request: None });
+            }
+        },
+        Command::Prune { conversations } => {
+            let report = agent.prune(&conversations).await?;
+            for &deleted in &report.deleted {
+                for client in clients.values_mut() {
+                    client.followed_chats.remove(&deleted);
+                    client.last_skills.remove(&deleted);
+                }
+            }
+            send(Message::Pruned {
+                deleted: report.deleted,
+                deferred: report.deferred,
+                pruned_receipts: report.pruned_receipts,
+            });
+        }
+        Command::Ping { id } => {
+            // Checked directly on the Session's own single-threaded event loop.
+            agent.session().check_open()?;
+            send(Message::Pong { id });
+        }
+    }
+    Ok(true)
+}
 
+async fn handle_create(
+    agent: &Agent,
+    request: String,
+    setup: Setup,
+    actor: Option<MainActor>,
+    fork: Option<ForkSpec>,
+    send: &Rc<dyn Fn(Message)>,
+) -> Result<(), SessionError> {
+    let fp = fingerprint(&json!({
+        "setup": &setup,
+        "actor": &actor,
+        "fork": &fork,
+    }));
+    let is_every = setup.free_tools.iter().any(|tool| tool == EVERY_TOOL);
+    let create_setup = CreateSetup {
+        cwd: setup.cwd,
+        model: setup.model,
+        effort: setup.effort,
+        instructions: setup.instructions,
+        free_tools: (!is_every).then_some(setup.free_tools),
+    };
+    let fork_pair = fork.map(|ForkSpec { from, after }| (from, after));
+    match agent
+        .create_root_with_receipt(request.clone(), fp, create_setup, actor, fork_pair)
+        .await?
+    {
+        CreateOutcome::Created { conversation, .. } => {
+            send(Message::Created {
+                request,
+                conversation,
+            });
+        }
+        CreateOutcome::Lost {
+            conversation,
+            after,
+            why,
+        } => {
+            send(Message::Lost {
+                conversation,
+                after,
+                subject: Some(Subject::Conversation { conversation }),
+            });
+            send(Message::Refused {
+                why,
+                request: Some(request),
+            });
+        }
+        CreateOutcome::Conflict(why) => {
+            send(Message::Refused {
+                why,
+                request: Some(request),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_follow(
+    agent: &Agent,
+    conn_id: u64,
+    conversation: ConversationId,
+    after: Option<EntryId>,
+    setup: Option<Setup>,
+    actor: Option<MainActor>,
+    clients: &mut HashMap<u64, ClientState>,
+    chat_futures: &mut FuturesUnordered<ChatFuture>,
+) -> Result<(), SessionError> {
+    let Some(send) = clients.get(&conn_id).map(|c| c.send.clone()) else {
+        return Ok(());
+    };
+    let subject = Subject::Conversation { conversation };
     let conv_rec = agent
         .session()
-        .read(move |records| records.conversation(root_id))
+        .read(move |records| records.conversation(conversation))
         .await?;
-    let Some(conv_rec) = conv_rec else {
-        return lost(
-            root_id,
+    if conv_rec.is_none() {
+        send(Message::Lost {
+            conversation,
             after,
-            Some(Subject::Main),
-            format!("conversation {root_id}"),
-        );
-    };
-    if conv_rec.owner.is_some() {
-        return rejected(format!(
-            "Conversation {root_id} is a helper agent and cannot be opened as the main conversation. Open its root conversation instead."
-        ));
+            subject: Some(subject),
+        });
+        send(Message::Refused {
+            why: format!(
+                "This session does not contain conversation {conversation}. Reopen from the start or check that this is the right session file."
+            ),
+            request: None,
+        });
+        return Ok(());
     }
 
-    let mut main_view = View::open(root_chat.clone(), after).await?;
-    if let Some(after) = after
-        && !main_view.is_after(after)
+    let chat = agent.conversation(conversation);
+    let view = View::open(chat.clone(), after).await?;
+    if let Some(at) = after
+        && !view.is_after(at)
     {
-        return lost(
-            root_id,
-            Some(after),
-            Some(Subject::Main),
-            format!("position {after} in conversation {root_id}"),
-        );
+        send(Message::Lost {
+            conversation,
+            after: Some(at),
+            subject: Some(subject),
+        });
+        send(Message::Refused {
+            why: format!(
+                "This session does not contain position {at} in conversation {conversation}. Reopen from the start or check that this is the right session file."
+            ),
+            request: None,
+        });
+        return Ok(());
     }
 
-    if fork {
-        if after.is_none() {
-            return rejected("Forking requires a saved position (after) to branch from.");
-        }
-        if !resume_work.is_empty() {
-            return rejected(
-                "Forking starts a fresh branch and cannot include saved agent or program positions (resumeWork).",
-            );
-        }
+    // Only update durable actor if explicitly provided; omitting `actor` preserves the stored one.
+    if let Some(actor) = actor {
+        agent.set_main_actor(conversation, Some(actor)).await?;
+    }
+    if let Some(setup) = setup {
+        configure(agent, &chat, setup).await?;
     }
 
-    let mut seen_subjects = HashSet::new();
-    let mut preflight_agents: Vec<(ConversationId, Option<EntryId>, View)> = Vec::new();
-    let mut preflight_programs: Vec<(TaskId, ProgramView)> = Vec::new();
-    let mut resume_program_set: HashSet<TaskId> = HashSet::new();
+    if let Some(client) = clients.get_mut(&conn_id) {
+        // Force fresh skills emission on (re-)follow.
+        client.last_skills.remove(&conversation);
+        emit_skills_for_client(agent, client, conversation).await?;
+        client.push_chat_view(conn_id, conversation, view, chat_futures);
+    }
+    Ok(())
+}
 
-    let reg = agent
+async fn handle_follow_program(
+    agent: &Agent,
+    conn_id: u64,
+    program: TaskId,
+    after: Option<EntryId>,
+    clients: &mut HashMap<u64, ClientState>,
+    program_futures: &mut FuturesUnordered<ProgramFuture>,
+) -> Result<(), SessionError> {
+    let Some(send) = clients.get(&conn_id).map(|c| c.send.clone()) else {
+        return Ok(());
+    };
+    let subject = Subject::Program { program };
+    let Some(info) = agent.program_task(program).await? else {
+        send(Message::Lost {
+            conversation: ConversationId(0),
+            after,
+            subject: Some(subject),
+        });
+        send(Message::Refused {
+            why: format!(
+                "This session does not contain program {program}. Reopen from the start or check that this is the right session file."
+            ),
+            request: None,
+        });
+        return Ok(());
+    };
+    let owner_conv = info.conversation;
+    let conv_exists = agent
         .session()
-        .snapshot::<Registry>(root_id)
+        .read(move |records| records.conversation(owner_conv))
         .await?
-        .unwrap_or_default();
+        .is_some();
+    if !conv_exists {
+        send(Message::Lost {
+            conversation: owner_conv,
+            after,
+            subject: Some(subject),
+        });
+        send(Message::Refused {
+            why: format!(
+                "This session does not contain program {program}. Reopen from the start or check that this is the right session file."
+            ),
+            request: None,
+        });
+        return Ok(());
+    }
 
-    for Cursor {
-        subject,
-        after: cur,
-    } in resume_work
+    let view = ProgramView::open(agent.conversation(owner_conv), info, after).await?;
+    if let Some(at) = after
+        && !view.is_after(at)
     {
-        if !seen_subjects.insert(subject) {
-            let label = match subject {
-                Subject::Main => "main".to_owned(),
-                Subject::Agent { agent: id } => format!("agent {id}"),
-                Subject::Program { program: pid } => format!("program {pid}"),
-            };
-            return rejected(format!(
-                "Saved positions (resumeWork) list {label} more than once."
-            ));
-        }
-        match subject {
-            Subject::Main => {
-                return rejected(
-                    "Pass the main conversation's saved position in open.after instead of resumeWork.",
-                );
-            }
-            Subject::Agent { agent: id } => {
-                let exists = reg.agents.contains_key(&id)
-                    && agent
-                        .session()
-                        .read(move |records| records.conversation(id))
-                        .await?
-                        .is_some();
-                if !exists {
-                    return lost(
-                        id,
-                        cur,
-                        Some(subject),
-                        format!("agent {id} under conversation {root_id}"),
-                    );
-                }
-                let view = View::open(agent.conversation(id), cur).await?;
-                if let Some(at) = cur
-                    && !view.is_after(at)
-                {
-                    return lost(
-                        id,
-                        Some(at),
-                        Some(subject),
-                        format!("position {at} in agent {id}"),
-                    );
-                }
-                preflight_agents.push((id, cur, view));
-            }
-            Subject::Program { program: pid } => {
-                let Some(info) = agent.program_task(pid).await? else {
-                    return lost(
-                        root_id,
-                        cur,
-                        Some(subject),
-                        format!("program {pid} under conversation {root_id}"),
-                    );
-                };
-                if agent.root_of(info.conversation).await? != root_id {
-                    return lost(
-                        info.conversation,
-                        cur,
-                        Some(subject),
-                        format!("program {pid} under conversation {root_id}"),
-                    );
-                }
-                let view =
-                    ProgramView::open(agent.conversation(info.conversation), info.clone(), cur)
-                        .await?;
-                if let Some(at) = cur
-                    && !view.is_after(at)
-                {
-                    return lost(
-                        info.conversation,
-                        Some(at),
-                        Some(subject),
-                        format!("position {at} in program {pid}"),
-                    );
-                }
-                resume_program_set.insert(pid);
-                preflight_programs.push((pid, view));
-            }
-        }
+        send(Message::Lost {
+            conversation: owner_conv,
+            after: Some(at),
+            subject: Some(subject),
+        });
+        send(Message::Refused {
+            why: format!(
+                "This session does not contain position {at} in program {program}. Reopen from the start or check that this is the right session file."
+            ),
+            request: None,
+        });
+        return Ok(());
     }
 
-    // Phase 2: All preflights passed. Now mutate (`fork`, `main_actor`, `configure`, `stop_others`).
-    let final_root = if fork {
-        let at = after.expect("checked above");
-        root_chat = root_chat.fork(at).await?;
-        main_view = View::open(root_chat.clone(), Some(at)).await?;
-        root_chat.id()
-    } else {
-        root_id
-    };
-
-    if let Some(actor) = main_actor {
-        agent.set_main_actor(final_root, Some(actor)).await?;
+    if let Some(client) = clients.get_mut(&conn_id) {
+        client.push_program_view(conn_id, program, view, program_futures);
     }
-    configure(agent, &root_chat, setup).await?;
-    root_chat.stop_others().await?;
-
-    // Open views for all active/behind subagents and programs under `final_root`.
-    let mut initial_chat_views = vec![(Subject::Main, main_view)];
-    let mut initial_program_views = Vec::new();
-    let mut watched_agents = HashSet::new();
-    let mut watched_programs = HashSet::new();
-    let mut attached_programs = HashSet::new();
-    let mut agent_cursors = HashMap::new();
-
-    if !fork {
-        for (id, cur, view) in preflight_agents {
-            watched_agents.insert(id);
-            agent_cursors.insert(id, cur);
-            initial_chat_views.push((Subject::Agent { agent: id }, view));
-        }
-        for (&id, rec) in &reg.agents {
-            if watched_agents.contains(&id) {
-                continue;
-            }
-            // Refused spawns never ran or committed entries; every other registered agent
-            // without a saved cursor (archived or active) replays from the start so a client
-            // that died before saving its first position loses nothing.
-            if matches!(rec.binding, AgentBindingState::Refused { .. }) {
-                continue;
-            }
-            let view = View::open(agent.conversation(id), None).await?;
-            watched_agents.insert(id);
-            agent_cursors.insert(id, None);
-            initial_chat_views.push((Subject::Agent { agent: id }, view));
-        }
-        for (pid, view) in preflight_programs {
-            attached_programs.insert(pid);
-            if !view.is_ended() {
-                watched_programs.insert(pid);
-                initial_program_views.push((pid, view));
-            }
-        }
-        let convs: Vec<ConversationId> = std::iter::once(final_root)
-            .chain(reg.agents.keys().copied())
-            .collect();
-        for conv_id in convs {
-            let live = agent
-                .session()
-                .snapshot::<Live>(conv_id)
-                .await?
-                .unwrap_or_default();
-            for prog in live.programs {
-                if !resume_program_set.contains(&prog.task)
-                    && !attached_programs.contains(&prog.task)
-                    && let Some(info) = agent.program_task(prog.task).await?
-                {
-                    attached_programs.insert(prog.task);
-                    watched_programs.insert(prog.task);
-                    let view = ProgramView::open(agent.conversation(conv_id), info, None).await?;
-                    initial_program_views.push((prog.task, view));
-                }
-            }
-        }
-    }
-
-    Ok(ServerState {
-        root: final_root,
-        revision: 0,
-        works: BTreeMap::new(),
-        initial_chat_views,
-        initial_program_views,
-        watched_agents,
-        idle_agents: HashSet::new(),
-        agent_cancels: HashMap::new(),
-        watched_programs,
-        attached_programs,
-        agent_cursors,
-        last_skills: HashMap::new(),
-    })
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_bind(
     agent: &Agent,
-    state: &mut ServerState,
-    cmd_root: ConversationId,
-    agent_id: ConversationId,
+    conn_id: u64,
+    conversation: ConversationId,
     request: String,
     session: Option<String>,
     anchor: Option<String>,
     refusal: Option<String>,
-    send: &impl Fn(Message),
-    chat_futures: &mut ChatFutures,
-    program_futures: &mut ProgramFutures,
+    clients: &mut HashMap<u64, ClientState>,
 ) -> Result<(), SessionError> {
-    let subject = Subject::Agent { agent: agent_id };
-    if cmd_root != state.root {
+    let Some(send) = clients.get(&conn_id).map(|c| c.send.clone()) else {
+        return Ok(());
+    };
+    let subject = Subject::Conversation { conversation };
+    let exists = agent
+        .session()
+        .read(move |records| records.conversation(conversation))
+        .await?
+        .is_some();
+    if !exists {
         send(Message::Receipt {
-            root: cmd_root,
             subject,
             request,
             accepted: false,
-            reason: Some(format!(
-                "This command targets conversation {cmd_root}, but conversation {} is open.",
-                state.root
-            )),
+            reason: Some(format!("Conversation {conversation} does not exist.")),
             value: None,
         });
         return Ok(());
     }
+    let root = agent.root_of(conversation).await?;
     let decision = match (&session, &refusal) {
         (Some(s), None) if !s.trim().is_empty() => BindDecision::Bound {
             session: Some(s.clone()),
@@ -1014,33 +1004,32 @@ async fn handle_bind(
         },
         _ => {
             send(Message::Receipt {
-                root: cmd_root,
                 subject,
                 request,
                 accepted: false,
                 reason: Some(format!(
-                    "Binding agent {agent_id} requires either a non-empty session or a non-empty refusal, not both."
+                    "Binding agent {conversation} requires either a non-empty session or a non-empty refusal, not both."
                 )),
                 value: None,
             });
             return Ok(());
         }
     };
-    let key = format!("bind:{agent_id}:{request}");
+    let key = format!("bind:{conversation}:{request}");
     let fp = fingerprint(&json!({
         "type": "bind",
-        "agent": agent_id,
+        "conversation": conversation,
         "session": session,
         "anchor": anchor,
         "refusal": refusal,
     }));
     let (receipt, _) = agent
         .execute_work(
-            state.root,
+            root,
             key,
             fp,
             WorkAction::Bind {
-                agent: agent_id,
+                agent: conversation,
                 request: request.clone(),
                 decision,
             },
@@ -1048,18 +1037,20 @@ async fn handle_bind(
         .await?;
     if receipt.accepted {
         send(Message::Bound {
-            root: state.root,
-            agent: agent_id,
+            conversation,
             session: session.clone(),
             request,
             refusal,
         });
         if session.is_some() {
-            state.emit_skills(agent, subject, send).await?;
+            for client in clients.values_mut() {
+                if client.followed_chats.contains_key(&conversation) {
+                    emit_skills_for_client(agent, client, conversation).await?;
+                }
+            }
         }
     } else {
         send(Message::Receipt {
-            root: state.root,
             subject,
             request,
             accepted: false,
@@ -1067,27 +1058,22 @@ async fn handle_bind(
             value: receipt.value,
         });
     }
-    state
-        .sync_family_and_watches(agent, send, chat_futures, program_futures)
-        .await?;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_work<'a>(
     agent: &'a Agent,
-    state: &mut ServerState,
-    cmd_root: ConversationId,
+    conn_id: u64,
     subject: Subject,
     request: String,
     op: Operation,
-    send: &impl Fn(Message),
-    chat_futures: &mut ChatFutures,
-    program_futures: &mut ProgramFutures,
-) -> Result<Option<LocalBoxFuture<'a, Result<Vec<Message>, SessionError>>>, SessionError> {
+    clients: &mut HashMap<u64, ClientState>,
+) -> Result<Option<BesideFuture<'a>>, SessionError> {
+    let Some(send) = clients.get(&conn_id).map(|c| c.send.clone()) else {
+        return Ok(None);
+    };
     let reject = |why: String| {
         send(Message::Receipt {
-            root: cmd_root,
             subject,
             request: request.clone(),
             accepted: false,
@@ -1096,52 +1082,44 @@ async fn handle_work<'a>(
         });
     };
 
-    if cmd_root != state.root {
-        reject(format!(
-            "This command targets conversation {cmd_root}, but conversation {} is open.",
-            state.root
-        ));
-        return Ok(None);
-    }
-
-    // Resolve and validate subject ownership under `state.root` without mutating storage.
-    let (target_conv, target_program) = match subject {
-        Subject::Main => (state.root, None),
-        Subject::Agent { agent: id } => {
-            let reg = agent
+    let (root, target_conv, target_program) = match subject {
+        Subject::Conversation { conversation } => {
+            let exists = agent
                 .session()
-                .snapshot::<Registry>(state.root)
+                .read(move |records| records.conversation(conversation))
                 .await?
-                .unwrap_or_default();
-            if !reg.agents.contains_key(&id) {
-                reject(format!(
-                    "Agent {id} does not belong to conversation {}.",
-                    state.root
-                ));
+                .is_some();
+            if !exists {
+                reject(format!("Conversation {conversation} does not exist."));
                 return Ok(None);
             }
-            (id, None)
+            let root = agent.root_of(conversation).await?;
+            (root, conversation, None)
         }
         Subject::Program { program: pid } => {
             let Some(info) = agent.program_task(pid).await? else {
                 reject(format!("Program {pid} was not found."));
                 return Ok(None);
             };
-            if agent.root_of(info.conversation).await? != state.root {
-                reject(format!(
-                    "Program {pid} does not belong to conversation {}.",
-                    state.root
-                ));
+            let owner = info.conversation;
+            let exists = agent
+                .session()
+                .read(move |records| records.conversation(owner))
+                .await?
+                .is_some();
+            if !exists {
+                reject(format!("Program {pid} was not found."));
                 return Ok(None);
             }
-            (info.conversation, Some(pid))
+            let root = agent.root_of(owner).await?;
+            (root, owner, Some(pid))
         }
     };
 
-    // Handle read-only / ephemeral operations directly.
+    // Read-only / ephemeral operations.
     match &op {
         Operation::PreviewStop { scope } => {
-            let stop_scope = match resolve_stop_scope(state.root, subject, target_conv, *scope) {
+            let stop_scope = match resolve_stop_scope(root, subject, target_conv, *scope) {
                 Ok(s) => s,
                 Err(why) => {
                     reject(why);
@@ -1150,7 +1128,6 @@ async fn handle_work<'a>(
             };
             let preview = agent.preview_stop(stop_scope).await?;
             send(Message::Receipt {
-                root: state.root,
                 subject,
                 request,
                 accepted: true,
@@ -1162,42 +1139,41 @@ async fn handle_work<'a>(
         Operation::AskBeside { question } => {
             if let Subject::Program { program: pid } = subject {
                 reject(format!(
-                    "Program {pid} cannot answer side questions (askBeside). Send askBeside to main or an agent."
+                    "Program {pid} cannot answer side questions (askBeside). Send askBeside to a conversation."
                 ));
                 return Ok(None);
             }
-            if let Subject::Agent { agent: id } = subject {
-                let reg = agent
-                    .session()
-                    .snapshot::<Registry>(state.root)
-                    .await?
-                    .unwrap_or_default();
-                if let Some(rec) = reg.agents.get(&id) {
-                    if rec.archived {
+            let reg = agent
+                .session()
+                .snapshot::<Registry>(root)
+                .await?
+                .unwrap_or_default();
+            if target_conv != root
+                && let Some(rec) = reg.agents.get(&target_conv)
+            {
+                match &rec.binding {
+                    AgentBindingState::Pending { .. } => {
                         reject(format!(
-                            "Agent {id} is archived. Restore it before asking a side question."
+                            "Agent {target_conv} is not ready yet (waiting to be bound). Try again once it starts."
                         ));
                         return Ok(None);
                     }
-                    match &rec.binding {
-                        AgentBindingState::Pending { .. } => {
-                            reject(format!(
-                                "Agent {id} is not ready yet (waiting to be bound). Try again once it starts."
-                            ));
-                            return Ok(None);
-                        }
-                        AgentBindingState::Refused { .. } => {
-                            reject(format!(
-                                "Agent {id} never started because host binding was refused."
-                            ));
-                            return Ok(None);
-                        }
-                        AgentBindingState::Bound { .. } => {}
+                    AgentBindingState::Refused { .. } => {
+                        reject(format!(
+                            "Agent {target_conv} never started because host binding was refused."
+                        ));
+                        return Ok(None);
                     }
+                    AgentBindingState::Bound { .. } => {}
                 }
             }
+            if reg.is_archived(target_conv) {
+                reject(format!(
+                    "Agent {target_conv} is archived. Restore it before asking a side question."
+                ));
+                return Ok(None);
+            }
             send(Message::Receipt {
-                root: state.root,
                 subject,
                 request: request.clone(),
                 accepted: true,
@@ -1205,10 +1181,12 @@ async fn handle_work<'a>(
                 value: None,
             });
             let chat = agent.conversation(target_conv);
-            let root = state.root;
             let question = question.clone();
-            let fut = async move { ask_beside(root, subject, &chat, request, question).await }
-                .boxed_local();
+            let fut = async move {
+                let res = ask_beside(subject, &chat, request, question).await;
+                (conn_id, res)
+            }
+            .boxed_local();
             return Ok(Some(fut));
         }
         _ => {}
@@ -1226,7 +1204,7 @@ async fn handle_work<'a>(
         Operation::Submit { content, mode } => {
             if let Some(pid) = target_program {
                 reject(format!(
-                    "Program {pid} cannot accept messages (submit). Send messages to main or an agent."
+                    "Program {pid} cannot accept messages (submit). Send messages to a conversation."
                 ));
                 return Ok(None);
             }
@@ -1252,7 +1230,7 @@ async fn handle_work<'a>(
         Operation::Configure { setup } => {
             if let Some(pid) = target_program {
                 reject(format!(
-                    "Program {pid} cannot be reconfigured (configure). Configure main or an agent instead."
+                    "Program {pid} cannot be reconfigured (configure). Configure a conversation instead."
                 ));
                 return Ok(None);
             }
@@ -1269,7 +1247,7 @@ async fn handle_work<'a>(
         Operation::Compact { instructions } => {
             if let Some(pid) = target_program {
                 reject(format!(
-                    "Program {pid} cannot be compacted (compact). Compact main or an agent instead."
+                    "Program {pid} cannot be compacted (compact). Compact a conversation instead."
                 ));
                 return Ok(None);
             }
@@ -1284,7 +1262,7 @@ async fn handle_work<'a>(
         Operation::Continue => {
             if let Some(pid) = target_program {
                 reject(format!(
-                    "Program {pid} cannot be continued (continue). Continue main or an agent instead."
+                    "Program {pid} cannot be continued (continue). Continue a conversation instead."
                 ));
                 return Ok(None);
             }
@@ -1328,56 +1306,54 @@ async fn handle_work<'a>(
             }
         }
         Operation::Archive => {
-            let Subject::Agent { agent: id } = subject else {
+            let Subject::Conversation { conversation } = subject else {
                 reject(
-                    "Only a helper agent can be archived (archive requires an agent subject)."
+                    "Only a conversation can be archived (archive requires a conversation subject)."
                         .into(),
                 );
                 return Ok(None);
             };
-            WorkAction::ArchiveAgent { target: id }
+            WorkAction::ArchiveAgent {
+                target: conversation,
+            }
         }
         Operation::Restore { name } => {
-            let Subject::Agent { agent: id } = subject else {
+            let Subject::Conversation { conversation } = subject else {
                 reject(
-                    "Only a helper agent can be restored (restore requires an agent subject)."
+                    "Only a conversation can be restored (restore requires a conversation subject)."
                         .into(),
                 );
                 return Ok(None);
             };
-            WorkAction::RestoreAgent { target: id, name }
+            WorkAction::RestoreAgent {
+                target: conversation,
+                name,
+            }
         }
         Operation::StopGroup {
             scope,
             expected,
             selected,
         } => {
-            let stop_scope = match resolve_stop_scope(state.root, subject, target_conv, scope) {
+            let stop_scope = match resolve_stop_scope(root, subject, target_conv, scope) {
                 Ok(s) => s,
                 Err(why) => {
                     reject(why);
                     return Ok(None);
                 }
             };
-            let reg = agent
-                .session()
-                .snapshot::<Registry>(state.root)
-                .await?
-                .unwrap_or_default();
             let mut expected_targets = Vec::with_capacity(expected.len());
             for entry in expected {
                 match entry.subject {
-                    Subject::Main => {
-                        expected_targets.push(ExpectedStopTarget::Conversation {
-                            conversation: state.root,
-                            run: entry.run,
-                        });
-                    }
-                    Subject::Agent { agent: id } => {
-                        if !reg.agents.contains_key(&id) {
+                    Subject::Conversation { conversation: id } => {
+                        let exists = agent
+                            .session()
+                            .read(move |records| records.conversation(id))
+                            .await?
+                            .is_some();
+                        if !exists || agent.root_of(id).await? != root {
                             reject(format!(
-                                "Nothing was stopped because expected agent {id} does not belong to conversation {}.",
-                                state.root
+                                "Nothing was stopped because expected conversation {id} does not belong to conversation {root}."
                             ));
                             return Ok(None);
                         }
@@ -1396,10 +1372,9 @@ async fn handle_work<'a>(
                             ));
                             return Ok(None);
                         };
-                        if agent.root_of(info.conversation).await? != state.root {
+                        if agent.root_of(info.conversation).await? != root {
                             reject(format!(
-                                "Nothing was stopped because expected program {pid} does not belong to conversation {}.",
-                                state.root
+                                "Nothing was stopped because expected program {pid} does not belong to conversation {root}."
                             ));
                             return Ok(None);
                         }
@@ -1423,10 +1398,9 @@ async fn handle_work<'a>(
     };
 
     let key = format!("{}:{request}", subject.receipt_key());
-    let (receipt, outcome) = agent.execute_work(state.root, key, fp, action).await?;
+    let (receipt, outcome) = agent.execute_work(root, key, fp, action).await?;
 
     send(Message::Receipt {
-        root: state.root,
         subject,
         request: request.clone(),
         accepted: receipt.accepted,
@@ -1434,12 +1408,12 @@ async fn handle_work<'a>(
         value: receipt.value,
     });
 
-    // Emit Submission frames for affected user/compact requests (including withdrawn drafts on
-    // Stop / StopGroup / Archive and idempotent replays of Submit / Compact / Withdraw).
+    // Emit Submission frames for affected user/compact requests to every connection following
+    // the conversation.
     let mut emitted_subs = HashSet::new();
     for (conv_id, req_id) in outcome.submission_updates {
         if emitted_subs.insert((conv_id, req_id.clone())) {
-            emit_submission(agent, state.root, conv_id, req_id, send).await?;
+            emit_submission(agent, conv_id, req_id, clients).await?;
         }
     }
     if outcome.replayed
@@ -1447,16 +1421,17 @@ async fn handle_work<'a>(
         && let Some(req_id) = replay_sub_req
         && emitted_subs.insert((target_conv, req_id.clone()))
     {
-        emit_submission(agent, state.root, target_conv, req_id, send).await?;
+        emit_submission(agent, target_conv, req_id, clients).await?;
     }
 
     if is_configure && receipt.accepted {
-        state.emit_skills(agent, subject, send).await?;
+        for client in clients.values_mut() {
+            if client.followed_chats.contains_key(&target_conv) {
+                emit_skills_for_client(agent, client, target_conv).await?;
+            }
+        }
     }
 
-    state
-        .sync_family_and_watches(agent, send, chat_futures, program_futures)
-        .await?;
     Ok(None)
 }
 
@@ -1472,49 +1447,69 @@ fn resolve_stop_scope(
             program,
         }),
         (Subject::Program { .. }, Some(PreviewScope::Family)) => Err(
-            "Stopping the whole conversation family (scope: family) must target the main conversation."
+            "Stopping the whole conversation family (scope: family) must target a root conversation."
                 .into(),
         ),
-        (Subject::Agent { agent }, None | Some(PreviewScope::Turn)) => Ok(StopScope::Turn {
-            conversation: agent,
-        }),
-        (Subject::Agent { .. }, Some(PreviewScope::Family)) => Err(
-            "Stopping the whole conversation family (scope: family) must target the main conversation."
-                .into(),
-        ),
-        (Subject::Main, None | Some(PreviewScope::Turn)) => {
-            Ok(StopScope::Turn { conversation: root })
+        (Subject::Conversation { conversation }, None | Some(PreviewScope::Turn)) => {
+            Ok(StopScope::Turn { conversation })
         }
-        (Subject::Main, Some(PreviewScope::Family)) => Ok(StopScope::Family { root }),
+        (Subject::Conversation { conversation }, Some(PreviewScope::Family)) => {
+            if conversation != root {
+                return Err(
+                    "Stopping the whole conversation family (scope: family) must target a root conversation."
+                        .into(),
+                );
+            }
+            Ok(StopScope::Family { root })
+        }
     }
+}
+
+async fn emit_skills_for_client(
+    agent: &Agent,
+    client: &mut ClientState,
+    conv_id: ConversationId,
+) -> Result<(), SessionError> {
+    let skills = agent.conversation(conv_id).skills().await?;
+    if client.last_skills.get(&conv_id) != Some(&skills) {
+        (client.send)(Message::Stream {
+            subject: Subject::Conversation {
+                conversation: conv_id,
+            },
+            frame: Frame::Skills {
+                skills: skills.clone(),
+            },
+        });
+        client.last_skills.insert(conv_id, skills);
+    }
+    Ok(())
 }
 
 async fn emit_submission(
     agent: &Agent,
-    root: ConversationId,
     conv_id: ConversationId,
     request: String,
-    send: &impl Fn(Message),
+    clients: &HashMap<u64, ClientState>,
 ) -> Result<(), SessionError> {
     let chat = agent.conversation(conv_id);
     let submission = chat.submission(&request).await?;
     if let Some(SubmissionProgress::Input(progress)) = submission.map(|s| s.progress) {
-        let subject = if conv_id == root {
-            Subject::Main
-        } else {
-            Subject::Agent { agent: conv_id }
-        };
-        send(Message::Stream {
-            root,
-            subject,
+        let msg = Message::Stream {
+            subject: Subject::Conversation {
+                conversation: conv_id,
+            },
             frame: Frame::Submission { request, progress },
-        });
+        };
+        for client in clients.values() {
+            if client.followed_chats.contains_key(&conv_id) {
+                (client.send)(msg.clone());
+            }
+        }
     }
     Ok(())
 }
 
 async fn ask_beside(
-    root: ConversationId,
     subject: Subject,
     chat: &Conversation,
     request: String,
@@ -1527,7 +1522,6 @@ async fn ask_beside(
     };
     let usage = beside.usage;
     Ok(vec![Message::Stream {
-        root,
         subject,
         frame: Frame::Beside {
             request,
@@ -1537,33 +1531,44 @@ async fn ask_beside(
     }])
 }
 
-async fn build_family(
-    agent: &Agent,
-    root: ConversationId,
-) -> Result<BTreeMap<Subject, Work>, SessionError> {
-    Ok(build_family_snapshot(agent, root).await?.0)
+async fn build_all_works(agent: &Agent) -> Result<BTreeMap<Subject, Work>, SessionError> {
+    let mut roots = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = agent
+            .session()
+            .read(move |records| {
+                records.scan_conversations(ConversationQuery::default(), 64, cursor)
+            })
+            .await?;
+        for conv in page.items {
+            if conv.owner.is_none() {
+                roots.push(conv.id);
+            }
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let mut works = BTreeMap::new();
+    for root in roots {
+        build_tree_works(agent, root, &mut works).await?;
+    }
+    Ok(works)
 }
 
-async fn build_family_snapshot(
+async fn build_tree_works(
     agent: &Agent,
     root: ConversationId,
-) -> Result<
-    (
-        BTreeMap<Subject, Work>,
-        Registry,
-        Vec<(ConversationId, TaskId)>,
-    ),
-    SessionError,
-> {
-    let mut works = BTreeMap::new();
-    let mut live_programs = Vec::new();
+    works: &mut BTreeMap<Subject, Work>,
+) -> Result<(), SessionError> {
     let reg = agent
         .session()
         .snapshot::<Registry>(root)
         .await?
         .unwrap_or_default();
 
-    // Main conversation work item.
     let main_live = agent
         .session()
         .snapshot::<Live>(root)
@@ -1571,10 +1576,12 @@ async fn build_family_snapshot(
         .unwrap_or_default();
     let main_settings = agent.conversation(root).settings().await?;
     let main_session = agent.main_actor(root).await?.map(|a: MainActor| a.session);
+    let main_last_entry = latest_conversation_entry(agent, root).await?;
     works.insert(
-        Subject::Main,
+        Subject::Conversation { conversation: root },
         work_for_conversation(
-            Subject::Main,
+            Subject::Conversation { conversation: root },
+            root,
             root,
             main_session,
             None,
@@ -1583,45 +1590,83 @@ async fn build_family_snapshot(
             None,
             &main_live,
             &main_settings,
+            main_last_entry,
         ),
     );
     for prog in &main_live.programs {
-        live_programs.push((root, prog.task));
         works.insert(
             Subject::Program { program: prog.task },
-            work_for_program(root, prog),
+            work_for_program(root, root, prog),
         );
     }
 
-    // Registered subagents and their active programs.
     for (&id, rec) in &reg.agents {
+        let exists = agent
+            .session()
+            .read(move |records| records.conversation(id))
+            .await?
+            .is_some();
+        if !exists {
+            continue;
+        }
         let live = agent
             .session()
             .snapshot::<Live>(id)
             .await?
             .unwrap_or_default();
         let settings = agent.conversation(id).settings().await?;
+        let last_entry = latest_conversation_entry(agent, id).await?;
         works.insert(
-            Subject::Agent { agent: id },
-            work_for_registered_agent(id, rec, &live, &settings),
+            Subject::Conversation { conversation: id },
+            work_for_registered_agent(root, id, rec, &live, &settings, last_entry),
         );
         for prog in &live.programs {
-            live_programs.push((id, prog.task));
             works.insert(
                 Subject::Program { program: prog.task },
-                work_for_program(id, prog),
+                work_for_program(root, id, prog),
             );
         }
     }
+    Ok(())
+}
 
-    Ok((works, reg, live_programs))
+/// Latest durable conversation-owned entry ID on `conv_id` (matching `Frame::Position.after`).
+async fn latest_conversation_entry(
+    agent: &Agent,
+    conv_id: ConversationId,
+) -> Result<Option<EntryId>, SessionError> {
+    let mut cursor = None;
+    loop {
+        let query = EntryQuery {
+            conversation: conv_id,
+            oldest: None,
+            newest: None,
+            order: Some(ScanOrder::Descending),
+        };
+        let page = agent
+            .session()
+            .read(move |records| records.scan_entries(query, 16, cursor))
+            .await?;
+        for entry in page.items {
+            if !is_program_owned(&entry) {
+                return Ok(Some(entry.id));
+            }
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 fn work_for_registered_agent(
+    root: ConversationId,
     id: ConversationId,
     rec: &AgentRecord,
     live: &Live,
     settings: &Settings,
+    last_entry: Option<EntryId>,
 ) -> Work {
     let (session, bind_override) = match &rec.binding {
         AgentBindingState::Pending { request, .. } => (
@@ -1635,7 +1680,8 @@ fn work_for_registered_agent(
     };
     let origin = origin_of(rec);
     work_for_conversation(
-        Subject::Agent { agent: id },
+        Subject::Conversation { conversation: id },
+        root,
         rec.parent,
         session,
         origin,
@@ -1644,12 +1690,14 @@ fn work_for_registered_agent(
         bind_override,
         live,
         settings,
+        last_entry,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn work_for_conversation(
     subject: Subject,
+    root: ConversationId,
     owner: ConversationId,
     session: Option<String>,
     origin: Option<WorkOrigin>,
@@ -1658,6 +1706,7 @@ fn work_for_conversation(
     binding_state: Option<(WorkPhase, Option<String>, Option<String>)>,
     live: &Live,
     settings: &Settings,
+    last_entry: Option<EntryId>,
 ) -> Work {
     let holds: Vec<HoldRef> = match &live.run {
         Some(run) => live
@@ -1697,6 +1746,7 @@ fn work_for_conversation(
     };
     Work {
         subject,
+        root,
         session,
         owner,
         origin,
@@ -1709,41 +1759,11 @@ fn work_for_conversation(
         holds,
         error,
         bind_request,
+        last_entry,
     }
 }
 
-fn work_for_program_info(info: &attnx_agent::ProgramTaskInfo) -> Work {
-    let title = info
-        .description
-        .clone()
-        .unwrap_or_else(|| info.call.name.clone());
-    let phase = if info.background {
-        WorkPhase::Background
-    } else {
-        WorkPhase::Foreground
-    };
-    Work {
-        subject: Subject::Program { program: info.task },
-        session: None,
-        owner: info.conversation,
-        origin: Some(WorkOrigin {
-            generation: info.generation,
-            call: info.call.id.clone(),
-            program: None,
-        }),
-        title,
-        phase,
-        run: Some(info.task),
-        archived: false,
-        model: None,
-        effort: None,
-        holds: Vec::new(),
-        error: None,
-        bind_request: None,
-    }
-}
-
-fn work_for_program(owner: ConversationId, prog: &LiveProgram) -> Work {
+fn work_for_program(root: ConversationId, owner: ConversationId, prog: &LiveProgram) -> Work {
     let mut holds = Vec::new();
     if prog.status == SlotStatus::Asking {
         holds.push(HoldRef {
@@ -1776,6 +1796,7 @@ fn work_for_program(owner: ConversationId, prog: &LiveProgram) -> Work {
     });
     Work {
         subject: Subject::Program { program: prog.task },
+        root,
         session: None,
         owner,
         origin: Some(WorkOrigin {
@@ -1792,6 +1813,7 @@ fn work_for_program(owner: ConversationId, prog: &LiveProgram) -> Work {
         holds,
         error: None,
         bind_request: None,
+        last_entry: None,
     }
 }
 
@@ -1803,12 +1825,8 @@ fn origin_of(rec: &AgentRecord) -> Option<WorkOrigin> {
     })
 }
 
-fn read(line: &str) -> Result<Command, SessionError> {
-    serde_json::from_str(line).or_else(|error| rejected(format!("Could not read command: {error}")))
-}
-
-fn rejected<T>(why: impl Into<String>) -> Result<T, SessionError> {
-    Err(SessionError::Rejected(why.into()))
+fn read(line: &str) -> Result<Command, String> {
+    serde_json::from_str(line).map_err(|error| format!("Could not read command: {error}"))
 }
 
 async fn configure(agent: &Agent, chat: &Conversation, setup: Setup) -> Result<(), SessionError> {

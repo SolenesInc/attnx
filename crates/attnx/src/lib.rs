@@ -12,6 +12,6 @@ pub use chatgpt::{ChatGptAccount, SignedIn};
 pub use clock::SystemClock;
 pub use files::LocalFiles;
 pub use http::Client;
-pub use mcp::{McpProblem, McpServers};
+pub use mcp::{McpManager, McpNotice, McpProblem, McpServers};
 pub use prompt::coding_sections;
 pub use shell::Bash;

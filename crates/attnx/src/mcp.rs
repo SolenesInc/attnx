@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::net::IpAddr;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +12,7 @@ use attnx_tools::show_image;
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use futures::FutureExt;
+use futures::channel::oneshot;
 use futures::future::{LocalBoxFuture, join_all};
 use futures::lock::Mutex;
 use reqwest::redirect::Policy;
@@ -32,6 +33,7 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::process::Command;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::http::whole;
@@ -82,7 +84,7 @@ impl McpServer {
     }
 }
 
-/// The MCP servers whose tools an agent has. A tool of theirs is called `mcp__server__tool`.
+/// The MCP servers whose tools an agent has (synchronous startup for standalone `attnx run`).
 #[derive(Default)]
 pub struct McpServers {
     running: Vec<Rc<Server>>,
@@ -95,7 +97,15 @@ pub struct McpProblem {
     pub why: String,
 }
 
+/// Asynchronous lifecycle event emitted by [`McpManager`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpNotice {
+    Problem(McpProblem),
+    Ready { server: String, tools: Vec<String> },
+}
+
 type Running = RunningService<RoleClient, ClientConfig>;
+type RefreshFn = Rc<dyn Fn(Rc<Server>, Vec<rmcp::model::Tool>, Option<String>)>;
 
 /// A program that is not a server yet. Dropping it kills the program and all that it started. rmcp
 /// does this too, but in a task, and attnx can end before the task runs.
@@ -122,6 +132,7 @@ struct Server {
     connection: Mutex<Connection>,
     failed_starts: Cell<usize>,
     why_not_started: RefCell<String>,
+    on_refresh: Option<RefreshFn>,
 }
 
 struct Connection {
@@ -180,11 +191,7 @@ impl McpServers {
                 .peer_info()
                 .and_then(|info| info.instructions.clone());
             if let Some(instructions) = instructions {
-                let text = format!(
-                    "The MCP server {name}, whose tools begin with {}, says:\n\n{instructions}",
-                    full_name(&name, "")
-                );
-                host = host.section(Section::new(full_name(&name, ""), move |_| text.clone()));
+                host = host.section(instructions_section(&name, instructions));
             }
             let server = Rc::new(Server {
                 name: name.clone(),
@@ -193,6 +200,7 @@ impl McpServers {
                 connection: Mutex::new(Connection::new(running)),
                 failed_starts: Cell::default(),
                 why_not_started: RefCell::default(),
+                on_refresh: None,
             });
             for tool in tools {
                 let full_name = full_name(&name, &tool.name);
@@ -222,11 +230,351 @@ impl McpServers {
     /// Ends the connections, and the programs with them.
     pub async fn stop(self) {
         let stops = self.running.iter().map(async |server| {
-            let mut connection = server.connection.lock().await;
-            let _ = connection.running.close_with_timeout(STOP).await;
+            server.close().await;
         });
         join_all(stops).await;
     }
+}
+
+/// Asynchronous, live-updatable MCP server manager for `attnx serve`.
+///
+/// Servers connect on local background tasks after the database and socket are open, are keyed and
+/// diffed by server name on `UpdateConfig`, refresh their tools and instructions on reconnect, and
+/// stop cleanly on shutdown.
+#[derive(Clone)]
+pub struct McpManager(Rc<McpManagerInner>);
+
+struct McpManagerInner {
+    host: Rc<Host>,
+    hidden: Vec<String>,
+    notify: Rc<dyn Fn(McpNotice)>,
+    state: RefCell<McpManagerState>,
+}
+
+#[derive(Default)]
+struct McpManagerState {
+    next_gen: u64,
+    entries: BTreeMap<String, ManagedServer>,
+    problems: BTreeMap<String, Vec<McpProblem>>,
+    stopping: Vec<JoinHandle<()>>,
+}
+
+struct ManagedServer {
+    generation: u64,
+    raw_config: Value,
+    cancel: Option<oneshot::Sender<()>>,
+    server: Option<Rc<Server>>,
+}
+
+impl McpManager {
+    pub fn new(host: Rc<Host>, hidden: &[&str], notify: impl Fn(McpNotice) + 'static) -> Self {
+        Self(Rc::new(McpManagerInner {
+            host,
+            hidden: hidden.iter().map(|s| (*s).into()).collect(),
+            notify: Rc::new(notify),
+            state: RefCell::default(),
+        }))
+    }
+
+    /// Diffs the desired MCP servers against the active set by server name.
+    ///
+    /// - Unchanged entries keep their live connection (or in-flight connect).
+    /// - Removed or changed entries cancel in-flight connects, remove their tools/sections, and
+    ///   stop their previous connection asynchronously.
+    /// - New or changed entries connect asynchronously on the `LocalSet`.
+    pub fn apply(&self, desired: BTreeMap<String, Value>) {
+        let mut to_stop = Vec::new();
+        let mut to_start = Vec::new();
+
+        {
+            let mut state = self.0.state.borrow_mut();
+            state.stopping.retain(|h| !h.is_finished());
+
+            let obsolete: Vec<String> = state
+                .entries
+                .iter()
+                .filter(|&(name, entry)| desired.get(name) != Some(&entry.raw_config))
+                .map(|(name, _)| name.clone())
+                .collect();
+
+            for name in obsolete {
+                if let Some(mut entry) = state.entries.remove(&name) {
+                    drop(entry.cancel.take());
+                    if let Some(server) = entry.server.take() {
+                        to_stop.push(server);
+                    }
+                }
+                state.problems.remove(&name);
+                self.0.host.remove_mcp_server(&name);
+            }
+
+            for (name, raw_config) in desired {
+                if state.entries.contains_key(&name) {
+                    continue;
+                }
+                state.next_gen += 1;
+                let generation = state.next_gen;
+                let (cancel_tx, cancel_rx) = oneshot::channel();
+                state.entries.insert(
+                    name.clone(),
+                    ManagedServer {
+                        generation,
+                        raw_config: raw_config.clone(),
+                        cancel: Some(cancel_tx),
+                        server: None,
+                    },
+                );
+                to_start.push((name, generation, raw_config, cancel_rx));
+            }
+        }
+
+        if !to_stop.is_empty() {
+            let mut state = self.0.state.borrow_mut();
+            for server in to_stop {
+                let handle = tokio::task::spawn_local(async move {
+                    server.close().await;
+                });
+                state.stopping.push(handle);
+            }
+        }
+
+        for (name, generation, raw_config, cancel_rx) in to_start {
+            let manager = self.clone();
+            tokio::task::spawn_local(async move {
+                manager
+                    .connect_entry(name, generation, raw_config, cancel_rx)
+                    .await;
+            });
+        }
+    }
+
+    async fn connect_entry(
+        self,
+        name: String,
+        generation: u64,
+        raw_config: Value,
+        cancel_rx: oneshot::Receiver<()>,
+    ) {
+        let how: McpServer = match serde_json::from_value(raw_config) {
+            Ok(how) => how,
+            Err(_) => {
+                self.record_error(
+                    &name,
+                    generation,
+                    "its settings name no url and no command, or are not right".into(),
+                );
+                return;
+            }
+        };
+
+        let hidden = self.0.hidden.clone();
+        let started = tokio::select! {
+            biased;
+            _ = cancel_rx => return,
+            res = start(&how, &hidden) => res,
+        };
+
+        let (mut running, tools) = match started {
+            Ok(started) => started,
+            Err(why) => {
+                self.record_error(&name, generation, why);
+                return;
+            }
+        };
+
+        let still_current = self
+            .0
+            .state
+            .borrow()
+            .entries
+            .get(&name)
+            .is_some_and(|e| e.generation == generation);
+        if !still_current {
+            let _ = running.close_with_timeout(STOP).await;
+            return;
+        }
+
+        let instructions = running
+            .peer_info()
+            .and_then(|info| info.instructions.clone());
+        let weak: Weak<McpManagerInner> = Rc::downgrade(&self.0);
+        let refresh_name = name.clone();
+        let on_refresh: RefreshFn = Rc::new(move |server, tools, instructions| {
+            if let Some(inner) = weak.upgrade() {
+                McpManager(inner).install_overlay(
+                    &refresh_name,
+                    generation,
+                    server,
+                    tools,
+                    instructions,
+                );
+            }
+        });
+        let server = Rc::new(Server {
+            name: name.clone(),
+            how,
+            hidden,
+            connection: Mutex::new(Connection::new(running)),
+            failed_starts: Cell::default(),
+            why_not_started: RefCell::default(),
+            on_refresh: Some(on_refresh),
+        });
+
+        let still_current = {
+            let mut state = self.0.state.borrow_mut();
+            match state.entries.get_mut(&name) {
+                Some(entry) if entry.generation == generation => {
+                    entry.cancel = None;
+                    entry.server = Some(server.clone());
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !still_current {
+            server.close().await;
+            return;
+        }
+
+        self.install_overlay(&name, generation, server, tools, instructions);
+    }
+
+    fn record_error(&self, name: &str, generation: u64, why: String) {
+        let mut state = self.0.state.borrow_mut();
+        let Some(entry) = state.entries.get_mut(name) else {
+            return;
+        };
+        if entry.generation != generation {
+            return;
+        }
+        entry.cancel = None;
+        let problem = McpProblem {
+            server: name.to_owned(),
+            why,
+        };
+        state
+            .problems
+            .insert(name.to_owned(), vec![problem.clone()]);
+        drop(state);
+        (self.0.notify)(McpNotice::Problem(problem));
+    }
+
+    fn install_overlay(
+        &self,
+        name: &str,
+        generation: u64,
+        server: Rc<Server>,
+        tools: Vec<rmcp::model::Tool>,
+        instructions: Option<String>,
+    ) {
+        let still_current = self
+            .0
+            .state
+            .borrow()
+            .entries
+            .get(name)
+            .is_some_and(|e| e.generation == generation);
+        if !still_current {
+            return;
+        }
+
+        let mut seen = HashSet::new();
+        let mut installed: Vec<Rc<dyn Tool>> = Vec::new();
+        let mut tool_names: Vec<String> = Vec::new();
+        let mut problems: Vec<McpProblem> = Vec::new();
+
+        for tool in tools {
+            let full = full_name(name, &tool.name);
+            if full.len() > LONGEST_NAME
+                || !seen.insert(full.clone())
+                || self.0.host.has_tool_outside_mcp(name, &full)
+            {
+                problems.push(McpProblem {
+                    server: name.to_owned(),
+                    why: format!("its tool {} has a name that cannot be used", tool.name),
+                });
+                continue;
+            }
+            let description = tool.description.map(String::from).or(tool.title);
+            tool_names.push(full.clone());
+            installed.push(Rc::new(McpTool {
+                server: server.clone(),
+                name: tool.name.into(),
+                spec: ToolSpec {
+                    name: full,
+                    description: description.unwrap_or_default(),
+                    parameters: Value::Object((*tool.input_schema).clone()),
+                },
+            }));
+        }
+
+        let section = instructions.map(|text| instructions_section(name, text));
+        self.0.host.set_mcp_server(name, installed, section);
+
+        {
+            let mut state = self.0.state.borrow_mut();
+            if problems.is_empty() {
+                state.problems.remove(name);
+            } else {
+                state.problems.insert(name.to_owned(), problems.clone());
+            }
+        }
+
+        for problem in problems {
+            (self.0.notify)(McpNotice::Problem(problem));
+        }
+        (self.0.notify)(McpNotice::Ready {
+            server: name.to_owned(),
+            tools: tool_names,
+        });
+    }
+
+    /// Current active problems across all managed MCP servers.
+    pub fn problems(&self) -> Vec<(String, String)> {
+        self.0
+            .state
+            .borrow()
+            .problems
+            .values()
+            .flatten()
+            .map(|p| (p.server.clone(), p.why.clone()))
+            .collect()
+    }
+
+    /// Cancels all in-flight connects, stops all running MCP servers (and their child processes),
+    /// and clears all MCP overlays from `Host`.
+    pub async fn stop_all(&self) {
+        let (servers, stopping) = {
+            let mut state = self.0.state.borrow_mut();
+            let entries = std::mem::take(&mut state.entries);
+            state.problems.clear();
+            let mut servers = Vec::new();
+            for (name, mut entry) in entries {
+                drop(entry.cancel.take());
+                self.0.host.remove_mcp_server(&name);
+                if let Some(server) = entry.server.take() {
+                    servers.push(server);
+                }
+            }
+            let stopping = std::mem::take(&mut state.stopping);
+            (servers, stopping)
+        };
+
+        let stops = servers.iter().map(async |server| {
+            server.close().await;
+        });
+        join_all(stops).await;
+        for handle in stopping {
+            let _ = handle.await;
+        }
+    }
+}
+
+fn instructions_section(name: &str, instructions: String) -> Section {
+    let prefix = full_name(name, "");
+    let text =
+        format!("The MCP server {name}, whose tools begin with {prefix}, says:\n\n{instructions}");
+    Section::new(prefix, move |_| text.clone())
 }
 
 /// The name that a model knows a tool by. Models take no other characters.
@@ -406,8 +754,13 @@ fn is_out_of_reach(error: &ServiceError) -> bool {
 }
 
 impl Server {
-    /// Starts the server again when it has ended.
-    async fn call(&self, asked: CallToolRequestParams) -> Result<CallToolResult, String> {
+    async fn close(&self) {
+        let mut connection = self.connection.lock().await;
+        let _ = connection.running.close_with_timeout(STOP).await;
+    }
+
+    /// Starts the server again when it has ended, propagating any refreshed tools and instructions.
+    async fn call(self: &Rc<Self>, asked: CallToolRequestParams) -> Result<CallToolResult, String> {
         let failed_starts = self.failed_starts.get();
         let mut connection = self.connection.lock().await;
         if connection.has_ended() {
@@ -417,7 +770,15 @@ impl Server {
             }
             let _ = connection.running.close_with_timeout(STOP).await;
             match start(&self.how, &self.hidden).await {
-                Ok((running, _)) => *connection = Connection::new(running),
+                Ok((running, tools)) => {
+                    let instructions = running
+                        .peer_info()
+                        .and_then(|info| info.instructions.clone());
+                    *connection = Connection::new(running);
+                    if let Some(on_refresh) = &self.on_refresh {
+                        on_refresh(self.clone(), tools, instructions);
+                    }
+                }
                 Err(why) => {
                     self.failed_starts.set(failed_starts + 1);
                     self.why_not_started.replace(why.clone());

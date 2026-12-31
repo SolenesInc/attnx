@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser};
 use host::account;
 use tokio::runtime::Builder;
+use tokio::task::LocalSet;
 
 mod catalog;
 mod host;
@@ -50,12 +51,20 @@ struct Run {
     effort: Option<String>,
 }
 
-/// Work for another program, which sends and gets lines of JSON on the standard input and output.
+/// Work for another program over a Unix domain socket or standard input and output.
 #[derive(Args)]
 struct Serve {
-    /// Says that the client is on the standard input and output.
-    #[arg(long, required = true)]
+    /// Serve one client on the standard input and output.
+    #[arg(long, conflicts_with = "socket", required_unless_present = "socket")]
     stdio: bool,
+    /// Listen for clients on this Unix domain socket (mode 0600).
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "stdio",
+        required_unless_present = "stdio"
+    )]
+    socket: Option<std::path::PathBuf>,
     /// The file that keeps the session. It is made when it is not there.
     #[arg(long, value_name = "FILE")]
     session: std::path::PathBuf,
@@ -64,9 +73,15 @@ struct Serve {
 fn main() -> ExitCode {
     let done = match Command::parse() {
         Command::Run(options) => block_on(run::run(options)),
-        Command::Serve(Serve { session, .. }) => block_on(async {
-            serve::serve(&session).await?;
-            Ok(ExitCode::SUCCESS)
+        Command::Serve(Serve {
+            stdio: _,
+            socket,
+            session,
+        }) => block_on(async move {
+            match socket {
+                Some(path) => serve::serve_socket(&path, &session).await,
+                None => serve::serve_stdio(&session).await,
+            }
         }),
         Command::Models { all } => host::models(all).map(|models| {
             println!("{}", serde_json::json!(models));
@@ -91,7 +106,8 @@ fn main() -> ExitCode {
 
 fn block_on<T>(work: impl Future<Output = Result<T, Box<dyn Error>>>) -> Result<T, Box<dyn Error>> {
     let runtime = Builder::new_current_thread().enable_all().build()?;
-    let done = runtime.block_on(work);
+    let local = LocalSet::new();
+    let done = local.block_on(&runtime, work);
     // A disk that does not answer must not keep the program.
     runtime.shutdown_background();
     if let Ok(account) = account() {

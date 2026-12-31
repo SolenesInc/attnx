@@ -154,6 +154,7 @@ fn a_model_uses_the_tools_of_a_server() {
     let count = called("b", "mcp__notes__count", json!({}));
     let service = Service::new([whole([call]), whole([count]), whole([said("Two.")])]);
     let mut client = Client::start_with(&folder, &service, &Value::Null, &notes.servers());
+    client.wait_mcp_ready("notes");
     client.ask("r1", "Which notes are about tea?");
     let request = service.requests.recv().unwrap();
     let mut tools = request["tools"].as_array().unwrap().iter();
@@ -197,6 +198,7 @@ fn a_server_that_fails_at_a_call_keeps_its_session() {
     let call = |id, tool: &str| whole([called(id, &format!("mcp__notes__{tool}"), json!({}))]);
     let service = Service::new([call("a", "fail"), call("b", "count"), whole([said("Two.")])]);
     let mut client = Client::start_with(&folder, &service, &Value::Null, &notes.servers());
+    client.wait_mcp_ready("notes");
     client.ask("r1", "go");
     let failed = allow_until_done(&mut client);
     assert!(failed["text"].as_str().unwrap().contains("500"), "{failed}");
@@ -230,9 +232,16 @@ fn a_server_that_cannot_be_used_is_a_problem_and_learns_no_key() {
     });
     let service = Service::new([]);
     let mut client = Client::start_with(&folder, &service, &Value::Null, &servers);
-    let mut problems = client.until(|message| message["type"] == "opened");
-    problems.pop();
-    let named: Vec<_> = problems.iter().map(|problem| &problem["server"]).collect();
+    let mut problems = Vec::new();
+    while problems.len() < 4 {
+        let msgs = client.until_raw(|message| message["type"] == "problem");
+        problems.push(msgs.into_iter().last().unwrap());
+    }
+    let mut named: Vec<&str> = problems
+        .iter()
+        .map(|problem| problem["server"].as_str().unwrap())
+        .collect();
+    named.sort();
     assert_eq!(named, ["absent", "dead", "moved", "odd"]);
     assert!(!json!(problems).to_string().contains("sesame"));
     assert!(notes.heard.try_recv().is_err());
@@ -244,6 +253,7 @@ fn a_server_hears_that_its_call_was_stopped() {
     let notes = Notes::new();
     let service = Service::new([whole([called("a", "mcp__notes__hang", json!({}))])]);
     let mut client = Client::start_with(&folder, &service, &Value::Null, &notes.servers());
+    client.wait_mcp_ready("notes");
     client.ask("r1", "go");
     let asked = client.until(is_call("asking"));
     let call = asked.last().unwrap()["id"].clone();
@@ -290,6 +300,7 @@ fn a_program_that_ended_starts_again_and_ends_with_attnx() {
         .env("ATTNX_MCP_SERVERS", servers.to_string())
         .env("OPENCODE_API_KEY", "shared");
     let mut client = Client::open(&mut command, &Value::Null, json!({"cwd":folder.path()}));
+    client.wait_mcp_ready("greeter");
     client.ask("r1", "go");
     let left = allow_until_done(&mut client);
     assert_eq!(left["end"], "failed", "{left}");
@@ -315,7 +326,9 @@ fn a_program_that_ends_at_the_newest_protocol_gets_an_older_one() {
     let service = Service::new([]);
     let servers = json!({"greeter": greeter});
     let mut client = Client::start_with(&folder, &service, &Value::Null, &servers);
-    assert_eq!(client.until(|message| message["type"] == "opened").len(), 1);
+    let msgs =
+        client.until_raw(|message| message["type"] == "mcpReady" && message["server"] == "greeter");
+    assert!(msgs.iter().all(|m| m["type"] != "problem"), "{msgs:?}");
 }
 
 #[test]
@@ -353,6 +366,7 @@ fn a_program_gets_parsed_and_uncut_mcp_results_up_to_one_mib() {
         ],
     });
     let mut client = Client::open(&mut command, &Value::Null, setup);
+    client.wait_mcp_ready("notes");
     client.until(is_idle);
     client.ask("r1", "run");
     client.until(is_idle);
@@ -442,18 +456,29 @@ fn attn_mcp_server_receives_per_call_actor_meta_and_unrelated_servers_do_not() {
         &mut command,
         &Value::Null,
         setup,
-        json!({"mainActor": {"session": "sess-main", "anchor": "term-main"}}),
+        json!({"actor": {"session": "sess-main", "anchor": "term-main"}}),
     );
-    client.until(is_idle);
+    let mut ready_servers = std::collections::HashSet::new();
+    while ready_servers.len() < 2 {
+        let msgs = client.until_raw(|m| m["type"] == "mcpReady");
+        if let Some(s) = msgs.last().unwrap()["server"].as_str() {
+            ready_servers.insert(s.to_owned());
+        }
+    }
     client.ask("r1", "run mcp actor test");
 
     // Wait for `worker` to enter `phase: "binding"` and bind it with its own session + anchor.
+    let root = client.root;
     let binding_msg = client
         .until_raw(|m| {
-            m["type"] == "family"
+            m["type"] == "registry"
                 && m["changed"].as_array().is_some_and(|list| {
-                    list.iter()
-                        .any(|w| w["phase"] == "binding" && w["subject"]["agent"].is_u64())
+                    list.iter().any(|w| {
+                        w["phase"] == "binding"
+                            && w["subject"]["conversation"]
+                                .as_u64()
+                                .is_some_and(|id| id != root)
+                    })
                 })
         })
         .pop()
@@ -462,15 +487,19 @@ fn attn_mcp_server_receives_per_call_actor_meta_and_unrelated_servers_do_not() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|w| w["phase"] == "binding" && w["subject"]["agent"].is_u64())
+        .find(|w| {
+            w["phase"] == "binding"
+                && w["subject"]["conversation"]
+                    .as_u64()
+                    .is_some_and(|id| id != root)
+        })
         .unwrap();
-    let sub_id = sub_work["subject"]["agent"].as_u64().unwrap();
+    let sub_id = sub_work["subject"]["conversation"].as_u64().unwrap();
     let bind_req = sub_work["bindRequest"].as_str().unwrap().to_owned();
 
     client.send(json!({
         "type": "bind",
-        "root": client.root,
-        "agent": sub_id,
+        "conversation": sub_id,
         "request": bind_req,
         "session": "sess-sub",
         "anchor": "term-sub",

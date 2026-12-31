@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use attnx_kernel::{ConversationId, Session, SessionError};
@@ -12,12 +14,19 @@ use crate::agents::{self, AgentBinding, AgentTool};
 use crate::documents::{ModelRef, RunReport, Settings};
 use crate::tool::Tool;
 
+#[derive(Default)]
+struct McpOverlay {
+    tools: IndexMap<String, (ToolSpec, Rc<dyn Tool>)>,
+    section: Option<Section>,
+}
+
 /// What a host gives its agent.
 #[derive(Default)]
 pub struct Host {
-    pub(crate) providers: Vec<Rc<dyn Provider>>,
+    pub(crate) providers: RefCell<Vec<Rc<dyn Provider>>>,
     pub(crate) tools: IndexMap<String, (ToolSpec, Rc<dyn Tool>)>,
     pub(crate) sections: Vec<Section>,
+    mcp: RefCell<BTreeMap<String, McpOverlay>>,
     pub(crate) skills: Option<SkillFinder>,
     pub(crate) telemetry: Telemetry,
     pub(crate) agent_binding: AgentBinding,
@@ -88,9 +97,14 @@ impl Section {
 }
 
 impl Host {
-    pub fn provider(mut self, provider: impl Provider + 'static) -> Self {
-        self.providers.push(Rc::new(provider));
+    pub fn provider(self, provider: impl Provider + 'static) -> Self {
+        self.providers.borrow_mut().push(Rc::new(provider));
         self
+    }
+
+    /// Replaces the live provider list without interrupting any in-flight model call.
+    pub fn replace_providers(&self, providers: Vec<Rc<dyn Provider>>) {
+        *self.providers.borrow_mut() = providers;
     }
 
     /// Of two tools with one name, the later one counts.
@@ -104,6 +118,46 @@ impl Host {
     pub fn section(mut self, section: Section) -> Self {
         self.sections.push(section);
         self
+    }
+
+    /// Replaces the live tools and instruction section contributed by one named MCP server without
+    /// touching built-in tools or other MCP servers.
+    pub fn set_mcp_server(
+        &self,
+        server: impl Into<String>,
+        tools: Vec<Rc<dyn Tool>>,
+        section: Option<Section>,
+    ) {
+        let mut map = IndexMap::with_capacity(tools.len());
+        for tool in tools {
+            let spec = tool.spec();
+            let name = spec.name.clone();
+            map.insert(name, (spec, tool));
+        }
+        self.mcp.borrow_mut().insert(
+            server.into(),
+            McpOverlay {
+                tools: map,
+                section,
+            },
+        );
+    }
+
+    /// Removes the live tools and instruction section contributed by one named MCP server.
+    pub fn remove_mcp_server(&self, server: &str) {
+        self.mcp.borrow_mut().remove(server);
+    }
+
+    /// Whether a tool named `tool_name` is already registered by built-in tools or another MCP
+    /// server (excluding `except_server`).
+    pub fn has_tool_outside_mcp(&self, except_server: &str, tool_name: &str) -> bool {
+        if self.tools.contains_key(tool_name) {
+            return true;
+        }
+        self.mcp
+            .borrow()
+            .iter()
+            .any(|(name, overlay)| name != except_server && overlay.tools.contains_key(tool_name))
     }
 
     /// Finds the skills that the user can name for the conversation's settings.
@@ -129,16 +183,42 @@ impl Host {
         self
     }
 
+    /// All currently registered tool names (built-ins followed by connected MCP servers).
+    pub(crate) fn tool_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tools.keys().cloned().collect();
+        for overlay in self.mcp.borrow().values() {
+            for name in overlay.tools.keys() {
+                if !self.tools.contains_key(name) {
+                    names.push(name.clone());
+                }
+            }
+        }
+        names
+    }
+
     /// Effective tool spec for `name`, switching program tools to their extended spec when
     /// `with_movable_programs` is enabled.
     pub(crate) fn effective_spec(&self, name: &str) -> Option<ToolSpec> {
-        let (spec, tool) = self.tools.get(name)?;
-        if self.movable_programs
-            && let Some(program_spec) = tool.program_spec()
-        {
-            return Some(program_spec);
+        if let Some((spec, tool)) = self.tools.get(name) {
+            if self.movable_programs
+                && let Some(program_spec) = tool.program_spec()
+            {
+                return Some(program_spec);
+            }
+            return Some(spec.clone());
         }
-        Some(spec.clone())
+        let mcp = self.mcp.borrow();
+        for overlay in mcp.values() {
+            if let Some((spec, tool)) = overlay.tools.get(name) {
+                if self.movable_programs
+                    && let Some(program_spec) = tool.program_spec()
+                {
+                    return Some(program_spec);
+                }
+                return Some(spec.clone());
+            }
+        }
+        None
     }
 
     /// The models that a person can choose from.
@@ -151,7 +231,7 @@ impl Host {
                 model,
             })
         };
-        self.providers.iter().flat_map(of).collect()
+        self.providers.borrow().iter().flat_map(of).collect()
     }
 
     pub(crate) async fn find_skills(&self, settings: &Settings) -> Vec<Skill> {
@@ -167,9 +247,22 @@ impl Host {
         conversation: ConversationId,
         settings: &Settings,
     ) -> Result<Setup, SessionError> {
-        let names = self.sections.iter().map(|section| section.name.clone());
-        let texts = self.sections.iter().map(|section| (section.text)(settings));
-        let sections = names.zip(join_all(texts).await);
+        let mut names = Vec::new();
+        let mut texts = Vec::new();
+        for section in &self.sections {
+            names.push(section.name.clone());
+            texts.push((section.text)(settings));
+        }
+        {
+            let mcp = self.mcp.borrow();
+            for overlay in mcp.values() {
+                if let Some(section) = &overlay.section {
+                    names.push(section.name.clone());
+                    texts.push((section.text)(settings));
+                }
+            }
+        }
+        let sections = names.into_iter().zip(join_all(texts).await);
         let instructions = settings.instructions.clone().unwrap_or_default();
         let sections = sections.chain([("instructions".into(), instructions)]);
         let sections = sections.filter(|(_, text)| !text.is_empty());
@@ -196,16 +289,19 @@ impl Host {
         let model_ref = requested_model.or(parent_model).ok_or_else(|| {
             "No model is configured. Specify `model` as \"provider/model\".".to_owned()
         })?;
-        let provider = self
-            .providers
-            .iter()
-            .find(|service| service.name() == model_ref.provider)
-            .ok_or_else(|| {
-                format!(
-                    "Provider {:?} is not configured for model {}. Choose a model from a configured provider.",
-                    model_ref.provider, model_ref.model
-                )
-            })?;
+        let provider = {
+            let providers = self.providers.borrow();
+            providers
+                .iter()
+                .find(|service| service.name() == model_ref.provider)
+                .cloned()
+        }
+        .ok_or_else(|| {
+            format!(
+                "Provider {:?} is not configured for model {}. Choose a model from a configured provider.",
+                model_ref.provider, model_ref.model
+            )
+        })?;
         provider.available().map_err(|why| {
             format!(
                 "Provider {:?} is unavailable ({why}). Check its credentials or choose another provider.",
@@ -263,12 +359,16 @@ impl Host {
     pub(crate) fn model<'a>(
         &self,
         settings: &'a Settings,
-    ) -> Result<(&Rc<dyn Provider>, &'a ModelRef), String> {
+    ) -> Result<(Rc<dyn Provider>, &'a ModelRef), String> {
         let named = settings.model.as_ref();
         let named = named.ok_or("The conversation has no model.")?;
         let ModelRef { provider, model } = named;
-        let mut providers = self.providers.iter();
-        let service = providers.find(|service| service.name() == provider);
+        let service = self
+            .providers
+            .borrow()
+            .iter()
+            .find(|service| service.name() == provider)
+            .cloned();
         let none = || format!("There is no provider {provider} for the model {model}.");
         Ok((service.ok_or_else(none)?, named))
     }
@@ -319,7 +419,15 @@ impl Host {
         });
     }
 
-    pub(crate) fn tool_named(&self, name: &str) -> Option<&Rc<dyn Tool>> {
-        self.tools.get(name).map(|(_, tool)| tool)
+    pub(crate) fn tool_named(&self, name: &str) -> Option<Rc<dyn Tool>> {
+        if let Some((_, tool)) = self.tools.get(name) {
+            return Some(tool.clone());
+        }
+        for overlay in self.mcp.borrow().values() {
+            if let Some((_, tool)) = overlay.tools.get(name) {
+                return Some(tool.clone());
+            }
+        }
+        None
     }
 }

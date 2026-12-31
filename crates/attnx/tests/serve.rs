@@ -32,7 +32,7 @@ fn a_run_goes_on_with_its_client_after_a_kill() {
 
     let service = Service::new([whole([said("Done.")])]);
     let mut client = Client::start(&folder, &service, &client.after);
-    client.until(|m| m["type"] == "family");
+    client.until(|m| m["type"] == "registry");
     client.ask("r1", "go");
     client.allow_main(&call);
     let rest = client.until(is_idle);
@@ -159,7 +159,7 @@ fn a_client_that_names_no_model_gets_the_first_one() {
     let folder = tempfile::tempdir().unwrap();
     let service = Service::new([whole([said("Hello.")])]);
     let mut client = Client::start(&folder, &service, &Value::Null);
-    let opened = client.until(|message| message["type"] == "opened").pop();
+    let opened = client.until(|message| message["type"] == "ready").pop();
     let models = opened.unwrap()["models"].take();
     assert!(models.as_array().unwrap().len() > 1);
     assert!(
@@ -323,7 +323,7 @@ fn a_saved_chat_keeps_its_route_and_compaction_point_when_the_model_leaves_the_p
         assert_eq!(result["failed"], json!({}));
         let mut client = Client::open(&mut command, &client.after, setup);
         let lines = client.until(is_idle);
-        let opened = lines.iter().find(|line| line["type"] == "opened").unwrap();
+        let opened = lines.iter().find(|line| line["type"] == "ready").unwrap();
         assert!(
             !opened["models"]
                 .as_array()
@@ -450,7 +450,7 @@ fn a_client_hears_of_the_skills_and_updates_when_they_change() {
 
     let opened_at = startup
         .iter()
-        .position(|message| message["type"] == "opened")
+        .position(|message| message["type"] == "ready")
         .unwrap();
     let expected_sub = json!([
         {"name": "tea", "description": "Tea of sub"},
@@ -648,10 +648,10 @@ fn bash_overrides_and_strips_attn_terminal_and_session_env_per_call() {
     client.until(is_idle);
     client.ask("r1", "probe env");
 
-    // Bind subagent A WITH an anchor.
+    // Bind agent A WITH an anchor.
     let bind_a = client
         .until_raw(|m| {
-            m["type"] == "family"
+            m["type"] == "registry"
                 && m["changed"].as_array().is_some_and(|list| {
                     list.iter()
                         .any(|w| w["phase"] == "binding" && w["title"] == "with-anchor")
@@ -667,17 +667,16 @@ fn bash_overrides_and_strips_attn_terminal_and_session_env_per_call() {
         .unwrap();
     client.send(json!({
         "type": "bind",
-        "root": client.root,
-        "agent": wa["subject"]["agent"],
+        "conversation": wa["subject"]["conversation"],
         "request": wa["bindRequest"],
         "session": "sess-a",
         "anchor": "term-a",
     }));
 
-    // Bind subagent B WITHOUT an anchor (must strip ATTN_TERMINAL_ID, never fall back!).
+    // Bind agent B WITHOUT an anchor (must strip ATTN_TERMINAL_ID, never fall back!).
     let bind_b = client
         .until_raw(|m| {
-            m["type"] == "family"
+            m["type"] == "registry"
                 && m["changed"].as_array().is_some_and(|list| {
                     list.iter()
                         .any(|w| w["phase"] == "binding" && w["title"] == "no-anchor")
@@ -693,8 +692,7 @@ fn bash_overrides_and_strips_attn_terminal_and_session_env_per_call() {
         .unwrap();
     client.send(json!({
         "type": "bind",
-        "root": client.root,
-        "agent": wb["subject"]["agent"],
+        "conversation": wb["subject"]["conversation"],
         "request": wb["bindRequest"],
         "session": "sess-b",
     }));
@@ -785,34 +783,27 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
         "freeTools": ["codemode", "agent"],
     });
     let mut command = Client::command(&folder, &service);
-    let open_cmd = json!({
-        "type": "open",
-        "protocol": attnx_protocol::VERSION,
-        "mainActor": {"session": "sess-main", "anchor": "term-main"},
-        "setup": setup_a,
-    });
-    transcript.push(json!({"dir": "client", "msg": open_cmd}));
     let mut client = Client::open_with(
         &mut command,
         &Value::Null,
         setup_a.clone(),
-        json!({"mainActor": {"session": "sess-main", "anchor": "term-main"}}),
+        json!({"actor": {"session": "sess-main", "anchor": "term-main"}}),
     );
+    let root = client.root;
     record_out(
         &mut transcript,
         client.until_raw(|m| {
             m["type"] == "stream"
-                && m["subject"] == json!({"main": true})
+                && m["subject"] == json!({"conversation": root})
                 && m["frame"]["type"] == "status"
                 && m["frame"]["working"] == false
         }),
     );
 
-    // Submit turn 1 on main.
+    // Submit turn 1 on root.
     let submit_cmd = json!({
         "type": "work",
-        "root": client.root,
-        "subject": {"main": true},
+        "subject": {"conversation": root},
         "request": "req-main-1",
         "op": "submit",
         "content": [{"type": "text", "text": "Launch program and worker"}],
@@ -820,24 +811,17 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
     transcript.push(json!({"dir": "client", "msg": submit_cmd}));
     client.send(submit_cmd);
 
-    // Wait for BOTH the program's nested bash hold AND the worker's binding request.
+    // Wait for BOTH the program's nested bash hold AND the worker's binding request in Registry.
     let mut prog_hold: Option<(u64, String, u64)> = None;
     let mut worker_bind: Option<(u64, String)> = None;
     let mut saw_usage_record = false;
-    let mut prog_after = Value::Null;
     while prog_hold.is_none() || worker_bind.is_none() {
         let msgs = record_out(&mut transcript, client.until_raw(|_| true));
         for m in msgs {
             if m["type"] == "stream" && m["frame"]["type"] == "usageRecord" {
                 saw_usage_record = true;
             }
-            if m["type"] == "stream"
-                && m["frame"]["type"] == "position"
-                && m["subject"]["program"].is_u64()
-            {
-                prog_after = m["frame"]["after"].clone();
-            }
-            if m["type"] == "family"
+            if m["type"] == "registry"
                 && let Some(changed) = m["changed"].as_array()
             {
                 for w in changed {
@@ -850,7 +834,8 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
                             hold["task"].as_u64().unwrap(),
                         ));
                     }
-                    if let Some(aid) = w["subject"]["agent"].as_u64()
+                    if let Some(aid) = w["subject"]["conversation"].as_u64()
+                        && aid != root
                         && w["phase"] == "binding"
                         && let Some(req) = w["bindRequest"].as_str()
                     {
@@ -862,39 +847,44 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
     }
     assert!(saw_usage_record, "expected durable usageRecord on stream");
 
-    // Bind the worker subagent.
+    // Bind the worker agent and explicitly follow both worker and program.
     let (worker_id, bind_req) = worker_bind.unwrap();
+    let (prog_id, prog_call, prog_task) = prog_hold.unwrap();
     let bind_cmd = json!({
         "type": "bind",
-        "root": client.root,
-        "agent": worker_id,
+        "conversation": worker_id,
         "request": bind_req,
         "session": "sess-worker",
         "anchor": "term-worker",
     });
     transcript.push(json!({"dir": "client", "msg": bind_cmd}));
     client.send(bind_cmd);
+    let follow_worker = json!({"type": "follow", "conversation": worker_id});
+    let follow_prog = json!({"type": "followProgram", "program": prog_id});
+    transcript.push(json!({"dir": "client", "msg": follow_worker}));
+    transcript.push(json!({"dir": "client", "msg": follow_prog}));
+    client.send(follow_worker);
+    client.send(follow_prog);
 
-    // Wait for worker's bash hold so we can test clean close + resume with live holds on BOTH
-    // the background program AND the worker subagent!
+    // Wait for worker's bash hold and saved positions on BOTH worker and program.
     let mut worker_hold: Option<(String, u64)> = None;
     let mut worker_after = Value::Null;
-    let (prog_id, prog_call, prog_task) = prog_hold.unwrap();
+    let mut prog_after = Value::Null;
     while worker_hold.is_none() || worker_after.is_null() || prog_after.is_null() {
         let msgs = record_out(&mut transcript, client.until_raw(|_| true));
         for m in msgs {
             if m["type"] == "stream" && m["frame"]["type"] == "position" {
-                if m["subject"] == json!({"agent": worker_id}) {
+                if m["subject"] == json!({"conversation": worker_id}) {
                     worker_after = m["frame"]["after"].clone();
                 } else if m["subject"] == json!({"program": prog_id}) {
                     prog_after = m["frame"]["after"].clone();
                 }
             }
-            if m["type"] == "family"
+            if m["type"] == "registry"
                 && let Some(changed) = m["changed"].as_array()
             {
                 for w in changed {
-                    if w["subject"] == json!({"agent": worker_id})
+                    if w["subject"] == json!({"conversation": worker_id})
                         && let Some(hold) = w["holds"].as_array().and_then(|h| h.first())
                     {
                         worker_hold = Some((
@@ -910,8 +900,7 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
     // Clear ONLY worker's skills by reconfiguring worker to `repo-empty`, proving isolated `skills: []`.
     let cfg_worker = json!({
         "type": "work",
-        "root": client.root,
-        "subject": {"agent": worker_id},
+        "subject": {"conversation": worker_id},
         "request": "cfg-worker-empty",
         "op": "configure",
         "setup": {
@@ -925,7 +914,7 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
         &mut transcript,
         client.until_raw(|m| {
             m["type"] == "stream"
-                && m["subject"] == json!({"agent": worker_id})
+                && m["subject"] == json!({"conversation": worker_id})
                 && m["frame"]["type"] == "skills"
         }),
     );
@@ -937,27 +926,25 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
     client.commands.take();
     assert!(client.attnx.wait().unwrap().success());
 
-    // Reopen with `after` + `resumeWork` cursors for BOTH agent and program!
+    // Reopen and follow root, worker, and program from their saved cursors!
     let mut command2 = Client::command(&folder, &service);
-    let reopen_extra = json!({
-        "conversation": saved_root,
-        "mainActor": {"session": "sess-main", "anchor": "term-main"},
-        "resumeWork": [
-            {"subject": {"agent": worker_id}, "after": worker_after},
-            {"subject": {"program": prog_id}, "after": prog_after},
-        ],
-    });
-    let mut client2 = Client::open_with(&mut command2, &saved_main_after, setup_a, reopen_extra);
+    let mut client2 = Client::open_with(
+        &mut command2,
+        &saved_main_after,
+        setup_a,
+        json!({"conversation": saved_root}),
+    );
     record_out(
         &mut transcript,
-        client2.until_raw(|m| m["type"] == "family" && m["full"] == true),
+        client2.until_raw(|m| m["type"] == "registry" && m["full"] == true),
     );
+    client2.send(json!({"type": "follow", "conversation": worker_id, "after": worker_after}));
+    client2.send(json!({"type": "followProgram", "program": prog_id, "after": prog_after}));
 
     // Allow the preserved program hold AND worker hold on the resumed process!
     let (worker_call, worker_task) = worker_hold.unwrap();
     let allow_prog = json!({
         "type": "work",
-        "root": saved_root,
         "subject": {"program": prog_id},
         "request": "allow-prog-1",
         "op": "decide",
@@ -967,8 +954,7 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
     });
     let allow_worker = json!({
         "type": "work",
-        "root": saved_root,
-        "subject": {"agent": worker_id},
+        "subject": {"conversation": worker_id},
         "request": "allow-worker-1",
         "op": "decide",
         "call": worker_call,
@@ -987,7 +973,7 @@ fn protocol2_end_to_end_stdio_family_bind_program_usage_stop_and_resume() {
         let msgs = record_out(&mut transcript, client2.until_raw(|_| true));
         for m in msgs {
             if m["type"] == "stream"
-                && m["subject"] == json!({"agent": worker_id})
+                && m["subject"] == json!({"conversation": worker_id})
                 && m["frame"]["item"]["text"] == "Worker turn 1 done."
             {
                 saw_worker_done = true;

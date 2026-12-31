@@ -126,82 +126,98 @@ export ATTNX_MCP_SERVERS='{
 }'
 ```
 
-The model knows the tool `find` of the first one as `mcp__notes__find`. attnx waits up to 30 seconds
-for the servers, says which of them do not work, and goes on without those. Neither a server nor a
-command gets to see this variable or the keys of the models. Add `"attn": true` to attn's own MCP
-server entry so attnx sends `_meta["attn/actor"]` (`root`, `conversation`, `session`, and optional
-`anchor`) on each tool call from `main` (when `mainActor` is set on `open`) and from bound
-agents. Servers without `"attn": true` never receive it.
+The model knows the tool `find` of the first one as `mcp__notes__find`. Under `attnx run`, attnx waits
+up to 30 seconds for the servers, says which of them do not work, and goes on without those. Under
+`attnx serve`, MCP servers connect asynchronously after the database and socket are open, are keyed by
+name on live `updateConfig` diffs, and refresh their tools and instructions on reconnect. Neither a
+server nor a command gets to see this variable or the keys of the models. Add `"attn": true` to attn's
+own MCP server entry so attnx sends `_meta["attn/actor"]` (`root`, `conversation`, `session`, and
+optional `anchor`) on each tool call from conversations with a stored actor (`create.actor`,
+`follow.actor`, or a bound agent). Servers without `"attn": true` never receive it.
 
 ## Use it from another program
 
-`attnx serve --stdio --session FILE` speaks protocol 2 for a program that starts it. Each command and
-each message is one line of JSON. The program sends:
+`attnx serve --socket SOCKET --session FILE` serves every chat of a profile over one Unix domain socket
+(mode `0600`), opening the database and acquiring `<FILE>.lock` before replacing any stale socket.
+`attnx serve --stdio --session FILE` is a thin single-connection adapter speaking the same protocol 2.
+Both start even with no provider keys configured; `SIGTERM` and `SIGINT` close the session cleanly,
+stop MCP child processes, remove the socket file, and keep `<FILE>.lock`. Distinct exit codes report a
+corrupt database (`10`), a newer schema version (`11`, without modifying the file), or a runtime
+storage failure (`12`).
+
+Each command and each message is one line of JSON. The program sends:
 
 ```json
-{"type": "open", "protocol": 2, "mainActor": {"session": "s-main", "anchor": "t-main"}, "setup": {"cwd": "/work", "model": {"provider": "openai", "model": "gpt-6-luna"}, "freeTools": ["read"]}}
-{"type": "work", "root": 1, "subject": {"main": true}, "request": "1", "op": "submit", "content": [{"type": "text", "text": "How many files are here?"}]}
-{"type": "work", "root": 1, "subject": {"main": true}, "request": "2", "op": "decide", "call": "6/call0", "task": 7, "decision": "allow"}
+{"type": "hello", "protocol": 2}
+{"type": "subscribeProfile"}
+{"type": "create", "request": "c1", "actor": {"session": "s-main", "anchor": "t-main"}, "setup": {"cwd": "/work", "model": {"provider": "openai", "model": "gpt-6-luna"}, "freeTools": ["read"]}}
+{"type": "follow", "conversation": 2}
+{"type": "work", "subject": {"conversation": 2}, "request": "1", "op": "submit", "content": [{"type": "text", "text": "How many files are here?"}]}
+{"type": "work", "subject": {"conversation": 2}, "request": "2", "op": "decide", "call": "6/call0", "task": 7, "decision": "allow"}
 ```
 
 and gets, among others:
 
 ```json
-{"type": "opened", "protocol": 2, "conversation": 1, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "compactAt": 272000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"], "price": {"input": 0.1, "output": 0.5}, "more": false}]}
-{"type": "family", "root": 1, "revision": 1, "full": true, "changed": [{"subject": {"main": true}, "session": "s-main", "owner": 1, "title": "main", "phase": "idle", "archived": false, "model": "openai/gpt-6-luna"}]}
-{"type": "receipt", "root": 1, "subject": {"main": true}, "request": "1", "accepted": true}
-{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "item", "id": "5", "item": {"kind": "user", "request": "1", "text": "How many files are here?", "images": 0}}}
-{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "asking", "text": "", "images": 0}}}
-{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "done", "end": "done", "text": "3\n", "images": 0, "details": {"exitCode": 0}}}}
-{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "position", "after": 12}}
-{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "item", "id": "13.0", "item": {"kind": "text", "text": "There are"}}}
-{"type": "stream", "root": 1, "subject": {"main": true}, "frame": {"type": "text", "id": "13.0", "at": 9, "text": " 3 files."}}}
+{"type": "ready", "protocol": 2, "models": [{"provider": "openai", "id": "gpt-6-luna", "name": "GPT-6 Luna", "contextWindow": 1050000, "compactAt": 272000, "efforts": ["none", "low", "medium", "high", "xhigh", "max"], "price": {"input": 0.1, "output": 0.5}, "more": false}]}
+{"type": "registry", "revision": 1, "full": true, "changed": [{"subject": {"conversation": 2}, "root": 2, "session": "s-main", "owner": 2, "title": "main", "phase": "idle", "archived": false, "model": "openai/gpt-6-luna"}]}
+{"type": "created", "request": "c1", "conversation": 2}
+{"type": "receipt", "subject": {"conversation": 2}, "request": "1", "accepted": true}
+{"type": "stream", "subject": {"conversation": 2}, "frame": {"type": "item", "id": "5", "item": {"kind": "user", "request": "1", "text": "How many files are here?", "images": 0}}}
+{"type": "stream", "subject": {"conversation": 2}, "frame": {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "asking", "text": "", "images": 0}}}
+{"type": "stream", "subject": {"conversation": 2}, "frame": {"type": "item", "id": "6/call0", "item": {"kind": "call", "tool": "bash", "arguments": {"command": "ls | wc -l"}, "status": "done", "end": "done", "text": "3\n", "images": 0, "details": {"exitCode": 0}}}}
+{"type": "stream", "subject": {"conversation": 2}, "frame": {"type": "position", "after": 12}}
+{"type": "stream", "subject": {"conversation": 2}, "frame": {"type": "item", "id": "13.0", "item": {"kind": "text", "text": "There are"}}}
+{"type": "stream", "subject": {"conversation": 2}, "frame": {"type": "text", "id": "13.0", "at": 9, "text": " 3 files."}}}
 ```
 
-Every command (`bind` or `work`) and every `stream` frame names a `root` conversation and a
-`subject`: `{"main": true}`, `{"agent": id}`, or `{"program": id}`. `opened` gives the open root
-`conversation` and `models`. Next comes a `family` snapshot (`full: true`, `revision: 1`) listing
-every live or registered work item with its `phase`, `run`, active `holds` (`call` and `task`), and
-`bindRequest`, followed by incremental `family` deltas (`full: false`) as state changes.
+Every `work` command and every `stream` frame names a uniform `subject`: `{"conversation": id}` (for
+both roots and spawned agents) or `{"program": id}`. `hello` answers with `ready` (reporting the
+negotiated `protocol` and current `models`). `subscribeProfile` sends a full `registry` snapshot
+(`full: true`, `revision: 1`) of every live or registered conversation and program across the profile —
+including `root`, `phase`, `run`, active `holds` (`call` and `task`), `bindRequest`, and each
+conversation's durable `lastEntry` — followed by incremental `registry` deltas (`full: false`) as
+durable state changes.
 
-### Reopen and recover from a loss
+### Reopen, follow, and recover from a loss
 
-Each subject emits `position` frames (`after`) as entries commit. Store `conversation` from `opened`,
-each program named in `family` until its stream ends and it is removed, and the latest `after` for
-`main` and for each agent or program you track. After a crash or clean close, start attnx again
-and send `open` with `conversation`, `after` (for `main`), and `resumeWork` (an array of
-`{"subject": ..., "after": ...}` cursors for agents and programs). Omit `after` in a `resumeWork`
-entry to replay that subject from its start — for example, when you heard about a program in
-`family` before storing its first `position`. Any registered agent omitted from `resumeWork` is
-replayed from its start as well, archived or not (refused spawns have no stream).
+Each subject emits `position` frames (`after`) as entries commit. Store each conversation ID from
+`created` (or `registry`), each program ID from `registry` until its stream ends and it is removed, and
+the latest `after` cursor for each subject you track. After a reconnect or crash, send `hello`,
+`subscribeProfile`, and `follow` (`conversation`, optional `after`, optional `setup`, optional `actor`)
+or `followProgram` (`program`, optional `after`) for the subjects you want to stream. Send `leave` to
+stop streaming a subject without stopping its work. Omitting `actor` on `follow` preserves the
+conversation's stored actor identity.
 
-`open` checks `protocol`, `conversation`, `after`, and every cursor in `resumeWork` before changing
-the session, stopping other roots, or driving tasks. If the file does not contain that conversation
-or one of those positions (for example, the file was replaced or belongs to another session), attnx
-sends `lost` (naming the missing `conversation`, `after`, and `subject`) followed by `refused`, and
-exits without changing storage. Do not treat that file as the old session: open the right file, or
-reopen without the missing cursors if you intend to replay what this file holds from its start.
+`follow` and `followProgram` validate the target and `after` cursor before mutating the session. If the
+file does not contain that conversation, program, or position (for example, the file was replaced or
+belongs to another profile), attnx sends `lost` (naming the missing `conversation`, `after`, and
+`subject`) followed by `refused`. Do not treat that file as the old session: open the right file, or
+follow without the missing cursor if you intend to replay what this file holds from its start. When a
+streamed answer is cut off before committing and the retried generation ends without committing an
+answer, attnx emits `{"type": "answer", "answer": <generation>, "texts": 0}` before the `end` item so
+reconnecting clients clear any unstored partial text.
 
 ### Receipts and retries
 
-Every mutating `work` command (`submit`, `withdraw`, `configure`, `compact`, `continue`, `decide`,
-`stop`, `move`, `archive`, `restore`, and `stopGroup`) commits its effect and its `receipt` in one
-atomic transaction keyed by `(root, subject, request)`. If the connection drops before a `receipt`
-arrives, reopen and resend the exact same command with the same `(root, subject, request)`. If the
-command already committed, attnx returns the stored `receipt` without repeating the effect (and
-re-emits `submission` state for `submit`, `compact`, and `withdraw`). If it had not committed, attnx
-runs it now. Never reuse a `request` ID for a different operation on the same `(root, subject)`:
-attnx rejects the conflict without changing the stored receipt.
+`create` is idempotent by its `request` ID, and every mutating `work` command (`submit`, `withdraw`,
+`configure`, `compact`, `continue`, `decide`, `stop`, `move`, `archive`, `restore`, and `stopGroup`)
+commits its effect and its `receipt` in one atomic transaction keyed by `(root, subject, request)`. If
+the connection drops before a `created` or `receipt` arrives, reconnect and resend the exact same
+command with the same `request`. If the command already committed, attnx returns the stored result
+without repeating the effect (and re-emits `submission` state for `submit`, `compact`, and `withdraw`).
+Never reuse a `request` ID for a different operation on the same `(root, subject)`: attnx rejects the
+conflict without changing the stored receipt.
 
 ### Bind agents
 
 Under `attnx serve`, newly spawned agents start with deferred identity binding. They appear in
-`family` with `phase: "binding"` and a `bindRequest` token, and wait before running. Reply with
+`registry` with `phase: "binding"` and a `bindRequest` token, and wait before running. Reply with
 `bind`, passing either a non-empty `session` (with optional `anchor`) or a non-empty `refusal`,
 never both:
 
 ```json
-{"type": "bind", "root": 1, "agent": 9, "request": "<bindRequest>", "session": "s-sub", "anchor": "t-sub"}
+{"type": "bind", "conversation": 9, "request": "<bindRequest>", "session": "s-sub", "anchor": "t-sub"}
 ```
 
 An accepted `bind` replies with `bound` (replaying the exact same `bind` after a disconnect is
@@ -213,7 +229,7 @@ no `anchor`).
 ### Decide tool calls and move programs
 
 Any tool not listed in `freeTools` (unless `freeTools` contains `"*"`) pauses in `status: "asking"`.
-`family` lists active approvals on each item's `holds` array as `{"call": "...", "task": ...}`,
+`registry` lists active approvals on each item's `holds` array as `{"call": "...", "task": ...}`,
 where `call` matches the item ID in `stream`. Send `work` with `op: "decide"`, addressed to the
 exact owning `subject`, with `call`, `task`, and either `"decision": "allow"` or
 `"decision": "refuse", "words": "..."`. Addressing the wrong subject or an already-decided call is
@@ -224,47 +240,56 @@ separate from the parent conversation stream. Send `op: "move"` on `{"program": 
 foreground program into the background. Its nested calls and approval holds stay live on
 `{"program": id}` even after the parent turn ends or stops.
 
-### Stop work
+### Stop work, archive, live config, pruning, and health checks
 
-- Single target: send `op: "stop"` on `main` or `{"agent": id}` to stop that conversation's active
+- Single target: send `op: "stop"` on `{"conversation": id}` to stop that conversation's active
   turn and foreground programs and withdraw its queued messages (`receipt.value.withdrawn` lists the
   withdrawn request IDs). Background commands and background programs keep running. Send
   `op: "stop"` on `{"program": id}` to stop only that program and its nested calls (never
-  agents). Pass optional `expectedRun` (the item's `run` from `family`) so a stale stop is
+  agents). Pass optional `expectedRun` (the item's `run` from `registry`) so a stale stop is
   rejected instead of stopping a newer turn.
 - Multiple targets or whole family: send `op: "previewStop"` first (`scope: "turn"` by default, or
-  `scope: "family"` on `main` only). Its `receipt.value` lists the live `programs` and child
-  `agents` (each with its `operation` and any `otherSenders` sharing an active turn). Then send
+  `scope: "family"` on a root conversation only). Its `receipt.value` lists the live `programs` and
+  child `agents` (each with its `operation` and any `otherSenders` sharing an active turn). Then send
   `op: "stopGroup"` with `scope`, `expected` (`[{"subject": ..., "run": ...}]` checked atomically
   before mutating), and `selected` (confirmed `{"conversation": ..., "operation": ...,
   "allowShared": ...}` items from the preview). `scope: "family"` stops background commands and
   background programs too. `stopGroup` never archives agents. Its `receipt.value` reports
   `stoppedPrimary`, `stoppedAgents`, `skipped`, and any `withdrawn` request IDs per conversation.
-- Archiving: send `op: "archive"` on `{"agent": id}` to stop the agent's active turn, withdraw
-  its queued work, and free its name. Send `op: "restore"` (with optional `name`) to make it
-  writable again.
+- Archiving: `archive` and `restore` are symmetric across roots and spawned agents. Send `op: "archive"`
+  on `{"conversation": id}` to stop that conversation's active turn and foreground programs and withdraw
+  its queued work while leaving siblings, children, and background work running. Send `op: "restore"`
+  (with optional `name` for spawned agents; roots cannot be renamed) to make it writable again.
+- Live configuration: send `updateConfig` with any combination of `auth` (API keys, base URLs, or
+  `reloadChatgpt: true`), `catalog` (`"reload"` or a catalog JSON object), and `mcp` (`{"servers": ...}`,
+  diffed by server name so unchanged servers stay connected). `updateConfig` replies with
+  `configUpdated` (`models`) without interrupting active turns; MCP servers connect in the background
+  and emit `mcpReady` or `problem`.
+- Pruning: send `{"type": "prune", "conversations": [...]}` to delete idle closed leaf conversations
+  and reclaim SQLite space. Conversations that still have live work or a live descendant are marked
+  prunable and reported in `pruned.deferred`; later `prune` calls (including an empty list) retry them
+  and cascade upward once the last descendant goes.
+- Health check: send `{"type": "ping", "id": "..."}` to receive `{"type": "pong", "id": "..."}` from
+  the `Session` event loop itself.
 
 ### Forking, side questions, usage, compaction, and background work
 
-A program can let a person go back to an earlier message and go on from there. Start attnx again on
-the same file and open the session with `fork: true` at the last `position` before that message
-(with an empty `resumeWork`):
+A program can let a person go back to an earlier message and go on from there by sending `create` with
+`fork: {"from": id, "after": pos}` at the last `position` before that message:
 
 ```json
-{"type": "open", "protocol": 2, "conversation": 1, "after": 12, "fork": true, "setup": {"cwd": "/work", "model": {"provider": "openai", "model": "gpt-6-luna"}, "freeTools": ["read"]}}
+{"type": "create", "request": "f1", "fork": {"from": 2, "after": 12}, "setup": {"cwd": "/work", "model": {"provider": "openai", "model": "gpt-6-luna"}, "freeTools": ["read"]}}
 ```
 
-No position comes before the first message of a session. To go back to that one, start a new session.
+No position comes before the first message of a conversation. To go back to that one, start a new
+conversation.
 
-A fork starts a new root conversation in the file. The model knows what came before the position and
-nothing of what came after it, and the provider's cache still serves the part that stays. `opened`
-gives the new `conversation` ID. Store it and pass it on later `open` calls. The earlier
-conversation stays whole, so you can return to it by naming its `conversation` without `fork`. Only
-one root family works at a time: opening a root stops the work of other roots, including their
-background commands and programs. The model hears in each stopped conversation that its background
-calls no longer run.
+A fork starts a new root conversation in the same profile database. The model knows what came before the
+position and nothing of what came after it, and the provider's cache still serves the part that stays.
+`created` gives the new `conversation` ID. Multiple root conversations run concurrently in the same
+profile server: creating or following one root never stops the work of other roots.
 
-`askBeside` (a `work` op with `question` on `main` or a bound, active `agent`) asks the model
+`askBeside` (a `work` op with `question` on any active conversation) asks the model
 something that stays out of the conversation. It returns an immediate `receipt` (`accepted: true`),
 then later emits a `beside` stream frame with the same `request` and `status`: `answered` with
 `text`, or `failed` with `why`. The model sees everything up to that point, no tool runs, and attnx
@@ -275,7 +300,8 @@ Each settled durable model call attempt (generation, retry, compaction, and ahea
 `usageRecord` stream frame keyed by its committed entry `id`, so clients can deduplicate attempt
 costs across reconnects without relying on ephemeral `modelCalled` telemetry events.
 
-`opened.models` includes both OpenCode lists after the others only when `OPENCODE_API_KEY` is set.
+`ready.models` and `configUpdated.models` include both OpenCode lists after the others only when an
+OpenCode API key is configured.
 Both `usageRecord` frames (under `billing`) and `modelCalled` events (at top level) give the
 `payer`: `plan` for ChatGPT, `key` for a direct API key, or `go`, `go-plus`, `balance`, `byok` or
 `free` as reported by OpenCode. An unknown payer is `other`. `listCost` is the list price of this

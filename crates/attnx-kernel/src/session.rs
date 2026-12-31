@@ -74,6 +74,167 @@ pub(crate) struct Inner {
     memory: RefCell<Memory>,
     work: RefCell<Work>,
     writer: RefCell<Writer>,
+    changes: RefCell<Changes>,
+}
+
+/// Durable conversation-level change tracking for session-wide and per-conversation watchers.
+/// Never wakes on ephemeral `Session::show` updates.
+#[derive(Default)]
+struct Changes {
+    seq: u64,
+    structure_seq: u64,
+    commit: u64,
+    conversations: BTreeMap<ConversationId, u64>,
+    entries: BTreeMap<ConversationId, u64>,
+    documents: BTreeMap<(ConversationId, String), u64>,
+    watchers: Watchers,
+    entry_watchers: HashMap<ConversationId, Watchers>,
+}
+
+/// Durable changes observed across the session since the previous `ChangeWatch::next`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionChanges {
+    /// Conversations that were created, pruned, appended an entry, or changed a watched document.
+    pub conversations: BTreeSet<ConversationId>,
+    /// True when conversations were created or pruned.
+    pub structure_changed: bool,
+}
+
+/// Watches durable conversation, entry, and selected conversation-scoped document changes across
+/// the whole session.
+pub struct ChangeWatch {
+    session: Session,
+    document_kinds: BTreeSet<String>,
+    seen_seq: u64,
+    seen_structure: u64,
+    watcher: Rc<Watcher>,
+}
+
+impl ChangeWatch {
+    fn new(session: Session, document_kinds: &[&str]) -> Self {
+        let (seen_seq, seen_structure) = {
+            let changes = session.0.changes.borrow();
+            (changes.seq, changes.structure_seq)
+        };
+        Self {
+            session,
+            document_kinds: document_kinds
+                .iter()
+                .map(|&kind| kind.to_string())
+                .collect(),
+            seen_seq,
+            seen_structure,
+            watcher: Rc::default(),
+        }
+    }
+
+    /// Waits until at least one durable commit or prune matches this watch, then returns the
+    /// affected conversation IDs and whether conversation membership changed.
+    pub async fn next(&mut self) -> Result<SessionChanges, SessionError> {
+        let session = &*self.session.0;
+        let (seq, structure_seq, commit, conversations) = poll_fn(|context| {
+            let changes = session.changes.borrow();
+            if changes.seq == self.seen_seq {
+                session.check()?;
+                changes.watchers.add(&self.watcher, context.waker());
+                return Poll::Pending;
+            }
+            let mut dirty = BTreeSet::new();
+            for (&id, &at) in &changes.conversations {
+                if at > self.seen_seq {
+                    dirty.insert(id);
+                }
+            }
+            for (&id, &at) in &changes.entries {
+                if at > self.seen_seq {
+                    dirty.insert(id);
+                }
+            }
+            if !self.document_kinds.is_empty() {
+                for ((id, kind), &at) in &changes.documents {
+                    if at > self.seen_seq && self.document_kinds.contains(kind) {
+                        dirty.insert(*id);
+                    }
+                }
+            }
+            let structure_changed = changes.structure_seq != self.seen_structure;
+            if dirty.is_empty() && !structure_changed {
+                self.seen_seq = changes.seq;
+                session.check()?;
+                changes.watchers.add(&self.watcher, context.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok::<_, SessionError>((
+                changes.seq,
+                changes.structure_seq,
+                changes.commit,
+                dirty,
+            )))
+        })
+        .await?;
+        session.stored(commit).await?;
+        let structure_changed = structure_seq != self.seen_structure;
+        self.seen_seq = seq;
+        self.seen_structure = structure_seq;
+        Ok(SessionChanges {
+            conversations,
+            structure_changed,
+        })
+    }
+}
+
+/// Watches durable `Write::Entry` commits on one conversation.
+pub struct EntryWatch {
+    session: Session,
+    conversation: ConversationId,
+    seen_seq: u64,
+    watcher: Rc<Watcher>,
+}
+
+impl EntryWatch {
+    fn new(session: Session, conversation: ConversationId) -> Self {
+        let seen_seq = session
+            .0
+            .changes
+            .borrow()
+            .entries
+            .get(&conversation)
+            .copied()
+            .unwrap_or(0);
+        Self {
+            session,
+            conversation,
+            seen_seq,
+            watcher: Rc::default(),
+        }
+    }
+
+    /// Waits until a new entry is durably committed on this conversation.
+    pub async fn next(&mut self) -> Result<(), SessionError> {
+        let session = &*self.session.0;
+        let (seq, commit) = poll_fn(|context| {
+            let mut changes = session.changes.borrow_mut();
+            let current = changes
+                .entries
+                .get(&self.conversation)
+                .copied()
+                .unwrap_or(0);
+            if current <= self.seen_seq {
+                session.check()?;
+                changes
+                    .entry_watchers
+                    .entry(self.conversation)
+                    .or_default()
+                    .add(&self.watcher, context.waker());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok::<_, SessionError>((current, changes.commit)))
+        })
+        .await?;
+        session.stored(commit).await?;
+        self.seen_seq = seq;
+        Ok(())
+    }
 }
 
 /// The documents that the session remembers, as they are after every admitted commit.
@@ -142,6 +303,7 @@ impl Session {
             memory: RefCell::default(),
             work: RefCell::default(),
             writer: RefCell::default(),
+            changes: RefCell::default(),
         }));
         session
             .commit(async |tx| {
@@ -194,6 +356,23 @@ impl Session {
     /// Shows the document each time it has changed.
     pub fn watch<T: Document>(&self, of: T::Of) -> Watch<T> {
         Watch::new(self.clone(), T::place(of))
+    }
+
+    /// Watches durable conversation, entry, and selected conversation-scoped document changes
+    /// across the whole session. Pass the document kinds whose conversation-scoped writes should
+    /// wake this watch (or an empty slice to watch only conversation membership and entries).
+    pub fn watch_changes(&self, document_kinds: &[&str]) -> ChangeWatch {
+        ChangeWatch::new(self.clone(), document_kinds)
+    }
+
+    /// Watches durable entry appends on one conversation.
+    pub fn watch_entries(&self, conversation: ConversationId) -> EntryWatch {
+        EntryWatch::new(self.clone(), conversation)
+    }
+
+    /// Checks whether the session is still open and healthy (not failed, corrupt, or closing).
+    pub fn check_open(&self) -> Result<(), SessionError> {
+        self.0.check_open()
     }
 
     /// Changes a document for those who watch it. Storage gets the change with the next commit
@@ -424,6 +603,26 @@ impl Session {
                 known.watchers.wake();
             }
         }
+        if !outcome.deleted_conversations.is_empty() {
+            let deleted_convs: BTreeSet<ConversationId> =
+                outcome.deleted_conversations.iter().copied().collect();
+            let mut changes = session.changes.borrow_mut();
+            changes.seq += 1;
+            changes.structure_seq += 1;
+            let seq = changes.seq;
+            changes.commit = session.writer.borrow().stored;
+            for &id in &outcome.deleted_conversations {
+                changes.conversations.insert(id, seq);
+                changes.entries.remove(&id);
+                if let Some(watchers) = changes.entry_watchers.remove(&id) {
+                    watchers.wake();
+                }
+            }
+            changes
+                .documents
+                .retain(|(id, _), _| !deleted_convs.contains(id));
+            changes.watchers.wake();
+        }
 
         Ok(outcome)
     }
@@ -495,6 +694,12 @@ impl Inner {
     fn end(&self, why: SessionError) -> SessionError {
         let why = self.writer.borrow_mut().ended.get_or_insert(why).clone();
         self.work.borrow().wake_everyone();
+        let changes = self.changes.borrow();
+        changes.watchers.wake();
+        for watchers in changes.entry_watchers.values() {
+            watchers.wake();
+        }
+        drop(changes);
         let documents = &self.memory.borrow().documents;
         documents.values().for_each(|known| known.watchers.wake());
         why
@@ -700,9 +905,54 @@ impl Inner {
         let submissions = batch
             .iter()
             .any(|write| matches!(write, Write::Submission(_)));
+        let mut structure_changed = false;
+        let mut created_convs: Vec<ConversationId> = Vec::new();
+        let mut entry_convs: Vec<ConversationId> = Vec::new();
+        let mut doc_changes: Vec<(ConversationId, String)> = Vec::new();
+        for write in &batch {
+            match write {
+                Write::Conversation(record) => {
+                    structure_changed = true;
+                    created_convs.push(record.id);
+                }
+                Write::Entry(entry) => {
+                    entry_convs.push(entry.conversation_id);
+                }
+                _ => {}
+            }
+        }
+        for (address, _) in &documents {
+            if let Scope::Conversation { conversation_id } = address.scope {
+                doc_changes.push((conversation_id, address.kind.clone()));
+            }
+        }
         writer.pending.push(batch);
         writer.admitted += 1;
         let commit = writer.admitted;
+        if structure_changed || !entry_convs.is_empty() || !doc_changes.is_empty() {
+            let mut changes = self.changes.borrow_mut();
+            changes.seq += 1;
+            if structure_changed {
+                changes.structure_seq += 1;
+            }
+            let seq = changes.seq;
+            changes.commit = commit;
+            for id in created_convs {
+                changes.conversations.insert(id, seq);
+            }
+            for id in &entry_convs {
+                changes.entries.insert(*id, seq);
+            }
+            for key in doc_changes {
+                changes.documents.insert(key, seq);
+            }
+            changes.watchers.wake();
+            for id in entry_convs {
+                if let Some(watchers) = changes.entry_watchers.get(&id) {
+                    watchers.wake();
+                }
+            }
+        }
         let mut work = self.work.borrow_mut();
         work.admit(commit, tasks, &documents);
         if submissions {
