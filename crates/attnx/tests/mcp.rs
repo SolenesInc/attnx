@@ -367,9 +367,7 @@ fn a_program_gets_parsed_and_uncut_mcp_results_up_to_one_mib() {
     });
     let mut client = Client::open(&mut command, &Value::Null, setup);
     client.wait_mcp_ready("notes");
-    client.until(is_idle);
     client.ask("r1", "run");
-    client.until(is_idle);
     let _first = service.requests.recv().unwrap();
     let second = service.requests.recv().unwrap();
     let items = second["input"].as_array().unwrap();
