@@ -188,6 +188,7 @@ pub async fn serve_socket(socket: &Path, session: &Path) -> Result<ExitCode, Box
     }
 
     let (conn_tx, conn_rx) = unbounded_channel::<ClientConnection>();
+    let (accept_err_tx, mut accept_err_rx) = tokio::sync::oneshot::channel::<std::io::Error>();
     let accept_task = tokio::task::spawn_local(async move {
         loop {
             match listener.accept().await {
@@ -205,6 +206,7 @@ pub async fn serve_socket(socket: &Path, session: &Path) -> Result<ExitCode, Box
                 }
                 Err(err) => {
                     eprintln!("attnx: socket accept error: {err}");
+                    let _ = accept_err_tx.send(err);
                     break;
                 }
             }
@@ -214,6 +216,7 @@ pub async fn serve_socket(socket: &Path, session: &Path) -> Result<ExitCode, Box
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
 
+    let mut accept_failed: Option<std::io::Error> = None;
     let outcome = tokio::select! {
         res = serve_profile(
             &agent,
@@ -221,6 +224,12 @@ pub async fn serve_socket(socket: &Path, session: &Path) -> Result<ExitCode, Box
             receiver_stream(conn_rx),
             receiver_stream(external),
         ) => res,
+        res = &mut accept_err_rx => {
+            if let Ok(err) = res {
+                accept_failed = Some(err);
+            }
+            Ok(())
+        }
         _ = sigterm.recv() => Ok(()),
         _ = sigint.recv() => Ok(()),
     };
@@ -234,6 +243,9 @@ pub async fn serve_socket(socket: &Path, session: &Path) -> Result<ExitCode, Box
     mcp.stop_all().await;
     config.account().settle();
 
+    if let Some(err) = accept_failed {
+        return Err(format!("socket accept error: {err}").into());
+    }
     finalize_outcome(outcome, close_res)
 }
 

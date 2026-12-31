@@ -133,6 +133,45 @@ struct Server {
     failed_starts: Cell<usize>,
     why_not_started: RefCell<String>,
     on_refresh: Option<RefreshFn>,
+    active_calls: Cell<usize>,
+    drain_waiter: RefCell<Option<oneshot::Sender<()>>>,
+}
+
+struct CallGuard<'a>(&'a Server);
+
+impl<'a> CallGuard<'a> {
+    fn new(server: &'a Server) -> Self {
+        server.active_calls.set(server.active_calls.get() + 1);
+        Self(server)
+    }
+}
+
+impl Drop for CallGuard<'_> {
+    fn drop(&mut self) {
+        let remaining = self.0.active_calls.get().saturating_sub(1);
+        self.0.active_calls.set(remaining);
+        if remaining == 0
+            && let Some(tx) = self.0.drain_waiter.borrow_mut().take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Server {
+    /// Resolves once every tool call currently running on this server has finished.
+    async fn wait_for_active_calls(&self) {
+        if self.active_calls.get() == 0 {
+            return;
+        }
+        let (tx, rx) = oneshot::channel();
+        *self.drain_waiter.borrow_mut() = Some(tx);
+        if self.active_calls.get() == 0 {
+            let _ = self.drain_waiter.borrow_mut().take();
+            return;
+        }
+        let _ = rx.await;
+    }
 }
 
 struct Connection {
@@ -201,6 +240,8 @@ impl McpServers {
                 failed_starts: Cell::default(),
                 why_not_started: RefCell::default(),
                 on_refresh: None,
+                active_calls: Cell::default(),
+                drain_waiter: RefCell::default(),
             });
             for tool in tools {
                 let full_name = full_name(&name, &tool.name);
@@ -256,7 +297,9 @@ struct McpManagerState {
     next_gen: u64,
     entries: BTreeMap<String, ManagedServer>,
     problems: BTreeMap<String, Vec<McpProblem>>,
-    stopping: Vec<JoinHandle<()>>,
+    /// Retiring servers draining in-flight calls; sending on the oneshot forces immediate close on
+    /// process shutdown.
+    stopping: Vec<(oneshot::Sender<()>, JoinHandle<()>)>,
 }
 
 struct ManagedServer {
@@ -264,6 +307,13 @@ struct ManagedServer {
     raw_config: Value,
     cancel: Option<oneshot::Sender<()>>,
     server: Option<Rc<Server>>,
+}
+
+impl ManagedServer {
+    /// True when the initial connect failed and no connect is currently in flight.
+    fn is_failed(&self) -> bool {
+        self.server.is_none() && self.cancel.is_none()
+    }
 }
 
 impl McpManager {
@@ -278,9 +328,10 @@ impl McpManager {
 
     /// Diffs the desired MCP servers against the active set by server name.
     ///
-    /// - Unchanged entries keep their live connection (or in-flight connect).
-    /// - Removed or changed entries cancel in-flight connects, remove their tools/sections, and
-    ///   stop their previous connection asynchronously.
+    /// - Unchanged live or connecting entries keep their connection (or in-flight connect).
+    /// - Unchanged entries whose previous connect failed are restarted cleanly.
+    /// - Removed or changed entries cancel in-flight connects, swap/remove their tools on `Host`,
+    ///   and let any in-flight tool calls on the old server finish before closing it.
     /// - New or changed entries connect asynchronously on the `LocalSet`.
     pub fn apply(&self, desired: BTreeMap<String, Value>) {
         let mut to_stop = Vec::new();
@@ -288,12 +339,14 @@ impl McpManager {
 
         {
             let mut state = self.0.state.borrow_mut();
-            state.stopping.retain(|h| !h.is_finished());
+            state.stopping.retain(|(_, h)| !h.is_finished());
 
             let obsolete: Vec<String> = state
                 .entries
                 .iter()
-                .filter(|&(name, entry)| desired.get(name) != Some(&entry.raw_config))
+                .filter(|&(name, entry)| {
+                    desired.get(name) != Some(&entry.raw_config) || entry.is_failed()
+                })
                 .map(|(name, _)| name.clone())
                 .collect();
 
@@ -331,13 +384,53 @@ impl McpManager {
         if !to_stop.is_empty() {
             let mut state = self.0.state.borrow_mut();
             for server in to_stop {
+                let (force_tx, force_rx) = oneshot::channel();
                 let handle = tokio::task::spawn_local(async move {
+                    tokio::select! {
+                        biased;
+                        _ = force_rx => {}
+                        _ = server.wait_for_active_calls() => {}
+                    }
                     server.close().await;
                 });
-                state.stopping.push(handle);
+                state.stopping.push((force_tx, handle));
             }
         }
 
+        for (name, generation, raw_config, cancel_rx) in to_start {
+            let manager = self.clone();
+            tokio::task::spawn_local(async move {
+                manager
+                    .connect_entry(name, generation, raw_config, cancel_rx)
+                    .await;
+            });
+        }
+    }
+
+    /// Retries any managed entries whose previous initial connect failed (leaving live and
+    /// currently connecting servers untouched).
+    pub fn retry_failed(&self) {
+        let mut to_start = Vec::new();
+        {
+            let mut state = self.0.state.borrow_mut();
+            let failed_names: Vec<String> = state
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.is_failed())
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in failed_names {
+                state.problems.remove(&name);
+                state.next_gen += 1;
+                let generation = state.next_gen;
+                let (cancel_tx, cancel_rx) = oneshot::channel();
+                if let Some(entry) = state.entries.get_mut(&name) {
+                    entry.generation = generation;
+                    entry.cancel = Some(cancel_tx);
+                    to_start.push((name, generation, entry.raw_config.clone(), cancel_rx));
+                }
+            }
+        }
         for (name, generation, raw_config, cancel_rx) in to_start {
             let manager = self.clone();
             tokio::task::spawn_local(async move {
@@ -418,6 +511,8 @@ impl McpManager {
             failed_starts: Cell::default(),
             why_not_started: RefCell::default(),
             on_refresh: Some(on_refresh),
+            active_calls: Cell::default(),
+            drain_waiter: RefCell::default(),
         });
 
         let still_current = {
@@ -564,7 +659,8 @@ impl McpManager {
             server.close().await;
         });
         join_all(stops).await;
-        for handle in stopping {
+        for (force_tx, handle) in stopping {
+            let _ = force_tx.send(());
             let _ = handle.await;
         }
     }
@@ -761,6 +857,7 @@ impl Server {
 
     /// Starts the server again when it has ended, propagating any refreshed tools and instructions.
     async fn call(self: &Rc<Self>, asked: CallToolRequestParams) -> Result<CallToolResult, String> {
+        let _call_guard = CallGuard::new(self);
         let failed_starts = self.failed_starts.get();
         let mut connection = self.connection.lock().await;
         if connection.has_ended() {

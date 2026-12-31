@@ -2072,3 +2072,281 @@ fn mid_text_crash_to_fail_emits_answer_zero_guard() {
         "Answer(texts: 0) must precede Item::End: {frames:?}"
     );
 }
+
+/// Review item 1: A `Leave` + re-`Follow` (or a second `Follow` without `Leave`) sent right as an
+/// older view finishes its step must NEVER emit stale frames from the old view or let the old view
+/// overwrite the new view — the client receives every entry from the requested `after` cursor
+/// forward and keeps streaming subsequent turns. Tested for both conversations and programs.
+#[test]
+fn refollow_with_queued_old_view_event_does_not_lose_entries() {
+    let model = RoutedModel::new([(
+        "default",
+        vec![
+            turn_text("First answer."),
+            turn_text("Second answer."),
+            turn_text("Third answer."),
+            turn_text("Fourth answer."),
+            turn_call(
+                "cm1",
+                "codemode",
+                json!({
+                    "code": "await tools.nap({ms: 50, label: 'p1'}); await tools.nap({ms: 50, label: 'p2'}); return 'prog-ok';"
+                }),
+            ),
+            turn_text("After program."),
+        ],
+    )]);
+
+    let rig = Rig::start(Machine::new(), model, AgentBinding::Immediate, None);
+    let root = rig.open_root(setup_json(&["*"], None), None);
+
+    // Commit Turn 1 and capture cursor `after1`.
+    rig.work(
+        Subject::conversation(root),
+        "t1",
+        json!({"op": "submit", "content": [{"type": "text", "text": "one"}]}),
+    );
+    let after1 = rig.client.borrow().positions[&Subject::conversation(root)];
+
+    // Commit Turn 2 (while old view is following).
+    rig.work(
+        Subject::conversation(root),
+        "t2",
+        json!({"op": "submit", "content": [{"type": "text", "text": "two"}]}),
+    );
+
+    // Clear recorded stream frames, then in ONE burst (without driving the loop between commands)
+    // submit Turn 3 (making the old view ready immediately), Leave, and re-Follow from `after1`!
+    rig.client
+        .borrow_mut()
+        .streams
+        .entry(Subject::conversation(root))
+        .or_default()
+        .clear();
+    let cmds = rig.commands.as_ref().unwrap();
+    cmds.unbounded_send(
+        json!({
+            "type": "work",
+            "subject": {"conversation": root},
+            "request": "t3",
+            "op": "submit",
+            "content": [{"type": "text", "text": "three"}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    cmds.unbounded_send(json!({"type": "leave", "subject": {"conversation": root}}).to_string())
+        .unwrap();
+    cmds.unbounded_send(
+        json!({
+            "type": "follow",
+            "conversation": root,
+            "after": after1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    rig.machine.work();
+
+    // The re-followed view must have replayed BOTH Turn 2 ("Second answer.") and Turn 3
+    // ("Third answer.") starting after `after1`.
+    let replayed: Vec<String> = rig.client.borrow().streams[&Subject::conversation(root)]
+        .iter()
+        .filter_map(|f| match f {
+            Frame::Item {
+                item: Item::Text { text },
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        replayed.iter().any(|t| t == "Second answer.")
+            && replayed.iter().any(|t| t == "Third answer."),
+        "re-follow from after1 must not miss Turn 2 or Turn 3: {replayed:?}"
+    );
+
+    // A direct second Follow (without Leave) from `after1` followed by Turn 4 must also replay
+    // cleanly and keep streaming Turn 4 on the new view.
+    rig.client
+        .borrow_mut()
+        .streams
+        .entry(Subject::conversation(root))
+        .or_default()
+        .clear();
+    rig.follow(root, Some(after1), None, None);
+    rig.work(
+        Subject::conversation(root),
+        "t4",
+        json!({"op": "submit", "content": [{"type": "text", "text": "four"}]}),
+    );
+    let after_second_follow: Vec<String> = rig.client.borrow().streams
+        [&Subject::conversation(root)]
+        .iter()
+        .filter_map(|f| match f {
+            Frame::Item {
+                item: Item::Text { text },
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        after_second_follow.iter().any(|t| t == "Second answer.")
+            && after_second_follow.iter().any(|t| t == "Third answer.")
+            && after_second_follow.iter().any(|t| t == "Fourth answer."),
+        "direct re-follow must replay and keep streaming Turn 4: {after_second_follow:?}"
+    );
+
+    // Same re-follow guarantee for `FollowProgram`!
+    rig.work(
+        Subject::conversation(root),
+        "t5",
+        json!({"op": "submit", "content": [{"type": "text", "text": "run prog"}]}),
+    );
+    let pid = rig.client.borrow().programs()[0];
+    rig.follow_program(pid, None);
+    rig.pass(60); // p1 completes, p2 now sleeping
+    rig.client
+        .borrow_mut()
+        .streams
+        .entry(Subject::program(pid))
+        .or_default()
+        .clear();
+    // Leave + re-FollowProgram from start while p2 finishes!
+    let cmds = rig.commands.as_ref().unwrap();
+    cmds.unbounded_send(json!({"type": "leave", "subject": {"program": pid}}).to_string())
+        .unwrap();
+    cmds.unbounded_send(json!({"type": "followProgram", "program": pid}).to_string())
+        .unwrap();
+    rig.pass(100);
+    let prog_frames = rig.client.borrow().streams[&Subject::program(pid)].clone();
+    assert!(
+        prog_frames.iter().any(|f| matches!(
+            f,
+            Frame::Item {
+                item: Item::Call {
+                    tool,
+                    status: SlotStatus::Done,
+                    text,
+                    ..
+                },
+                ..
+            } if tool == "codemode" && text.contains("prog-ok")
+        )),
+        "re-followed program view must receive full replay and completion: {prog_frames:?}"
+    );
+}
+
+/// Review item 4: `SessionError::Rejected` (e.g., an unreadable future-version document on one
+/// conversation) must NEVER end the server for sibling chats; the registry skips and reports it,
+/// and `askBeside` emits `Frame::Beside { end: Failed }` instead of hanging after its accepted
+/// receipt.
+#[test]
+fn rejected_errors_never_kill_server_and_ask_beside_reports_failed() {
+    use attnx_kernel::{Document, History, Place, RewindableFork};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    struct FutureSettings {
+        future_field: String,
+    }
+    impl Document for FutureSettings {
+        const KIND: &'static str = "agent";
+        const VERSION: u32 = 999;
+        type Of = ConversationId;
+        fn place(of: ConversationId) -> Place {
+            Place::conversation(of, History::Rewindable(RewindableFork::AsOf))
+        }
+        fn checkpoint(&self, _: &[attnx_kernel::delta::Op], _: usize) -> bool {
+            true
+        }
+    }
+
+    let model = RoutedModel::new([("default", vec![turn_text("Healthy chat works.")])]);
+    let rig = Rig::start(Machine::new(), model, AgentBinding::Immediate, None);
+
+    // Create a broken root with a future-version `agent` (Settings) document, and a healthy root.
+    let broken_conv = rig
+        .machine
+        .run(rig.agent.session().commit(async |tx| {
+            let conv = tx.create_conversation(None).await?;
+            tx.doc(conv, FutureSettings::default).await?.future_field = "v999".into();
+            Ok::<_, attnx_kernel::SessionError>(conv)
+        }))
+        .unwrap();
+
+    rig.hello_and_subscribe();
+
+    // Registry loaded without killing the server, reported the refusal, and included root 1.
+    assert!(
+        !rig.client.borrow().refused.is_empty(),
+        "expected Refused notice for unreadable document in registry"
+    );
+    assert!(
+        rig.client
+            .borrow()
+            .work_of(Subject::conversation(ConversationId(1)))
+            .is_some(),
+        "healthy root 1 must still appear in Registry"
+    );
+
+    // `askBeside` on `broken_conv`: accepts receipt (Registry is valid), then hits
+    // `SessionError::Rejected` reading FutureSettings -> MUST send `BesideEnd::Failed` instead of
+    // silently dropping or crashing the server!
+    rig.work(
+        Subject::conversation(broken_conv),
+        "beside-broken",
+        json!({"op": "askBeside", "question": "status?"}),
+    );
+    assert!(matches!(
+        rig.client.borrow().receipt("beside-broken"),
+        Some(Message::Receipt { accepted: true, .. })
+    ));
+    let beside_frames = rig
+        .client
+        .borrow()
+        .streams
+        .get(&Subject::conversation(broken_conv))
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        beside_frames.iter().any(|f| matches!(
+            f,
+            Frame::Beside {
+                request,
+                end: attnx_protocol::BesideEnd::Failed { .. },
+                ..
+            } if request == "beside-broken"
+        )),
+        "askBeside hitting SessionError::Rejected must emit Frame::Beside Failed: {beside_frames:?}"
+    );
+
+    // Server is still alive: Ping succeeds and a healthy root completes a turn cleanly!
+    rig.send(json!({"type": "ping", "id": "still-up"}));
+    assert!(rig.client.borrow().pongs.contains(&"still-up".to_owned()));
+
+    rig.follow(
+        ConversationId(1),
+        None,
+        Some(setup_json(&["*"], None)),
+        None,
+    );
+    rig.work(
+        Subject::conversation(ConversationId(1)),
+        "healthy-turn",
+        json!({"op": "submit", "content": [{"type": "text", "text": "hello"}]}),
+    );
+    assert!(
+        rig.client.borrow().streams[&Subject::conversation(ConversationId(1))]
+            .iter()
+            .any(|f| matches!(
+                f,
+                Frame::Item {
+                    item: Item::Text { text },
+                    ..
+                } if text == "Healthy chat works."
+            )),
+        "healthy sibling chat must work unaffected"
+    );
+}

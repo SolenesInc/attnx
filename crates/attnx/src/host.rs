@@ -320,6 +320,10 @@ impl ConfigHandler for LiveConfig {
     fn problems(&self) -> Vec<(String, String)> {
         self.mcp.problems()
     }
+
+    fn retry_failed(&self) {
+        self.mcp.retry_failed();
+    }
 }
 
 /// The user's ChatGPT account.

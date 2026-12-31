@@ -355,14 +355,15 @@ fn change_watch_filters_document_kinds_and_tracks_conversations_entries_and_prun
     assert_eq!(
         res,
         Ok(SessionChanges {
-            conversations: [ROOT].into_iter().collect(),
-            structure_changed: false,
+            conversations: Default::default(),
+            entries: Default::default(),
+            documents: [(ROOT, Title::KIND.to_owned())].into_iter().collect(),
         })
     );
     assert!(entries_only.answer().is_none());
     let mut filtered = next_changes(&host, watch);
 
-    // Appending an entry wakes both watches with `structure_changed: false`.
+    // Appending an entry wakes both watches under `entries`.
     host.run(session.commit(async |tx| tx.append_entry(ROOT, NewEntry::default()).await))
         .unwrap();
     host.work();
@@ -370,22 +371,24 @@ fn change_watch_filters_document_kinds_and_tracks_conversations_entries_and_prun
     assert_eq!(
         res,
         Ok(SessionChanges {
-            conversations: [ROOT].into_iter().collect(),
-            structure_changed: false,
+            conversations: Default::default(),
+            entries: [ROOT].into_iter().collect(),
+            documents: Default::default(),
         })
     );
     let (res_eo, watch_eo) = entries_only.answer().unwrap();
     assert_eq!(
         res_eo,
         Ok(SessionChanges {
-            conversations: [ROOT].into_iter().collect(),
-            structure_changed: false,
+            conversations: Default::default(),
+            entries: [ROOT].into_iter().collect(),
+            documents: Default::default(),
         })
     );
     let mut filtered = next_changes(&host, watch);
     let mut entries_only = next_changes(&host, watch_eo);
 
-    // Creating a new conversation sets `structure_changed: true`.
+    // Creating a new conversation reports it under `conversations`.
     let created = host
         .run(session.commit(async |tx| tx.create_conversation(None).await))
         .unwrap();
@@ -395,7 +398,8 @@ fn change_watch_filters_document_kinds_and_tracks_conversations_entries_and_prun
         res,
         Ok(SessionChanges {
             conversations: [created].into_iter().collect(),
-            structure_changed: true,
+            entries: Default::default(),
+            documents: Default::default(),
         })
     );
     let (res_eo, watch_eo) = entries_only.answer().unwrap();
@@ -403,13 +407,14 @@ fn change_watch_filters_document_kinds_and_tracks_conversations_entries_and_prun
         res_eo,
         Ok(SessionChanges {
             conversations: [created].into_iter().collect(),
-            structure_changed: true,
+            entries: Default::default(),
+            documents: Default::default(),
         })
     );
     let mut filtered = next_changes(&host, watch);
     drop(watch_eo);
 
-    // Pruning the created conversation wakes with `structure_changed: true`.
+    // Pruning the created conversation reports it under `conversations`.
     let outcome = host
         .run(session.prune(PruneRequest {
             conversations: vec![created],
@@ -424,7 +429,8 @@ fn change_watch_filters_document_kinds_and_tracks_conversations_entries_and_prun
         res,
         Ok(SessionChanges {
             conversations: [created].into_iter().collect(),
-            structure_changed: true,
+            entries: Default::default(),
+            documents: Default::default(),
         })
     );
 }
@@ -451,8 +457,9 @@ fn change_watch_and_entry_watch_wait_for_durability_and_report_close() {
     assert_eq!(
         host.run(ch_watch.next()),
         Ok(SessionChanges {
-            conversations: [other].into_iter().collect(),
-            structure_changed: false,
+            conversations: Default::default(),
+            entries: [other].into_iter().collect(),
+            documents: Default::default(),
         })
     );
 
@@ -475,8 +482,9 @@ fn change_watch_and_entry_watch_wait_for_durability_and_report_close() {
     assert_eq!(
         host.run(ch_watch.next()),
         Ok(SessionChanges {
-            conversations: [ROOT].into_iter().collect(),
-            structure_changed: false,
+            conversations: Default::default(),
+            entries: [ROOT].into_iter().collect(),
+            documents: Default::default(),
         })
     );
 

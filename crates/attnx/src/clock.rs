@@ -14,9 +14,14 @@ impl Clock for SystemClock {
 
     fn sleep_until(&self, time: u64) -> LocalBoxFuture<'static, ()> {
         async move {
+            let mut slept = false;
             // A timer can end a little before the system's clock is there.
             while let left @ 1.. = time.saturating_sub(SystemClock.now()) {
+                slept = true;
                 tokio::time::sleep(Duration::from_millis(left)).await;
+            }
+            if !slept {
+                tokio::task::yield_now().await;
             }
         }
         .boxed_local()

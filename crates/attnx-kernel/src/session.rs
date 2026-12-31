@@ -82,7 +82,6 @@ pub(crate) struct Inner {
 #[derive(Default)]
 struct Changes {
     seq: u64,
-    structure_seq: u64,
     commit: u64,
     conversations: BTreeMap<ConversationId, u64>,
     entries: BTreeMap<ConversationId, u64>,
@@ -94,10 +93,12 @@ struct Changes {
 /// Durable changes observed across the session since the previous `ChangeWatch::next`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionChanges {
-    /// Conversations that were created, pruned, appended an entry, or changed a watched document.
+    /// Conversations that were created or pruned.
     pub conversations: BTreeSet<ConversationId>,
-    /// True when conversations were created or pruned.
-    pub structure_changed: bool,
+    /// Conversations that appended an entry.
+    pub entries: BTreeSet<ConversationId>,
+    /// Watched conversation-scoped `(conversation, kind)` documents that changed.
+    pub documents: BTreeSet<(ConversationId, String)>,
 }
 
 /// Watches durable conversation, entry, and selected conversation-scoped document changes across
@@ -106,16 +107,12 @@ pub struct ChangeWatch {
     session: Session,
     document_kinds: BTreeSet<String>,
     seen_seq: u64,
-    seen_structure: u64,
     watcher: Rc<Watcher>,
 }
 
 impl ChangeWatch {
     fn new(session: Session, document_kinds: &[&str]) -> Self {
-        let (seen_seq, seen_structure) = {
-            let changes = session.0.changes.borrow();
-            (changes.seq, changes.structure_seq)
-        };
+        let seen_seq = session.0.changes.borrow().seq;
         Self {
             session,
             document_kinds: document_kinds
@@ -123,63 +120,54 @@ impl ChangeWatch {
                 .map(|&kind| kind.to_string())
                 .collect(),
             seen_seq,
-            seen_structure,
             watcher: Rc::default(),
         }
     }
 
     /// Waits until at least one durable commit or prune matches this watch, then returns the
-    /// affected conversation IDs and whether conversation membership changed.
+    /// affected conversation IDs, entry appends, and watched document changes.
     pub async fn next(&mut self) -> Result<SessionChanges, SessionError> {
         let session = &*self.session.0;
-        let (seq, structure_seq, commit, conversations) = poll_fn(|context| {
+        let (seq, commit, found) = poll_fn(|context| {
             let changes = session.changes.borrow();
             if changes.seq == self.seen_seq {
                 session.check()?;
                 changes.watchers.add(&self.watcher, context.waker());
                 return Poll::Pending;
             }
-            let mut dirty = BTreeSet::new();
+            let mut found = SessionChanges::default();
             for (&id, &at) in &changes.conversations {
                 if at > self.seen_seq {
-                    dirty.insert(id);
+                    found.conversations.insert(id);
                 }
             }
             for (&id, &at) in &changes.entries {
                 if at > self.seen_seq {
-                    dirty.insert(id);
+                    found.entries.insert(id);
                 }
             }
             if !self.document_kinds.is_empty() {
                 for ((id, kind), &at) in &changes.documents {
                     if at > self.seen_seq && self.document_kinds.contains(kind) {
-                        dirty.insert(*id);
+                        found.documents.insert((*id, kind.clone()));
                     }
                 }
             }
-            let structure_changed = changes.structure_seq != self.seen_structure;
-            if dirty.is_empty() && !structure_changed {
+            if found.conversations.is_empty()
+                && found.entries.is_empty()
+                && found.documents.is_empty()
+            {
                 self.seen_seq = changes.seq;
                 session.check()?;
                 changes.watchers.add(&self.watcher, context.waker());
                 return Poll::Pending;
             }
-            Poll::Ready(Ok::<_, SessionError>((
-                changes.seq,
-                changes.structure_seq,
-                changes.commit,
-                dirty,
-            )))
+            Poll::Ready(Ok::<_, SessionError>((changes.seq, changes.commit, found)))
         })
         .await?;
         session.stored(commit).await?;
-        let structure_changed = structure_seq != self.seen_structure;
         self.seen_seq = seq;
-        self.seen_structure = structure_seq;
-        Ok(SessionChanges {
-            conversations,
-            structure_changed,
-        })
+        Ok(found)
     }
 }
 
@@ -608,7 +596,6 @@ impl Session {
                 outcome.deleted_conversations.iter().copied().collect();
             let mut changes = session.changes.borrow_mut();
             changes.seq += 1;
-            changes.structure_seq += 1;
             let seq = changes.seq;
             changes.commit = session.writer.borrow().stored;
             for &id in &outcome.deleted_conversations {
@@ -905,14 +892,12 @@ impl Inner {
         let submissions = batch
             .iter()
             .any(|write| matches!(write, Write::Submission(_)));
-        let mut structure_changed = false;
         let mut created_convs: Vec<ConversationId> = Vec::new();
         let mut entry_convs: Vec<ConversationId> = Vec::new();
         let mut doc_changes: Vec<(ConversationId, String)> = Vec::new();
         for write in &batch {
             match write {
                 Write::Conversation(record) => {
-                    structure_changed = true;
                     created_convs.push(record.id);
                 }
                 Write::Entry(entry) => {
@@ -929,12 +914,9 @@ impl Inner {
         writer.pending.push(batch);
         writer.admitted += 1;
         let commit = writer.admitted;
-        if structure_changed || !entry_convs.is_empty() || !doc_changes.is_empty() {
+        if !created_convs.is_empty() || !entry_convs.is_empty() || !doc_changes.is_empty() {
             let mut changes = self.changes.borrow_mut();
             changes.seq += 1;
-            if structure_changed {
-                changes.structure_seq += 1;
-            }
             let seq = changes.seq;
             changes.commit = commit;
             for id in created_convs {
