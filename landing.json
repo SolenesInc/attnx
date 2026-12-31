@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "land": "0.16.0",
+  "base": "57fb364d2a884c39d8f6d890a206db8dca1f5510",
+  "head": "ab83d052e894560d85b8c653204fffa68871762f",
+  "gate": {
+    "command": "scripts/gate.sh",
+    "seconds": 722.507,
+    "ranOn": "ab83d052e894560d85b8c653204fffa68871762f"
+  },
+  "noMediaReason": "Nothing a person sees on a screen changes. The note shows the parts in a diagram and the new message in a code block.",
+  "recordings": []
+}
