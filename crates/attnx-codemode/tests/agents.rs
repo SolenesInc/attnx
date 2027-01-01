@@ -11,12 +11,12 @@ use std::rc::Rc;
 
 use attnx_agent::*;
 use attnx_codemode::CodeMode;
-use attnx_kernel::{ConversationId, Delivery, SessionError, TaskId, TaskQuery, TaskStatus};
 use attnx_models::{Answer, CallError, Message, Model, Part, Provider, Request, Turn};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use lab::*;
 use serde_json::json;
+use tireless::{ConversationId, Delivery, SessionError, TaskId, TaskQuery, TaskStatus};
 
 fn with_agents(host: Host) -> Host {
     set_work_drain(attnx_codemode::wait_for_stretches);
@@ -221,7 +221,7 @@ impl RoutedLab {
             .unwrap();
     }
 
-    fn entries(&self, conv: ConversationId) -> Vec<attnx_kernel::EntryRecord> {
+    fn entries(&self, conv: ConversationId) -> Vec<tireless::EntryRecord> {
         self.machine
             .run(self.agent.conversation(conv).entries(None))
             .unwrap()
@@ -1774,7 +1774,7 @@ fn archive_while_busy_preserves_descendants_and_writes_passive_entries_to_archiv
         .unwrap();
     assert!(matches!(
         settled_q.progress,
-        attnx_kernel::SubmissionProgress::Input(attnx_kernel::InputProgress::Unanswered { .. })
+        tireless::SubmissionProgress::Input(tireless::InputProgress::Unanswered { .. })
     ));
     assert_eq!(asking_task(&lab, leaf), leaf_hold);
 

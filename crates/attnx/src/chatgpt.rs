@@ -3,13 +3,13 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use attnx_kernel::Clock;
 use attnx_models::chatgpt::{Attempt, ChatGpt, Client, Consent, RenewError, Tokens};
 use attnx_models::{CallError, Model, Plan};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+use tireless::Clock;
 use tokio::runtime::Builder;
 use tokio::task::spawn_blocking;
 

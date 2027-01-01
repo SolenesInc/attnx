@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use attnx::{McpManager, McpNotice, SystemClock};
 use attnx_agent::Agent;
-use attnx_kernel::{SessionError, StorageError};
 use attnx_protocol::{
     ClientConnection, EXIT_DATABASE_CORRUPT, EXIT_NEWER_SCHEMA, EXIT_STORAGE_FAILED, Message,
     serve_one, serve_profile,
@@ -15,6 +14,7 @@ use attnx_protocol::{
 use attnx_telemetry::{Event, Telemetry};
 use futures::Stream;
 use futures::stream::{self, StreamExt, unfold};
+use tireless::{SessionError, StorageError};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, stdin, stdout};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -62,7 +62,7 @@ async fn open_server(session: &Path) -> Result<Opened, Box<dyn Error>> {
     });
     let (host, parts) = host_for_serve(telemetry)?;
 
-    let storage = match attnx_sqlite::open(session) {
+    let storage = match tireless_sqlite::open(session) {
         Ok(storage) => storage,
         Err(StorageError::Corrupt(why)) => {
             eprintln!("attnx: database corrupt: {why}");

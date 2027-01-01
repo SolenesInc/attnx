@@ -7,15 +7,15 @@ use attnx_agent::{
     ExpectedStopTarget, Input, MainActor, Registry, Settings, Skill, StopScope, StopSelection,
     WorkAction,
 };
-use attnx_kernel::{
-    ChangeWatch, ConversationId, EntryId, InputProgress, SessionChanges, SessionError,
-    SubmissionProgress, TaskId,
-};
 use futures::channel::oneshot;
 use futures::future::{Either, LocalBoxFuture, pending, select};
 use futures::stream::{FuturesUnordered, LocalBoxStream};
 use futures::{FutureExt, Stream, StreamExt};
 use serde_json::{Value, json};
+use tireless::{
+    ChangeWatch, ConversationId, EntryId, InputProgress, SessionChanges, SessionError,
+    SubmissionProgress, TaskId,
+};
 
 use crate::program_view::ProgramView;
 use crate::registry::{

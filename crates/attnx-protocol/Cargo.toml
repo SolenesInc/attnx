@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 attnx-agent.workspace = true
-attnx-kernel.workspace = true
 attnx-models.workspace = true
 attnx-telemetry.workspace = true
 futures.workspace = true
@@ -17,9 +16,9 @@ indexmap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
+tireless.workspace = true
 
 [dev-dependencies]
 attnx-codemode.workspace = true
-attnx-sqlite.workspace = true
 futures = { workspace = true, features = ["executor"] }
-tempfile.workspace = true
+tireless-storage-tests.workspace = true

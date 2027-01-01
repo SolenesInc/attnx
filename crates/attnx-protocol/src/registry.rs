@@ -7,13 +7,13 @@ use attnx_agent::{
     Agent, AgentBindingState, AgentRecord, Live, LiveProgram, MainActor, ProgramState, Registry,
     Settings, SlotStatus,
 };
-use attnx_kernel::{
-    ConversationId, ConversationQuery, Document as _, EntryId, EntryQuery, ScanOrder,
-    SessionChanges, SessionError, TaskId,
-};
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
+use tireless::{
+    ConversationId, ConversationQuery, Document as _, EntryId, EntryQuery, ScanOrder,
+    SessionChanges, SessionError, TaskId,
+};
 
 use crate::server::ClientState;
 use crate::view::{call_id, is_program_owned};

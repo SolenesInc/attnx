@@ -6,10 +6,10 @@ use attnx_agent::{
     CompactionReport, Conversation, Live, LiveCompaction, NestedCall, Note, Retry as Retrying,
     RunReport, Slot, SlotStatus,
 };
-use attnx_kernel::{EntryId, EntryRecord, EntryWatch, SessionError, TaskId, Watch};
 use attnx_models::{AssistantMessage, Block, Message as Said, Part, StopReason, ToolCall};
 use futures::future::{Either, select};
 use indexmap::IndexMap;
+use tireless::{EntryId, EntryRecord, EntryWatch, SessionError, TaskId, Watch};
 
 use crate::wire::{Frame, Item, Retry};
 

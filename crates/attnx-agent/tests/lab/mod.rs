@@ -2,25 +2,22 @@
 
 #![allow(dead_code)]
 
-#[path = "../../../attnx-sqlite/tests/host/mod.rs"]
-mod machine;
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use attnx_agent::*;
-use attnx_kernel::{
-    Clock, Delivery, EntryId, EntryRecord, InputProgress, SessionError, SubmissionId,
-    SubmissionProgress, Unanswered,
-};
 use attnx_models::*;
 use attnx_telemetry::{Event, Telemetry};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
-#[allow(unused_imports)]
-pub use machine::{Host as Machine, set_work_drain};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tireless::{
+    Clock, Delivery, EntryId, EntryRecord, InputProgress, SessionError, SubmissionId,
+    SubmissionProgress, Unanswered,
+};
+#[allow(unused_imports)]
+pub use tireless_storage_tests::host::{Host as Machine, set_work_drain};
 
 /// An agent on a machine whose disk and clock the test controls, with a scripted model.
 pub struct Lab {

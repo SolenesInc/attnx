@@ -22,7 +22,6 @@ use attnx_agent::{
     ToolError, ToolOutput, WorkAction,
 };
 use attnx_codemode::CodeMode;
-use attnx_kernel::{Clock, ConversationId, EntryId, ROOT_CONVERSATION, SessionError, TaskId};
 use attnx_models::{
     Answer, Block, CallError, Message, Model, Part, Provider, Request, StopReason, ToolCall,
     ToolSpec,
@@ -31,6 +30,7 @@ use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
+use tireless::{Clock, ConversationId, EntryId, ROOT_CONVERSATION, SessionError, TaskId};
 use tokio::runtime::Builder;
 use tokio::task::LocalSet;
 
@@ -347,7 +347,7 @@ fn c18_multi_root_isolation_names_cross_tree_refusals_and_stores() {
     run_local(async {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("profile.db");
-        let storage = attnx_sqlite::open(&db_path).unwrap();
+        let storage = tireless_sqlite::open(&db_path).unwrap();
 
         let provider = RoutedProvider::new([
             (
@@ -848,7 +848,7 @@ fn c19_symmetric_root_archive_restore_and_durable_actor_across_reopen() {
 
         // --- Phase 1: Archive root with running child + running background program ---
         let (root_a_id, root_b_id, worker_id) = {
-            let storage = attnx_sqlite::open(&db_path).unwrap();
+            let storage = tireless_sqlite::open(&db_path).unwrap();
             let provider = RoutedProvider::new([
                 (
                     "root_a",
@@ -1190,7 +1190,7 @@ fn c19_symmetric_root_archive_restore_and_durable_actor_across_reopen() {
         };
 
         // --- Phase 2: Reopen DB fresh without calling `set_main_actor` ---
-        let storage = attnx_sqlite::open(&db_path).unwrap();
+        let storage = tireless_sqlite::open(&db_path).unwrap();
         let provider = RoutedProvider::new([
             (
                 "reopen_a",
@@ -1315,7 +1315,7 @@ fn c20_prune_150_closed_chats_forked_ancestor_aged_receipts_and_shrink() {
         let payload = "x".repeat(16 * 1024);
 
         let survivor_id = {
-            let storage = attnx_sqlite::open(&db_path).unwrap();
+            let storage = tireless_sqlite::open(&db_path).unwrap();
             let provider = RoutedProvider::default();
             let host = Host::default()
                 .provider(provider.clone())
@@ -1552,7 +1552,7 @@ fn c20_prune_150_closed_chats_forked_ancestor_aged_receipts_and_shrink() {
 
         // 7. Reopen after deleting ConversationId(1) and 150+ chats: must stay initialized,
         // keep survivor intact, and NOT resurrect ConversationId(1).
-        let storage = attnx_sqlite::open(&db_path).unwrap();
+        let storage = tireless_sqlite::open(&db_path).unwrap();
         let host = Host::default().provider(RoutedProvider::default());
         let reopened = Agent::open(storage, clock, host).await.unwrap();
         assert_eq!(
@@ -1592,7 +1592,7 @@ fn c20_prune_owned_child_cleans_registry_and_defers_parent_until_child_pruned() 
     run_local(async {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("owned_prune.db");
-        let storage = attnx_sqlite::open(&db_path).unwrap();
+        let storage = tireless_sqlite::open(&db_path).unwrap();
         let provider = RoutedProvider::new([
             (
                 "r1",
@@ -1695,7 +1695,7 @@ fn c20_prune_defers_busy_chats_and_retries_on_later_prune() {
     run_local(async {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("busy_prune.db");
-        let storage = attnx_sqlite::open(&db_path).unwrap();
+        let storage = tireless_sqlite::open(&db_path).unwrap();
 
         let provider = RoutedProvider::new([
             (

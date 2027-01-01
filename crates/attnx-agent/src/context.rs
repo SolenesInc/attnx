@@ -2,11 +2,11 @@
 
 use std::collections::HashMap;
 
-use attnx_kernel::{
-    ConversationId, EntryId, EntryQuery, EntryRecord, ScanOrder, Session, SessionError,
-};
 use attnx_models::{Block, Message, Part, Setup, StopReason, ToolResultMessage};
 use serde_json::json;
+use tireless::{
+    ConversationId, EntryId, EntryQuery, EntryRecord, ScanOrder, Session, SessionError,
+};
 
 /// How many entries one read takes from storage.
 const PAGE: usize = 256;

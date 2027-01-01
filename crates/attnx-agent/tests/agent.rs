@@ -5,11 +5,11 @@ mod lab;
 use std::rc::Rc;
 
 use attnx_agent::*;
-use attnx_kernel::{Clock, Delivery, EntryRecord, NewEntry, SessionError, SubmissionId};
 use attnx_models::*;
 use attnx_telemetry::{Event, ModelCallEnd, Resumed, RunEnd, ToolCallEnd};
 use lab::*;
 use serde_json::json;
+use tireless::{Clock, Delivery, EntryRecord, NewEntry, SessionError, SubmissionId};
 
 /// What the events say of the runs that began and ended.
 fn runs(lab: &Lab) -> Vec<String> {

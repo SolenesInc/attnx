@@ -12,12 +12,12 @@ use std::rc::Rc;
 
 use attnx_agent::*;
 use attnx_codemode::{CodeMode, active_vms};
-use attnx_kernel::{ConversationId, Delivery, TaskId, TaskState};
 use attnx_models::{Answer, CallError, Message, Model, Part, Provider, Request, Turn};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use lab::*;
 use serde_json::json;
+use tireless::{ConversationId, Delivery, TaskId, TaskState};
 
 fn with_movable(host: Host) -> Host {
     set_work_drain(attnx_codemode::wait_for_stretches);
@@ -1136,7 +1136,7 @@ fn stop_preview_and_group_stop_preserve_personal_turns_require_shared_confirmati
     assert!(
         matches!(
             personal_rec.progress,
-            attnx_kernel::SubmissionProgress::Input(attnx_kernel::InputProgress::Done { .. })
+            tireless::SubmissionProgress::Input(tireless::InputProgress::Done { .. })
         ),
         "personal follow-up must survive group stop and be answered: {personal_rec:?}"
     );

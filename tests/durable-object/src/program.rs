@@ -1,11 +1,11 @@
 use attnx_agent::{Agent, Call, Host, Input, Tool, ToolError, ToolOutput};
 use attnx_codemode::CodeMode;
-use attnx_kernel::{SessionError, Sql, SqlValue, SqliteStorage};
 use attnx_models::{Message, Part, Scripted, ToolSpec, Turn};
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, select};
 use serde::Deserialize;
 use serde_json::json;
+use tireless::{SessionError, Sql, SqlValue, SqliteStorage};
 
 use crate::clock::ObjectClock;
 use crate::sql::ObjectSql;

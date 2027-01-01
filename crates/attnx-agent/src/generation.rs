@@ -2,16 +2,16 @@ use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use attnx_kernel::{
-    ConversationId, EntryId, JoinPolicy, Run, SessionError, Step, Task, TaskError, TaskId,
-    TaskOutcome, TaskOwner, TaskRecord, Tx,
-};
 use attnx_models::{
     Answer, AssistantMessage, CallError, Message, Remedy, Request, Reset, Setup, StopReason,
 };
 use attnx_telemetry::{Event, ModelCallEnd, Resumed, RunEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::from_value;
+use tireless::{
+    ConversationId, EntryId, JoinPolicy, Run, SessionError, Step, Task, TaskError, TaskId,
+    TaskOutcome, TaskOwner, TaskRecord, Tx,
+};
 
 use crate::ahead::{self, Ahead, Draft};
 use crate::compaction::{self, Compaction, CompactionInput, Written};

@@ -20,11 +20,8 @@ strip = "symbols"
 [workspace.dependencies]
 attnx-agent = { path = "crates/attnx-agent" }
 attnx-codemode = { path = "crates/attnx-codemode" }
-attnx-kernel = { path = "crates/attnx-kernel" }
 attnx-models = { path = "crates/attnx-models" }
 attnx-protocol = { path = "crates/attnx-protocol" }
-attnx-sqlite = { path = "crates/attnx-sqlite" }
-attnx-storage-tests = { path = "crates/attnx-storage-tests" }
 attnx-telemetry = { path = "crates/attnx-telemetry" }
 attnx-tools = { path = "crates/attnx-tools" }
 futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
@@ -35,3 +32,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
 tempfile = "3"
 thiserror = "2"
+tireless = { git = "https://github.com/SolenesInc/tireless", rev = "867f68a9f2bdccb9070d76dbb567e5b43f792150" }
+tireless-sqlite = { git = "https://github.com/SolenesInc/tireless", rev = "867f68a9f2bdccb9070d76dbb567e5b43f792150" }
+tireless-storage-tests = { git = "https://github.com/SolenesInc/tireless", rev = "867f68a9f2bdccb9070d76dbb567e5b43f792150", features = ["host"] }

@@ -1,10 +1,10 @@
 use std::rc::Rc;
 
-use attnx_kernel::{ConversationId, Session, SessionError};
 use attnx_models::{
     Answer, AssistantMessage, CallError, Message, Part, Provider, Remedy, Request, Setup,
     StopReason, ToolCall, ToolResultMessage, Usage, UserMessage,
 };
+use tireless::{ConversationId, Session, SessionError};
 
 use attnx_telemetry::ModelCallEnd;
 

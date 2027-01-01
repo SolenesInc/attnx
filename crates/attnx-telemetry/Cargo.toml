@@ -8,6 +8,6 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-attnx-kernel.workspace = true
 attnx-models.workspace = true
 serde.workspace = true
+tireless.workspace = true

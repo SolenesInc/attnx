@@ -2,14 +2,14 @@
 
 use std::collections::BTreeSet;
 
-use attnx_kernel::delta::Op;
-use attnx_kernel::{
-    ConversationId, Document, EntryId, EntryQuery, History, LatestFork, Place, ScanOrder, Session,
-    SessionError, Tx,
-};
 use attnx_models::{Message, ToolSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tireless::delta::Op;
+use tireless::{
+    ConversationId, Document, EntryId, EntryQuery, History, LatestFork, Place, ScanOrder, Session,
+    SessionError, Tx,
+};
 
 use crate::documents::Slot;
 

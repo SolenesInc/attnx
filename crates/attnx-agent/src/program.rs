@@ -3,14 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use attnx_kernel::{
-    ConversationId, Delivery, Session, SessionError, Signal, SubmissionId, Task, TaskId,
-    TaskRecord, TaskState, Tx,
-};
 use attnx_models::{Message, Part, ToolCall, UserMessage};
 use attnx_telemetry::ToolCallEnd;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tireless::{
+    ConversationId, Delivery, Session, SessionError, Signal, SubmissionId, Task, TaskId,
+    TaskRecord, TaskState, Tx,
+};
 
 use crate::agents::{self, Carrier, CarrierInput, CarriersDoc, Registry};
 use crate::documents::{
@@ -456,7 +456,7 @@ pub(crate) async fn move_program_in_tx(
             task: program_id,
         });
     }
-    let moved = attnx_kernel::NewEntry {
+    let moved = tireless::NewEntry {
         kind: "program-moved".into(),
         data: Some(
             Note::ProgramMoved {
@@ -464,7 +464,7 @@ pub(crate) async fn move_program_in_tx(
             }
             .json(),
         ),
-        ..attnx_kernel::NewEntry::default()
+        ..tireless::NewEntry::default()
     };
     tx.append_entry(conversation, moved).await?;
     Ok(MoveOutcome::Moved)
@@ -1476,16 +1476,15 @@ async fn additional_senders_on_run(
 
 async fn placed_entry_sender(
     tx: &Tx<'_>,
-    sub: &attnx_kernel::SubmissionRecord,
+    sub: &tireless::SubmissionRecord,
     registry: &Registry,
     root: ConversationId,
 ) -> Result<Option<StopSender>, SessionError> {
     let entry_id = match &sub.progress {
-        attnx_kernel::SubmissionProgress::Input(attnx_kernel::InputProgress::Placed { entry })
-        | attnx_kernel::SubmissionProgress::Input(attnx_kernel::InputProgress::Done {
-            entry,
-            ..
-        }) => Some(*entry),
+        tireless::SubmissionProgress::Input(tireless::InputProgress::Placed { entry })
+        | tireless::SubmissionProgress::Input(tireless::InputProgress::Done { entry, .. }) => {
+            Some(*entry)
+        }
         _ => None,
     };
     let Some(entry_id) = entry_id else {

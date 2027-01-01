@@ -17,7 +17,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-attnx-kernel.workspace = true
-attnx-sqlite.workspace = true
 futures = { workspace = true, features = ["executor"] }
-tempfile.workspace = true
+tireless.workspace = true
+tireless-storage-tests.workspace = true

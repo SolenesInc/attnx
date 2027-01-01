@@ -4,11 +4,11 @@ use attnx_agent::{
     AttemptUsage, CompactionEnd, CompactionReason, ConfirmedAgentStop, Decision, MainActor, Mode,
     ModelRef, Offer, RunReport, Skill, SlotStatus,
 };
-use attnx_kernel::{ConversationId, EntryId, InputProgress, TaskId};
 use attnx_models::{Part, Usage};
 use attnx_telemetry::{Event, ToolCallEnd};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
+use tireless::{ConversationId, EntryId, InputProgress, TaskId};
 
 /// Goes up when a client or a server of the version before would misread a message. A new kind of
 /// message or a new field is no such change, because both sides ignore what they do not know.

@@ -1,23 +1,20 @@
 //! What a client can rely on: it can apply every message twice, and it loses nothing when it opens
 //! the conversation again after a crash.
 
-#[path = "../../attnx-sqlite/tests/host/mod.rs"]
-mod machine;
-
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use attnx_agent::*;
-use attnx_kernel::{Clock, EntryId, TaskId};
 use attnx_models::*;
 use attnx_protocol::{Frame, Item, Message, Subject, VERSION, serve};
 use attnx_telemetry::Telemetry;
 use futures::FutureExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::future::LocalBoxFuture;
-use machine::Host as Machine;
 use serde_json::{Value, json};
+use tireless::{Clock, EntryId, TaskId};
+use tireless_storage_tests::host::Host as Machine;
 
 /// A client, and the server that it talks to.
 struct Lab {
@@ -56,7 +53,7 @@ struct Client {
 impl Client {
     fn main_subject(&self) -> Subject {
         let id = if self.root == 0 { 1 } else { self.root };
-        Subject::conversation(attnx_kernel::ConversationId(id))
+        Subject::conversation(tireless::ConversationId(id))
     }
 
     fn take(&mut self, message: Message) {

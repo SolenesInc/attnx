@@ -13,11 +13,10 @@ crate-type = ["cdylib"]
 [dependencies]
 attnx-agent.workspace = true
 attnx-codemode.workspace = true
-attnx-kernel.workspace = true
 attnx-models.workspace = true
-attnx-storage-tests.workspace = true
 console_error_panic_hook = "0.1"
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tireless.workspace = true
 worker = "0.9.0"

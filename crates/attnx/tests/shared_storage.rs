@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use attnx::SystemClock;
 use attnx_agent::{Agent, AgentBinding, Call, Host, Input, Settings, Tool, ToolError, ToolOutput};
 use attnx_codemode::{CodeMode, active_vms};
-use attnx_kernel::{ConversationId, InputProgress, SessionError, SubmissionProgress};
 use attnx_models::{
     Answer, Block, CallError, Message, Model, Part, Provider, Request, StopReason, ToolCall,
     ToolSpec,
@@ -19,6 +18,7 @@ use attnx_models::{
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, join_all};
 use serde_json::{Map, Value, json};
+use tireless::{ConversationId, InputProgress, SessionError, SubmissionProgress};
 use tokio::runtime::Builder;
 use tokio::task::LocalSet;
 
@@ -189,7 +189,7 @@ fn ten_busy_chats_and_84_agent_codemode_fanout_complete_without_stalling_the_loo
     run_local(async {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("attnx.db");
-        let storage = attnx_sqlite::open(&db_path).unwrap();
+        let storage = tireless_sqlite::open(&db_path).unwrap();
 
         let fanout_code = r#"
             const total = 84;
@@ -406,7 +406,7 @@ impl Provider for StreamingVsLoopProvider {
 fn long_synchronous_codemode_script_does_not_stall_sibling_chat_stream() {
     run_local(async {
         let dir = tempfile::tempdir().unwrap();
-        let storage = attnx_sqlite::open(dir.path().join("stream.db")).unwrap();
+        let storage = tireless_sqlite::open(dir.path().join("stream.db")).unwrap();
 
         // In release builds run a finite heavy synchronous JS loop (~600–900 ms) matching spike F2
         // so we measure token stalls and verify both chats finish cleanly. In debug builds run an
@@ -579,7 +579,7 @@ fn long_synchronous_codemode_script_does_not_stall_sibling_chat_stream() {
 fn cancelling_a_long_codemode_script_returns_promptly_without_stalling_sibling_chats() {
     run_local(async {
         let dir = tempfile::tempdir().unwrap();
-        let storage = attnx_sqlite::open(dir.path().join("cancel.db")).unwrap();
+        let storage = tireless_sqlite::open(dir.path().join("cancel.db")).unwrap();
 
         let loop_code = "let x = 0; while (true) { x = (x + 1) | 0; }".to_owned();
         let provider = Rc::new(StreamingVsLoopProvider {
@@ -722,7 +722,7 @@ impl Provider for PanicProvider {
 fn panic_in_one_chat_fails_only_that_chat_while_sibling_chat_finishes() {
     run_local(async {
         let dir = tempfile::tempdir().unwrap();
-        let storage = attnx_sqlite::open(dir.path().join("panic.db")).unwrap();
+        let storage = tireless_sqlite::open(dir.path().join("panic.db")).unwrap();
 
         let provider = Rc::new(PanicProvider {
             seen: RefCell::default(),

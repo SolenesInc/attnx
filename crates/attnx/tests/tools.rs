@@ -52,7 +52,7 @@ impl Desk {
         let host = tools
             .fold(Host::default().provider(model), Host::tool)
             .tool(CodeMode);
-        let storage = attnx_sqlite::open(self.session.path().join("session.db")).unwrap();
+        let storage = tireless_sqlite::open(self.session.path().join("session.db")).unwrap();
         let agent = Agent::open(storage, SystemClock, host).await.unwrap();
         let folder = self.path().to_str().unwrap().to_string();
         let chat = agent.root();

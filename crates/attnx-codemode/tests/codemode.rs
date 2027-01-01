@@ -5,12 +5,12 @@ mod lab;
 
 use attnx_agent::*;
 use attnx_codemode::CodeMode;
-use attnx_kernel::{Delivery, SubmissionId};
 use attnx_models::*;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use lab::*;
 use serde_json::json;
+use tireless::{Delivery, SubmissionId};
 
 fn with_code_mode(host: Host) -> Host {
     set_work_drain(attnx_codemode::wait_for_stretches);

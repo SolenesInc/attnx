@@ -3,26 +3,17 @@
 attnx follows the specification of pi-durable 1.11.0 at commit `f41a711`. Where this page says
 nothing, attnx means to behave as `packages/durable/docs/spec.md` says at that commit.
 
+Sessions, documents, tasks and storage are the work of
+[tireless](https://github.com/SolenesInc/tireless), and what differs there is on
+[its own page](https://github.com/SolenesInc/tireless/blob/main/docs/pi-durable.md). This page is about
+the agent.
+
 ## Left out
-
-Rust makes these rules unnecessary:
-
-| pi-durable's rule | Why attnx has no such rule |
-| --- | --- |
-| Storage detaches every value that it stores or returns | A caller gives a value away or gets its own copy, so it cannot change a stored one |
-| JSON keys such as `__proto__` need care, and changes refuse them | A JSON object is a map without a prototype |
-| A draft of a document stops working when its commit ends (`§3.4`) | A draft borrows the commit, so it cannot outlive it |
-| Values must be strict JSON, checked at each assignment | A document, and what a task or a signal holds, is a Rust type that serializes to JSON. The commit refuses a value that the type could not read again, such as one with a NaN |
 
 Nothing in attnx needs these yet:
 
 | Not there | Until |
 | --- | --- |
-| `snapshotAsOf()`, a document as it was at an entry. A fork still copies documents as of its entry | A caller wants to read one |
-| `observeCommits()` | A replica or an audit needs every commit |
-| `ownedTasks()`, `outcomes()` and `abortOwned()` for a task that runs | A task needs to find or stop its own work by other means than its checkpoint |
-| The `t` and `m` changes, which cut a string's start and reorder a list | A comparison of two values is slow or large without them |
-| Definitions that change while a session is open (`§5.1`) | A host loads extensions while it runs. Until then it opens the session again |
 | Extensions and the hooks of a run: `onYield`, `afterTools`, `afterRun` (`§8`) | A host wants to change what a run does, not only to give it tools and instructions. Ending a run after a valid `reply` call is built into the generation loop directly |
 | `reset`, handoff, and edits of the context | A host wants to change what the model sees other than by a summary |
 | The hook of a compaction, and settings for when it starts and how much it keeps | A host wants to write the summary itself, or a model needs other numbers |
@@ -32,44 +23,7 @@ Nothing in attnx needs these yet:
 | `maxTurns` | A host wants to limit a run by its number of model calls |
 | A cost worked out from the tokens | A host needs an estimate. Each settled durable model call attempt (generation, retry, compaction, and ahead summary) commits a `Note::Usage` (`AttemptUsage`) entry with its outcome, sent in protocol 2 as `usageRecord` keyed by committed `EntryId` so clients can deduplicate costs across reconnects. Ephemeral `ask_beside` stays outside durable usage. `modelCalled` also emits the payer and amounts the provider reports, and `Totals` holds token sums (reset on fork) |
 
-## Stored differently
-
-| What | pi-durable | attnx |
-| --- | --- | --- |
-| Names of record kinds and tasks | Start with `pi.` | Have no prefix |
-| A signal that a task holds | A memo named `pi.signal.<name>/<key>` | A memo named `signal.<name>/<key>` |
-| SQLite schema | One set of tables for node:sqlite and other drivers, with the next ID as text | Its own tables, with every ID as an integer. Opening a session upgrades it through ordered forward-only migrations recorded in `schema_migrations`, after checking `session.schema` read-only so a newer schema is refused without changing the file |
-
-A session of one cannot be opened by the other. Apart from these names and the numbers of IDs and
-commits, both store the same records: `crates/attnx-sqlite/tests/pi_durable.rs` compares them for the
-sessions in `tests/pi-durable`.
-
 ## Different behavior
-
-| What | pi-durable | attnx |
-| --- | --- | --- |
-| A commit call that fails | Has told its caller which batches are stored before it failed | Says nothing about them. The session ends, and the next one reads what is stored |
-| What a commit's callback sees of commits that are not stored yet | Nothing. It waits at each record that one of them wrote | Everything. Its answer still comes only after they are stored, and a storage that fails ends the session, so nobody outside hears of state that was lost. A commit that turns out to be stored answers so, also when the session has failed since. One rule replaces the waits at each key and the decisions that run again after one |
-| A read inside a commit after its first write | Fails | Works for one record, which it sees as the commit left it. A scan fails after a record was written, and never shows documents that the commit changed |
-| The order in which callers hear of commits stored in one call | Line order | The order in which the host's executor wakes them |
-| The order of the keys in a document's maps | As the callback left it | Can change |
-| Two submissions of a conversation with one request ID | The session facade finds the first before it writes | The commit refuses the second |
-| A read of a document through a definition of another type | Drops the cached value and reads it from storage | Converts the stored value for each read |
-| Changes to a document | Recorded as the callback assigns them | The difference between the value before and after the callback, so an assignment that changes nothing stores nothing |
-| What follows from a change to a task: marks on the work below an aborted or failed one, on the rest of a wait that fails fast, and the end of an owner after its last work | Written by later commits, which the next process repeats after a crash | Written by the commit that makes the change |
-| Aborting a task that runs | Its handler gets a signal, and the abort waits until it returns | Its phase is dropped where it waits. Then the abort handler runs |
-| A phase that throws or panics | Faults the task | Both errors and panics fault only that task (via `catch_unwind` around migration, phase execution, and `faulted` settlement, falling back to plain faulting if `faulted` itself panics), so sibling chats in one process keep running |
-| Timers for sleeping tasks | The harness arms them, or asks the host through `onWake` | `Runner::drive` returns the time of the next one, and `Runner::serve` waits for it on the host's clock |
-| A host that stops in the middle of its tasks but lives on | Closes the harness | Can drop `Runner::drive`. That cuts the running tasks off as a crash does, and the next drive takes them over. Closing the session stops them in order |
-| How often in a row a task may be cut off | A setting, five unless the host says otherwise | Five |
-| A definition that cannot read what its own version stored, because its author changed a type and not the version | Runs, and the task ends as faulted when it fails | The task waits for a definition that can read it |
-| A signal with an empty key | Answers `invalid` | Is a key like any other |
-| A change that is shown before it is stored (`§4.1`) | A commit marked as deferred, stored after a second, on close, or with the next commit that opens the document | `Session::show`, which changes one document in memory. The next commit that opens the document stores it. Whoever shows changes also decides how often to commit them |
-| What a watch of a document answers (`§9.1`) | A handle that holds the present value and sends changes | `Watch::next`, which returns the whole document once it differs from the last answer |
-| When a document leaves memory after ten idle minutes | A timer, or the next commit | The next commit |
-| Two processes that open one session | Is forbidden, and nothing checks it | The second one cannot open a SQLite file, enforced by an advisory `<db>.lock` file that is never unlinked while SQLite uses `locking_mode = NORMAL` for concurrent WAL reads and writes |
-| When a commit to a SQLite file survives a power cut | Later, at the next checkpoint | Before its caller hears that it is stored |
-| What a definition does for a task that ends as faulted | The harness settles what it knows of | `Task::faulted`, which runs in the commit that ends the task |
 
 The agent:
 

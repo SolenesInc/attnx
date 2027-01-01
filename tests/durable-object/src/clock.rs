@@ -1,8 +1,8 @@
 use std::time::Duration;
 
-use attnx_kernel::Clock;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
+use tireless::Clock;
 use worker::{Date, Delay};
 
 pub struct ObjectClock;

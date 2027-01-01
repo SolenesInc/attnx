@@ -2,8 +2,8 @@ use std::convert::Infallible;
 use std::future::{Future, pending};
 use std::pin::pin;
 
-use attnx_kernel::{Run, SessionError, Step, Task};
 use futures::future::{Either, select};
+use tireless::{Run, SessionError, Step, Task};
 
 use crate::documents::Live;
 

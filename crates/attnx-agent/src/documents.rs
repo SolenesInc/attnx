@@ -4,16 +4,16 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use attnx_kernel::delta::Op;
-use attnx_kernel::{
-    ConversationId, Document, EntryId, EntryRecord, History, LatestFork, Place, RewindableFork,
-    Signal, SubmissionId, TaskId,
-};
 use attnx_models::{AssistantMessage, Billing, Part, Usage};
 use attnx_telemetry::{ModelCallEnd, RunEnd, ToolCallEnd};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use tireless::delta::Op;
+use tireless::{
+    ConversationId, Document, EntryId, EntryRecord, History, LatestFork, Place, RewindableFork,
+    Signal, SubmissionId, TaskId,
+};
 
 use crate::tail::Tail;
 

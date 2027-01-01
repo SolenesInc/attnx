@@ -1,8 +1,8 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use attnx_kernel::Clock;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
+use tireless::Clock;
 
 pub struct SystemClock;
 

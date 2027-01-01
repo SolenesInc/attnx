@@ -5,19 +5,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use attnx_kernel::delta::Op;
-use attnx_kernel::{
-    ConversationId, ConversationQuery, Document, EntryId, EntryQuery, History, InputProgress,
-    JoinPolicy, LatestFork, Place, Run, ScanOrder, Session, SessionError, Settlement, Signal,
-    Signalled, Step, SubmissionId, SubmissionNotify, SubmissionProgress, SubmissionSettled, Task,
-    TaskError, TaskId, TaskOutcome, TaskOwner, TaskQuery, TaskStatus, Tx,
-};
 use attnx_models::{Message, Part, ToolCall, ToolSpec, UserMessage};
 use attnx_telemetry::ToolCallEnd;
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
+use tireless::delta::Op;
+use tireless::{
+    ConversationId, ConversationQuery, Document, EntryId, EntryQuery, History, InputProgress,
+    JoinPolicy, LatestFork, Place, Run, ScanOrder, Session, SessionError, Settlement, Signal,
+    Signalled, Step, SubmissionId, SubmissionNotify, SubmissionProgress, SubmissionSettled, Task,
+    TaskError, TaskId, TaskOutcome, TaskOwner, TaskQuery, TaskStatus, Tx,
+};
 
 use crate::documents::{Ask, Inbox, Live, ModelRef, Note, Settings, SlotStatus};
 use crate::host::Host;
@@ -1366,7 +1366,7 @@ fn is_reserved_name(name: &str) -> bool {
 async fn outcome_from_submission(
     session: &Session,
     conversation: ConversationId,
-    record: &attnx_kernel::SubmissionRecord,
+    record: &tireless::SubmissionRecord,
 ) -> Result<AgentOutcome, SessionError> {
     match &record.progress {
         SubmissionProgress::Input(InputProgress::Done { answer, .. }) => {

@@ -2,14 +2,14 @@
 
 use std::rc::Rc;
 
-use attnx_kernel::delta::Op;
-use attnx_kernel::{
-    ConversationId, Document, EntryId, History, LatestFork, NewEntry, Place, Run, Session,
-    SessionError, Signal, Step, Task, TaskError, TaskId, TaskOwner, TaskRecord, TaskState, Tx,
-};
 use attnx_models::Part;
 use attnx_telemetry::{Event, Resumed};
 use serde::{Deserialize, Serialize};
+use tireless::delta::Op;
+use tireless::{
+    ConversationId, Document, EntryId, History, LatestFork, NewEntry, Place, Run, Session,
+    SessionError, Signal, Step, Task, TaskError, TaskId, TaskOwner, TaskRecord, TaskState, Tx,
+};
 
 use crate::beside::{self, Said};
 use crate::compaction;

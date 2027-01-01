@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
-use attnx_kernel::{ConversationId, StorageCall};
 use attnx_models::{Billing, Usage};
 use serde::{Deserialize, Serialize};
+use tireless::{ConversationId, StorageCall};
 
 /// What happened in an agent. It holds numbers, closed lists and names that the host chose, so no
 /// text of a conversation has a place to go. Keep it so.

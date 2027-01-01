@@ -5,7 +5,7 @@ A durable coding agent as a Rust library. Read [README.md](README.md) first, and
 
 ## Rules
 
-- The core does no I/O. It is every crate except `attnx`, `attnx-sqlite` and the tests. It reaches
+- The core does no I/O. It is every crate except `attnx` and the tests. It reaches
   the world only through traits that the host implements, and it builds for
   `wasm32-unknown-unknown`. Never call the system clock, threads, files or the network from it.
   Outside of wasm, code mode is the sole exception: `attnx-codemode` runs each program's
@@ -14,10 +14,9 @@ A durable coding agent as a Rust library. Read [README.md](README.md) first, and
   deeply nested code on a thread that it waits for.
 - Sessions run on one thread. Use `Rc` and local futures, not `Arc` and `Send`.
 - A caller hears that a commit is stored only after it is durable.
-- A Durable Object has no savepoints and no SQL transaction statements. Check a batch before you
-  write any of it.
-- Every storage passes the cases in `attnx-storage-tests`. A new promise of storage starts as a case
-  there.
+- Sessions, tasks and storage are [tireless](https://github.com/SolenesInc/tireless), which the chats of
+  attn run on too. Change it there, and then raise its `rev` in `Cargo.toml` here. Nothing about a model
+  or a tool goes there.
 - A tool call that may have run never runs again by itself. Say `can_repeat` only for a tool that
   changes nothing, or that changes things only through the calls that it makes itself. No other tool
   can make calls.

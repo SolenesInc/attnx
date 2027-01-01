@@ -378,7 +378,6 @@ call runs twice. Limits on steps, time and memory stop a program that never ends
 
 | Crate | What it holds |
 | --- | --- |
-| `attnx-kernel` | The session, its tasks and their scheduler, its records, the storage contract, storage in memory, and storage in any SQLite that a host has |
 | `attnx-models` | The catalog and messages, the provider interface, OpenAI Responses, Sign in with ChatGPT, Anthropic Messages and OpenCode |
 | `attnx-telemetry` | The events that a host can listen to |
 | `attnx-agent` | Runs, tool calls, the messages that wait, and the interface for tools |
@@ -386,8 +385,9 @@ call runs twice. Limits on steps, time and memory stop a program that never ends
 | `attnx-codemode` | The tool codemode, which runs programs that call the other tools |
 | `attnx-protocol` | The commands and messages of `attnx serve`, for any connection that carries lines |
 | `attnx` | Files, shell, HTTP, clock, sign-in and MCP servers of a machine, and the program `attnx` |
-| `attnx-sqlite` | The SQLite file for native hosts |
-| `attnx-storage-tests` | The cases that every storage passes, which also run inside a Durable Object |
+
+The session, its tasks, its records and their storage come from
+[tireless](https://github.com/SolenesInc/tireless), a library of its own that attnx pins by commit.
 
 ## Work on it
 

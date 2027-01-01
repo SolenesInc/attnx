@@ -2,15 +2,15 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::future::pending;
 use std::pin::pin;
 
-use attnx_kernel::delta::Op;
-use attnx_kernel::{
-    Document, JoinPolicy, Place, Run, Session, SessionError, Step, TaskId, TaskOwner, TaskState,
-};
 use attnx_models::ToolCall;
 use futures::FutureExt;
 use futures::future::{Either, select, select_all};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tireless::delta::Op;
+use tireless::{
+    Document, JoinPolicy, Place, Run, Session, SessionError, Step, TaskId, TaskOwner, TaskState,
+};
 
 use crate::documents::{Live, ProgramState, Slot, Store};
 use crate::tool::{At, Call, Found, NestedCall, ToolError, ToolInput, ToolTask};

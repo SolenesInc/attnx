@@ -2,9 +2,9 @@ use std::error::Error;
 use std::io::{Write, stderr, stdout};
 
 use attnx_agent::{CompactionEnd, Conversation, Live, Note, Retry};
-use attnx_kernel::EntryId;
 use attnx_models::{AssistantMessage, Message, Part, ToolCall};
 use serde_json::Value;
+use tireless::EntryId;
 
 /// How much of a tool call is shown.
 const LINE: usize = 100;

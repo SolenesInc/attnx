@@ -7,15 +7,15 @@
 
 use std::collections::BTreeMap;
 
-use attnx_kernel::delta::Op;
-use attnx_kernel::{
+use attnx_telemetry::{Event, ToolCallEnd};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tireless::delta::Op;
+use tireless::{
     ContinueProgress, ConversationId, ConversationQuery, Delivery, Document, DocumentId,
     DocumentQuery, EntryId, History, LatestFork, NewSubmission, Place, Point, Scope, Session,
     SessionError, SubmissionId, SubmissionProgress, TaskId, Tx,
 };
-use attnx_telemetry::{Event, ToolCallEnd};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use crate::agent::{Compact, Input};
 use crate::agents::{self, AgentBindingState, BindDecision, MainActor, Registry};

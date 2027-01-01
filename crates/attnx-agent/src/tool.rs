@@ -2,10 +2,6 @@ use std::collections::BTreeMap;
 use std::pin::pin;
 use std::rc::Rc;
 
-use attnx_kernel::{
-    ConversationId, EntryId, NewEntry, Run, Session, SessionError, Signal, Signalled, Step, Task,
-    TaskError, TaskId, TaskOutcome, TaskOwner, TaskRecord, TaskState, Tx,
-};
 use attnx_models::{Growing, Message, Part, ToolCall, ToolResultMessage, ToolSpec};
 use attnx_telemetry::{Event, Resumed, ToolCallEnd};
 use futures::FutureExt;
@@ -13,6 +9,10 @@ use futures::future::{Either, LocalBoxFuture, ready, select};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use tireless::{
+    ConversationId, EntryId, NewEntry, Run, Session, SessionError, Signal, Signalled, Step, Task,
+    TaskError, TaskId, TaskOutcome, TaskOwner, TaskRecord, TaskState, Tx,
+};
 
 use crate::agents::{self, AGENT_TOOL, AgentToolStep, CallActor};
 use crate::calls::{Calls, stop_calls_of};
@@ -1283,7 +1283,7 @@ async fn asked(run: &Run<ToolTask>) -> Result<ToolCall, SessionError> {
     call_in(entry.map(|stored| stored.entry), call).ok_or_else(missing)
 }
 
-fn call_in(entry: Option<attnx_kernel::EntryRecord>, id: &str) -> Option<ToolCall> {
+fn call_in(entry: Option<tireless::EntryRecord>, id: &str) -> Option<ToolCall> {
     let message = entry?.model?.into_iter().next()?;
     match serde_json::from_value(message).ok()? {
         Message::Assistant(answer) => answer.tool_calls().find(|call| call.id == id).cloned(),

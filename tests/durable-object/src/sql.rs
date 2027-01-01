@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
-use attnx_kernel::{Sql, SqlValue, StorageError};
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
+use tireless::{Sql, SqlValue, StorageError};
 use worker::wasm_bindgen::prelude::wasm_bindgen;
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::{SqlStorage, SqlStorageValue, State, Storage, wasm_bindgen};

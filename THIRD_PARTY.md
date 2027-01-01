@@ -3,7 +3,7 @@
 attnx follows the design of pi-durable, `@earendil-works/pi-durable` 1.11.0, read
 at commit `f41a711ad8dd6557a47e2389a58b5990dd1ead6a` of
 https://github.com/earendil-works/pi. Its specification, storage schema and test
-cases are the basis of `attnx-kernel` and `attnx-storage-tests`. The format of
+cases are the basis of [tireless](https://github.com/SolenesInc/tireless), on which attnx runs. The format of
 document changes comes from `@earendil-works/chord` 1.11.0.
 
 pi's license:

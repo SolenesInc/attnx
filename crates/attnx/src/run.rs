@@ -4,8 +4,8 @@ use std::process::ExitCode;
 
 use attnx::SystemClock;
 use attnx_agent::{Agent, Conversation, Host, Input, Live};
-use attnx_kernel::Clock;
 use attnx_models::Message;
+use tireless::Clock;
 use tokio::signal::ctrl_c;
 
 use crate::Run;
@@ -38,7 +38,7 @@ async fn talk(options: Run, host: Host) -> Result<ExitCode, Box<dyn Error>> {
     if !is_new && options.prompt.is_none() && !path.exists() {
         return Err(format!("there is no session {}", path.display()).into());
     }
-    let storage = attnx_sqlite::open(&path)
+    let storage = tireless_sqlite::open(&path)
         .map_err(|error| format!("could not open the session {}: {error}", path.display()))?;
     let agent = Agent::open(storage, SystemClock, host).await?;
     let chat = agent.root();

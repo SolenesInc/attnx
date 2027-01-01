@@ -5,10 +5,10 @@ use std::pin::pin;
 use attnx_agent::{
     Conversation, Live, LiveProgram, NestedCall, Note, ProgramTaskInfo, Slot, SlotStatus,
 };
-use attnx_kernel::{EntryId, EntryRecord, SessionError, TaskId, Watch};
 use attnx_models::ToolCall;
 use futures::future::{Either, select};
 use indexmap::IndexMap;
+use tireless::{EntryId, EntryRecord, SessionError, TaskId, Watch};
 
 use crate::view::{Frames, OUTPUT_EVERY, call_id, change, end_of, item_of, parts};
 use crate::wire::{Frame, Item};

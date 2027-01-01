@@ -1,7 +1,6 @@
-// Runs the storage cases in a local Durable Object. Then kills the process while callers store
-// entries and a task walks on, and checks that the next process has every entry that a caller was
-// told is stored, and that the task goes on from its last step. At last it does the same with a
-// program that a model wrote, and lets such programs run into their limits.
+// Has a model write a program in a local Durable Object and kills the process while the program runs.
+// Checks that the next process goes on with it and that no call runs twice. Then lets such programs
+// run into their limits. tireless tests storage and tasks in a Durable Object.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -10,7 +9,6 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import workerd from "workerd";
 
-const KILLS = 5;
 const folder = import.meta.dirname;
 const data = mkdtempSync(path.join(tmpdir(), "attnx-durable-object-"));
 let server;
@@ -43,7 +41,7 @@ async function serve() {
       if (message.event === "listen") resolve(message.port);
     });
   });
-  server.get = async (target, object = "", posted) => {
+  server.get = async (target, object, posted) => {
     const answer = async () => {
       const query = new URLSearchParams({ object });
       const url = `http://127.0.0.1:${port}${target}?${query}`;
@@ -65,49 +63,6 @@ async function serve() {
 }
 
 await serve();
-await server.get("/sql", "sql");
-const cases = JSON.parse(await server.get("/cases"));
-for (const name of cases) await server.get("/case", name);
-console.log(`${cases.length} storage cases passed in a Durable Object`);
-
-const told = new Set();
-const session = "killed";
-const stored = async () => {
-  const said = JSON.parse(await server.get("/said", session));
-  const steps = said.map(([, step]) => step).filter((step) => step !== null);
-  return { ids: said.map(([id]) => id), steps };
-};
-let walked = 0;
-for (let kill = 1; kill <= KILLS; kill++) {
-  const { get } = server;
-  const enough = told.size + 100 * kill;
-  let reach;
-  const reached = new Promise((resolve) => (reach = resolve));
-  const caller = async () => {
-    for (;;) {
-      told.add(JSON.parse(await get("/say", session)));
-      if (told.size >= enough) reach();
-    }
-  };
-  const running = [get("/walk", session), caller(), caller(), caller()];
-  await Promise.race([reached, ...running]);
-  await server.kill();
-  await Promise.allSettled(running);
-  await serve();
-  const { ids, steps } = await stored();
-  const lost = [...told].filter((id) => !ids.includes(id));
-  assert.deepEqual(lost, [], "every entry that a caller was told is stored is there");
-  assert.deepEqual(steps, [...steps.keys()], "the task made each step once, in order");
-  assert.ok(steps.length > walked, "the task went on after the last kill");
-  walked = steps.length;
-  console.log(`kill ${kill}: ${told.size} told and found, ${walked} steps`);
-}
-const walk = server.get("/walk", session);
-await server.get("/say", session);
-await server.get("/stop", session);
-const { result } = JSON.parse(await walk);
-assert.equal(result, (await stored()).steps.length, "the task ended after its last step");
-console.log(`the task ended after ${result} steps and ${KILLS} kills`);
 
 const CALLS = 300;
 const marks = async () => JSON.parse(await server.get("/marks", "program"));

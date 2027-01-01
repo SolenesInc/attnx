@@ -2,13 +2,13 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use attnx_kernel::{ConversationId, Session, SessionError};
 use attnx_models::{AssistantMessage, Billing, Model, Provider, Setup, StopReason, ToolSpec};
 use attnx_telemetry::{Event, ModelCallEnd, Telemetry};
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, join_all, ready};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use tireless::{ConversationId, Session, SessionError};
 
 use crate::agents::{self, AgentBinding, AgentTool};
 use crate::documents::{ModelRef, RunReport, Settings};

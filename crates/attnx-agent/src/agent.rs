@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use attnx_kernel::{
+use attnx_models::Part;
+use attnx_telemetry::{Event, ToolCallEnd};
+use tireless::{
     Clock, ContinueProgress, ConversationId, ConversationQuery, Delivery, EntryId, EntryRecord,
     NewSubmission, PruneRequest, ROOT_CONVERSATION, Runner, Session, SessionError, Storage,
     SubmissionId, SubmissionProgress, SubmissionRecord, TaskId, Tasks, Tx, Watch,
 };
-use attnx_models::Part;
-use attnx_telemetry::{Event, ToolCallEnd};
 
 use crate::agents::{
     self, AgentAnswer, AgentSummary, Anchor, BindDecision, BindOutcome, Carrier, MainActor,

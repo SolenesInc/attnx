@@ -1,14 +1,14 @@
 //! How runs begin and end, as parts of the commits that make it so.
 
-use attnx_kernel::{
-    ConversationId, EntryId, InputProgress, NewEntry, NewSubmission, Session, SessionError,
-    Settlement, SubmissionId, SubmissionNotify, SubmissionProgress, TaskId, TaskOwner, Tx,
-    Unanswered,
-};
 use attnx_models::{AssistantMessage, Message, Part, StopReason, Usage, UserMessage};
 use attnx_telemetry::{RunEnd, ToolCallEnd};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tireless::{
+    ConversationId, EntryId, InputProgress, NewEntry, NewSubmission, Session, SessionError,
+    Settlement, SubmissionId, SubmissionNotify, SubmissionProgress, TaskId, TaskOwner, Tx,
+    Unanswered,
+};
 
 use crate::compaction::{self, Compaction, CompactionInput};
 use crate::documents::{

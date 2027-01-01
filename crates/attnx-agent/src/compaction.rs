@@ -1,9 +1,5 @@
 use std::rc::Rc;
 
-use attnx_kernel::{
-    ConversationId, EntryId, Head, NewEntry, Run, SessionError, Step, Task, TaskError, TaskId,
-    TaskRecord, Tx,
-};
 use attnx_models::{
     Message, Part, Remedy, Request, Setup, SystemMessage, ToolCall, Usage, UserMessage,
 };
@@ -11,6 +7,10 @@ use attnx_telemetry::{Event, Resumed, RunEnd};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tireless::{
+    ConversationId, EntryId, Head, NewEntry, Run, SessionError, Step, Task, TaskError, TaskId,
+    TaskRecord, Tx,
+};
 
 use crate::ahead;
 use crate::beside::{self, Said};

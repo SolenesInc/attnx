@@ -4,9 +4,6 @@
 //! root/agent archive and restore, atomic durable receipts, preview/group stops, durable usage
 //! records, scoped skills, `Prune`, `Ping`, `UpdateConfig`, and F10 mid-text reconnect guard.
 
-#[path = "../../attnx-sqlite/tests/host/mod.rs"]
-mod machine;
-
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::poll_fn;
@@ -15,7 +12,6 @@ use std::task::{Poll, Waker};
 
 use attnx_agent::*;
 use attnx_codemode::CodeMode;
-use attnx_kernel::{Clock, ConversationId, EntryId, TaskId};
 use attnx_models::*;
 use attnx_protocol::{
     AuthConfig, ClientConnection, Command, ConfigHandler, Frame, Item, McpConfig, Message,
@@ -26,8 +22,9 @@ use futures::FutureExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use futures::future::LocalBoxFuture;
 use futures::stream::StreamExt;
-use machine::Host as Machine;
 use serde_json::{Value, json};
+use tireless::{Clock, ConversationId, EntryId, TaskId};
+use tireless_storage_tests::host::{Host as Machine, set_work_drain};
 
 /// Model that routes turns by matching a substring in the request's user/system text,
 /// falling back to `"default"`.
@@ -362,7 +359,7 @@ impl Rig {
         binding: AgentBinding,
         skills: Option<SkillFinder>,
     ) -> Self {
-        machine::set_work_drain(attnx_codemode::wait_for_stretches);
+        set_work_drain(attnx_codemode::wait_for_stretches);
         let client: Rc<RefCell<ProtoClient>> = Rc::default();
         let (echo, actors) = EchoActor::new();
         let clock = Rc::new(machine.clock());
@@ -1342,7 +1339,7 @@ fn preview_stop_and_stop_group_restore_withdrawn_queued_messages() {
                     f,
                     Frame::Submission {
                         request,
-                        progress: attnx_kernel::InputProgress::Unanswered { why, .. }
+                        progress: tireless::InputProgress::Unanswered { why, .. }
                     } if request == "draft-main" && why.reason == "aborted"
                 )
             })
@@ -1357,7 +1354,7 @@ fn preview_stop_and_stop_group_restore_withdrawn_queued_messages() {
                     f,
                     Frame::Submission {
                         request,
-                        progress: attnx_kernel::InputProgress::Unanswered { why, .. }
+                        progress: tireless::InputProgress::Unanswered { why, .. }
                     } if request == "draft-sub" && why.reason == "aborted"
                 )
             })
@@ -2142,7 +2139,7 @@ impl Clients {
     }
 
     fn start_on(machine: Machine, clock: impl Clock + 'static, model: Rc<RoutedModel>) -> Self {
-        machine::set_work_drain(attnx_codemode::wait_for_stretches);
+        set_work_drain(attnx_codemode::wait_for_stretches);
         let host = Host::default()
             .provider(model)
             .tool(Nap(Rc::new(machine.clock())))
@@ -2187,10 +2184,7 @@ impl Clients {
         let session = self.agent.session().clone();
         let added = self.machine.start(async move {
             session
-                .commit(async |tx| {
-                    tx.append_entry(chat, attnx_kernel::NewEntry::default())
-                        .await
-                })
+                .commit(async |tx| tx.append_entry(chat, tireless::NewEntry::default()).await)
                 .await
                 .unwrap();
         });
@@ -2428,7 +2422,7 @@ fn a_follow_that_fails_or_cannot_go_on_names_its_subject() {
     };
     assert_eq!(ended(), []);
 
-    let unreadable = attnx_kernel::NewEntry {
+    let unreadable = tireless::NewEntry {
         model: Some(vec![json!({"role": "nobody"})]),
         ..Default::default()
     };
@@ -2453,8 +2447,8 @@ fn a_follow_that_fails_or_cannot_go_on_names_its_subject() {
 /// receipt.
 #[test]
 fn rejected_errors_never_kill_server_and_ask_beside_reports_failed() {
-    use attnx_kernel::{Document, History, Place, RewindableFork};
     use serde::{Deserialize, Serialize};
+    use tireless::{Document, History, Place, RewindableFork};
 
     #[derive(Clone, Debug, Default, Serialize, Deserialize)]
     struct FutureSettings {
@@ -2467,7 +2461,7 @@ fn rejected_errors_never_kill_server_and_ask_beside_reports_failed() {
         fn place(of: ConversationId) -> Place {
             Place::conversation(of, History::Rewindable(RewindableFork::AsOf))
         }
-        fn checkpoint(&self, _: &[attnx_kernel::delta::Op], _: usize) -> bool {
+        fn checkpoint(&self, _: &[tireless::delta::Op], _: usize) -> bool {
             true
         }
     }
@@ -2481,7 +2475,7 @@ fn rejected_errors_never_kill_server_and_ask_beside_reports_failed() {
         .run(rig.agent.session().commit(async |tx| {
             let conv = tx.create_conversation(None).await?;
             tx.doc(conv, FutureSettings::default).await?.future_field = "v999".into();
-            Ok::<_, attnx_kernel::SessionError>(conv)
+            Ok::<_, tireless::SessionError>(conv)
         }))
         .unwrap();
 
