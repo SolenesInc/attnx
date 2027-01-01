@@ -154,10 +154,11 @@ only when its `setup` lists the full tool name, such as `"extraTools": ["mcp__no
 `attnx serve --socket SOCKET --session FILE` serves every chat of a profile over one Unix domain socket
 (mode `0600`), opening the database and acquiring `<FILE>.lock` before replacing any stale socket.
 `attnx serve --stdio --session FILE` is a thin single-connection adapter speaking the same protocol 2.
-Both start even with no provider keys configured; `SIGTERM` and `SIGINT` close the session cleanly,
-stop MCP child processes, remove the socket file, and keep `<FILE>.lock`. Distinct exit codes report a
-corrupt database (`10`), a newer schema version (`11`, without modifying the file), or a runtime
-storage failure (`12`).
+Both start even with no provider keys configured. Work that the last process left unfinished goes on
+after the first accepted `hello`, which can bring the keys. `SIGTERM` and `SIGINT` close the session
+cleanly, stop MCP child processes, remove the socket file, and keep `<FILE>.lock`. Distinct exit
+codes report a corrupt database (`10`), a newer schema version (`11`, without modifying the file),
+or a runtime storage failure (`12`).
 
 Each command and each message is one line of JSON. The program sends:
 

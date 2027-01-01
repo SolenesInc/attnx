@@ -2043,7 +2043,7 @@ fn mid_text_crash_to_fail_emits_answer_zero_guard() {
         .unwrap();
 
     // Crash mid-text. On restart, the retried generation fails with a lasting error and NO text
-    // (committing Note::RunEnd without Note::Answer) BEFORE the client reconnects.
+    // (committing Note::RunEnd without Note::Answer) BEFORE the client follows.
     let model2 = RoutedModel::new([(
         "default",
         vec![turn_fail(CallError::new(
@@ -2053,10 +2053,10 @@ fn mid_text_crash_to_fail_emits_answer_zero_guard() {
     )]);
     let (rig2, _) = rig.crash_and_reopen(model2, AgentBinding::Immediate, None);
     // Drive the retry backoff to completion while client is NOT following yet.
+    rig2.hello_and_subscribe();
     rig2.pass(60_000);
 
-    // Now client reconnects at `saved_after` (with `live.run == None`).
-    rig2.hello_and_subscribe();
+    // Now client follows from `saved_after` (with `live.run == None`).
     rig2.follow(root, Some(saved_after), None, None);
 
     let frames = rig2
@@ -2555,4 +2555,26 @@ fn rejected_errors_never_kill_server_and_ask_beside_reports_failed() {
             )),
         "healthy sibling chat must work unaffected"
     );
+}
+
+#[test]
+fn a_run_of_the_last_process_waits_for_the_hello_that_brings_the_keys() {
+    let model = RoutedModel::new([("default", vec![turn_call("m1", "nap", json!({"ms": 1000}))])]);
+    let rig = Rig::start(Machine::new(), model.clone(), AgentBinding::Immediate, None);
+    let root = rig.open_root(setup_json(&["nap"], None), None);
+    rig.work(
+        Subject::conversation(root),
+        "ask",
+        json!({"op": "submit", "content": [{"type": "text", "text": "wait"}]}),
+    );
+    assert_eq!(model.requests.borrow().len(), 1);
+
+    model.push("default", turn_text("Went on."));
+    let (rig, _) = rig.crash_and_reopen(model.clone(), AgentBinding::Immediate, None);
+    rig.pass(5000);
+    assert_eq!(model.requests.borrow().len(), 1);
+
+    rig.hello_and_subscribe();
+    rig.pass(5000);
+    assert_eq!(model.requests.borrow().len(), 2);
 }

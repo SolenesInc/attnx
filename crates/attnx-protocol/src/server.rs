@@ -164,6 +164,9 @@ pub async fn serve_one(
 /// disconnected, or until the session fails with a fatal storage error (`Corrupt`, `Failed`, or
 /// `Closed`).
 ///
+/// Nothing runs before the first accepted `Hello`, because only that brings the keys with which the
+/// work of the last process goes on.
+///
 /// Drives `agent.runner().serve()` cooperatively on the same single-threaded event loop, answers
 /// `Command::Ping` directly on that loop, runs mutating commands and `Prune` beside the loop on
 /// ordered per-subject / per-connection lanes, and updates `ProfileRegistry` incrementally so
@@ -197,6 +200,9 @@ pub async fn serve_profile(
     let mut program_futures: FuturesUnordered<ProgramFuture> = FuturesUnordered::new();
     let mut questions: FuturesUnordered<BesideFuture<'_>> = FuturesUnordered::new();
     let mut skill_futures: FuturesUnordered<SkillsFuture> = FuturesUnordered::new();
+
+    let (greet, greeted) = oneshot::channel();
+    let mut greet = Some(greet);
 
     let talk = async {
         loop {
@@ -363,6 +369,13 @@ pub async fn serve_profile(
                         &mut busy_lanes,
                         &mut command_futures,
                     )?;
+                    if clients
+                        .get(&conn_id)
+                        .is_some_and(|client| client.hello_done)
+                        && let Some(greet) = greet.take()
+                    {
+                        let _ = greet.send(());
+                    }
                     if keep_open && clients.contains_key(&conn_id) {
                         client_lines.push(drive_line(conn_id, stream));
                     } else {
@@ -543,7 +556,12 @@ pub async fn serve_profile(
         }
     };
 
-    match select(pin!(talk), pin!(agent.runner().serve())).await {
+    let run = async {
+        let _ = greeted.await;
+        agent.runner().serve().await
+    };
+
+    match select(pin!(talk), pin!(run)).await {
         Either::Left((done, _)) => done,
         Either::Right((ended, _)) => Err(ended),
     }
